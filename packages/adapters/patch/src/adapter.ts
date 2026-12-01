@@ -646,6 +646,86 @@ export function createPatchAdapter(): MechanismAdapter {
       return r.install ? { install: r.install } : undefined;
     },
 
+    async unconfigure(ctx: GraftContext) {
+      const { project, graft } = ctx;
+      const pkg = graft.frontmatter.rootstock.package;
+      const ecosystem = graft.frontmatter.rootstock.ecosystem;
+      const upstream = project.upstreamFor(graft);
+      const r = await applierFor(project, graft).unconfigure(project.root, pkg, {
+        graftDir: graft.dir,
+        graftId: graft.id,
+        upstream,
+        project,
+      });
+      const files = [...r.files];
+      const notes = [...(r.notes ?? [])];
+
+      if (r.restoreInstalled) {
+        const rawCopies: InstalledPackage[] =
+          ecosystem === 'npm'
+            ? await project.installedCopies(pkg, 'npm').catch(() => [])
+            : await upstream
+                .installed(pkg)
+                .then((c) => (c ? [c] : []))
+                .catch(() => []);
+        const seen = new Set<string>();
+        for (const copy of rawCopies) {
+          if (copy.pnp) continue;
+          const variant = project.selectVariant(graft, copy.version);
+          if (!variant) continue;
+          let patches: FilePatch[];
+          try {
+            patches = await loadPatch(graft, variant);
+          } catch {
+            continue; // stub or unreadable variant: nothing was applied from it
+          }
+          let pristineDir: string;
+          try {
+            pristineDir = await upstream.resolve(pkg, copy.version);
+          } catch (err) {
+            notes.push(
+              `could not restore installed ${pkg}@${copy.version} to pristine (${(err as Error).message}); reinstall ${pkg} to drop any in-place patch`,
+            );
+            continue;
+          }
+          const copyReal = await realpath(copy.dir).catch(() => path.resolve(copy.dir));
+          const pristineReal = await realpath(pristineDir).catch(() => path.resolve(pristineDir));
+          if (copyReal === pristineReal || seen.has(copyReal)) continue;
+          seen.add(copyReal);
+          for (const p of patches) {
+            if (p.oldFile === null && p.newFile) {
+              const dest = path.join(copyReal, p.newFile);
+              if (existsSync(dest) && (await readIn(pristineDir, p.newFile)) === undefined) {
+                await rm(dest, { force: true });
+                files.push(dest);
+              }
+              continue;
+            }
+            if (p.oldFile) {
+              const pristineContent = await readIn(pristineDir, p.oldFile);
+              if (pristineContent === undefined) continue;
+              if (p.newFile && p.newFile !== p.oldFile) {
+                const renamed = path.join(copyReal, p.newFile);
+                if (existsSync(renamed) && (await readIn(pristineDir, p.newFile)) === undefined) {
+                  await rm(renamed, { force: true });
+                  files.push(renamed);
+                }
+              }
+              const dest = path.join(copyReal, p.oldFile);
+              const current = await readIn(copyReal, p.oldFile);
+              if (current !== pristineContent) {
+                await mkdir(path.dirname(dest), { recursive: true });
+                await writeNewInode(dest, pristineContent);
+                files.push(dest);
+              }
+            }
+          }
+        }
+      }
+
+      return { files, reinstall: Boolean(r.reinstall), ...(notes.length ? { notes } : {}) };
+    },
+
     async validateVariant(ctx: GraftContext, variant: ResolvedVariant): Promise<void> {
       await loadPatch(ctx.graft, variant);
     },

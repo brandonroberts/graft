@@ -298,6 +298,64 @@ export async function configurePnpmPatch(
   return { file, changed: after !== before || manifestChanged };
 }
 
+/**
+ * Undo `configurePnpmPatch` for a graft being deleted: remove `patchedDependencies` entries for
+ * `pkg` that point into `graftDir` from `pnpm-workspace.yaml` and root `package.json`. Preserves
+ * comments and leaves entries for other packages (or other patch files) untouched.
+ */
+export async function unconfigurePnpmPatch(root: string, pkg: string, graftDir: string): Promise<string[]> {
+  const workspaceRoot = findPnpmWorkspaceRoot(root) ?? path.resolve(root);
+  const absGraft = path.resolve(graftDir);
+  const insideGraft = (p: string) => {
+    const abs = path.resolve(workspaceRoot, p);
+    return abs === absGraft || abs.startsWith(absGraft + path.sep);
+  };
+  const files: string[] = [];
+
+  const wsFile = path.join(workspaceRoot, WORKSPACE_FILE);
+  if (existsSync(wsFile)) {
+    const before = await readFile(wsFile, 'utf8');
+    const doc = parseDocument(before);
+    const patched = doc.get('patchedDependencies', true) as { items?: { key: unknown; value: unknown }[] } | undefined;
+    const toDelete: string[] = [];
+    for (const item of patched?.items ?? []) {
+      const key = String((item.key as { value?: unknown })?.value ?? item.key);
+      const val = (item.value as { value?: unknown })?.value ?? item.value;
+      if (keyMatches(key, pkg) && typeof val === 'string' && insideGraft(val)) toDelete.push(key);
+    }
+    for (const key of toDelete) doc.deleteIn(['patchedDependencies', key]);
+    if (patched && toDelete.length > 0 && !patched.items?.length) doc.delete('patchedDependencies');
+    const after = doc.toString();
+    if (after !== before) {
+      await writeFile(wsFile, after);
+      files.push(wsFile);
+    }
+  }
+
+  const manifest = await readManifest(workspaceRoot);
+  if (manifest?.json.pnpm && typeof manifest.json.pnpm === 'object') {
+    const patchedInManifest = manifest.json.pnpm.patchedDependencies as Record<string, unknown> | undefined;
+    let manifestChanged = false;
+    if (patchedInManifest && typeof patchedInManifest === 'object') {
+      for (const [key, val] of Object.entries(patchedInManifest)) {
+        if (keyMatches(key, pkg) && typeof val === 'string' && insideGraft(val)) {
+          delete patchedInManifest[key];
+          manifestChanged = true;
+        }
+      }
+      if (manifestChanged && !Object.keys(patchedInManifest).length) delete manifest.json.pnpm.patchedDependencies;
+    }
+    if (manifestChanged) {
+      if (!Object.keys(manifest.json.pnpm).length) delete manifest.json.pnpm;
+      const indent = /^[ \t]+/m.exec(manifest.text)?.[0] ?? '  ';
+      await writeFile(manifest.file, `${JSON.stringify(manifest.json, null, indent)}\n`);
+      files.push(manifest.file);
+    }
+  }
+
+  return files;
+}
+
 function relativePosix(from: string, to: string): string {
   return path.relative(from, to).split(path.sep).join('/');
 }

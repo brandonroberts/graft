@@ -21,11 +21,15 @@ export {
   PATCH_PACKAGE_DIR,
   type ApplierName,
   type ApplierContext,
+  type UnconfigureContext,
+  type UnconfigureOutcome,
   type PatchApplier,
 } from './appliers.js';
 export {
   buildVendorTarball,
   installVendoredTarball,
+  unconfigureVendoredTarball,
+  vendorUnconfigure,
   tarballContents,
   vendoredTarballProblems,
   vendorFileName,

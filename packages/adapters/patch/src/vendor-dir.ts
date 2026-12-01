@@ -96,3 +96,15 @@ export async function otherVendoredDirs(vendorDir: string, prefix: string, keep:
     .filter((e) => e.isDirectory() && e.name !== keep && e.name.startsWith(prefix) && /^v?\d/.test(e.name.slice(prefix.length)))
     .map((e) => e.name);
 }
+
+/** Does `target` (resolved relative to `base`) equal or lie inside `dir`? */
+export function pointsInto(base: string, target: string, dir: string): boolean {
+  const abs = path.resolve(base, target);
+  const absDir = path.resolve(dir);
+  return abs === absDir || abs.startsWith(absDir + path.sep);
+}
+
+/** Remove `dir` if it exists and has no entries left. */
+export async function removeIfEmpty(dir: string): Promise<void> {
+  if (existsSync(dir) && (await readdir(dir)).length === 0) await rm(dir, { recursive: true, force: true });
+}

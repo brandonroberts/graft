@@ -28,8 +28,8 @@ import {
   type ZipEntry,
 } from '@graftsync/core';
 import type { ApplierContext, PatchApplier } from './appliers.js';
-import { getTomlTableBody, getTomlValue, inlineTableString, setTomlValue } from './toml.js';
-import { buildPatchedDir, treeFiles } from './vendor-dir.js';
+import { getTomlTableBody, getTomlValue, inlineTableString, removeTomlValue, setTomlValue } from './toml.js';
+import { buildPatchedDir, pointsInto, removeIfEmpty, treeFiles } from './vendor-dir.js';
 
 const need = (ctx: ApplierContext | undefined) => {
   if (!ctx?.project || !ctx.upstream)
@@ -228,5 +228,69 @@ export const wheelVendorApplier: PatchApplier = {
       files.push(file);
     }
     return { files, install: 'reinstall' };
+  },
+  async unconfigure(_root, pkg, ctx) {
+    if (!ctx.project) throw new GraftError('the wheel-vendor applier needs the project', 'applier/context');
+    const project = ctx.project;
+    const which = detectPythonTool(project.root);
+    if (which === 'poetry') {
+      throw new GraftError('the wheel-vendor applier supports uv and pip projects; poetry is not supported yet', 'delete/unsupported');
+    }
+    const vDir = vendorDir(project);
+    const files: string[] = [];
+    const notes: string[] = [];
+
+    for (const f of await otherWheels(project, pkg, '')) {
+      const full = path.join(vDir, f);
+      await rm(full, { force: true });
+      files.push(full);
+    }
+    await removeIfEmpty(vDir);
+
+    if (which === 'uv') {
+      const file = path.join(project.root, 'pyproject.toml');
+      if (existsSync(file)) {
+        const text = await readFile(file, 'utf8');
+        const declared = inlineTableString(getTomlValue(text, 'tool.uv.sources', pkg), 'path');
+        if (declared && pointsInto(project.root, declared, vDir)) {
+          const next = removeTomlValue(text, 'tool.uv.sources', pkg);
+          if (next !== text) {
+            await writeFile(file, next);
+            files.push(file);
+          }
+        }
+      }
+      return { files, reinstall: files.length > 0 };
+    }
+
+    const file = requirementsFile(project);
+    if (existsSync(file)) {
+      const text = await readFile(file, 'utf8');
+      const lines = text.replace(/\n$/, '').split('\n');
+      const prefix = `${wheelDistName(pkg).toLowerCase()}-`;
+      let changed = false;
+      const nextLines = lines.map((line) => {
+        if (!requirementIsFor(line, pkg)) return line;
+        const comment = /\s+#.*$/.exec(line)?.[0] ?? '';
+        const raw = line.slice(0, line.length - comment.length).trim();
+        if (!raw.endsWith('.whl') || !pointsInto(path.dirname(file), raw, vDir)) return line;
+        const base = path.basename(raw);
+        const ver = base.toLowerCase().startsWith(prefix) ? base.slice(prefix.length).split('-')[0] : undefined;
+        if (!ver) return line;
+        changed = true;
+        notes.push(`restored ${path.basename(file)} entry for ${pkg} to "${pkg}==${ver}" (was vendored wheel)`);
+        return `${pkg}==${ver}${comment}`;
+      });
+      if (changed) {
+        await writeFile(file, `${nextLines.join('\n')}\n`);
+        files.push(file);
+      }
+    }
+    return {
+      files,
+      reinstall: files.length > 0,
+      restoreInstalled: true,
+      ...(notes.length ? { notes } : {}),
+    };
   },
 };

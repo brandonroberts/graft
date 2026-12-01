@@ -311,4 +311,55 @@ describe('graft sync: output of the commands it runs', () => {
       expect.objectContaining({ graft: 'does-not-exist', errors: ['no graft "does-not-exist"'] }),
     ]);
   });
+
+  it('mark --delete removes retired grafts and their configuration, and refuses active or referenced grafts', async () => {
+    const { root, g, graft } = await fixture();
+    await writeFile(
+      path.join(root, 'package.json'),
+      JSON.stringify({ name: 'app', packageManager: 'pnpm@10.28.0', dependencies: { lib: '1.0.0' } }, null, 2),
+    );
+    await writeFile(
+      path.join(root, 'pnpm-workspace.yaml'),
+      'packages: []\nignorePatchFailures: false\npatchedDependencies:\n  lib: .grafts/add-c/variants/v1.patch\n',
+    );
+
+    // Refuses active graft without an inactive --status.
+    const active = graft('mark', 'add-c', '--delete', '--no-install');
+    expect(active.code).toBe(2);
+    expect(active.err).toMatch(/only a retired graft can be deleted/);
+    expect(existsSync(g)).toBe(true);
+
+    // Refuses --history / --verified with --delete.
+    const withHistory = graft('mark', 'add-c', '--status', 'upstreamed', '--delete', '--history', 'nope', '--no-install');
+    expect(withHistory.code).toBe(2);
+    expect(withHistory.err).toMatch(/--verified and --history cannot be used/);
+
+    // Retires and deletes in one command, returning structured JSON.
+    const del = graft('mark', 'add-c', '--status', 'upstreamed', '--delete', '--no-install', '--json');
+    expect(del.code, del.err).toBe(0);
+    expect(del.json()).toMatchObject({
+      id: 'add-c',
+      status: 'upstreamed',
+      deleted: '.grafts/add-c',
+      files: ['pnpm-workspace.yaml'],
+      needsReinstall: true,
+    });
+    expect(existsSync(g)).toBe(false);
+    expect(await readFile(path.join(root, 'pnpm-workspace.yaml'), 'utf8')).not.toContain('add-c');
+
+    // Already-inactive graft can be deleted with plain `graft mark <id> --delete`.
+    const { root: root2, g: g2, graft: graft2 } = await fixture();
+    await writeFile(path.join(root2, 'package.json'), JSON.stringify({ name: 'app', packageManager: 'pnpm@10.28.0' }));
+    await writeFile(
+      path.join(root2, 'pnpm-workspace.yaml'),
+      'packages: []\npatchedDependencies:\n  lib: .grafts/add-c/variants/v1.patch\n',
+    );
+    expect(graft2('mark', 'add-c', '--status', 'obsolete').code).toBe(0);
+    const del2 = graft2('mark', 'add-c', '--delete', '--no-install');
+    expect(del2.code, del2.err).toBe(0);
+    expect(del2.out).toMatch(/deleted add-c \(obsolete\): removed \.grafts\/add-c/);
+    expect(del2.out).toMatch(/unwired: pnpm-workspace\.yaml/);
+    expect(del2.out).toMatch(/skipped reinstall \(--no-install\)/);
+    expect(existsSync(g2)).toBe(false);
+  });
 });

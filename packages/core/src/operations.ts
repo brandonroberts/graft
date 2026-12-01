@@ -1,9 +1,9 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { GRAFT_STATUSES, GraftDocumentEditor, type GraftStatus } from '@graftsync/spec';
+import { ACTIVE_STATUSES, GRAFT_STATUSES, GraftDocumentEditor, type GraftStatus } from '@graftsync/spec';
 import { GraftError } from './errors.js';
-import type { Project } from './project.js';
+import { GRAFTS_DIR, type Project } from './project.js';
 import type {
   GraftUpdate,
   InstalledApplyReport,
@@ -93,6 +93,124 @@ export async function updateGraft(project: Project, id: string, input: UpdateSta
     if (input.history) doc.appendHistory(input.history);
   });
   return project.get(id, { allowConflicts: true });
+}
+
+/** Project files that commonly wire a graft in, checked for leftover references before a delete. */
+const WIRING_FILES = [
+  'package.json',
+  'pnpm-workspace.yaml',
+  '.yarnrc.yml',
+  'Cargo.toml',
+  '.cargo/config.toml',
+  'go.mod',
+  'go.work',
+  'pyproject.toml',
+  'requirements.txt',
+];
+
+/** Files (among the usual wiring files and `extra`) that still mention `.grafts/<id>`, with the offending lines. */
+export async function graftReferences(project: Project, graft: Graft, extra: string[] = []): Promise<string[]> {
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const needle = new RegExp(`${esc(GRAFTS_DIR)}/${esc(graft.id)}(?=[/"'\\s,;)}]|$)`);
+  const eco = project.config.ecosystems;
+  const configured: string[] = [];
+  if (typeof eco?.cargo?.manifest === 'string') configured.push(path.resolve(project.root, eco.cargo.manifest));
+  if (typeof eco?.go?.module === 'string') {
+    const dir = path.resolve(project.root, eco.go.module);
+    configured.push(path.join(dir, 'go.mod'), path.join(dir, 'go.work'));
+  }
+  if (typeof eco?.pypi?.requirements === 'string') configured.push(path.resolve(project.root, eco.pypi.requirements));
+  const candidates = [
+    ...new Set([...WIRING_FILES.map((f) => path.join(project.root, f)), ...configured, ...extra.map((f) => path.resolve(f))]),
+  ];
+  const found: string[] = [];
+  for (const file of candidates) {
+    if (file === graft.dir || file.startsWith(graft.dir + path.sep)) continue;
+    const st = await stat(file).catch(() => undefined);
+    if (!st?.isFile() || st.size > 5_000_000) continue;
+    const lines = (await readFile(file, 'utf8')).split('\n');
+    const rel = path.relative(project.root, file).split(path.sep).join('/');
+    lines.forEach((line, i) => {
+      if (needle.test(line)) found.push(`${rel}:${i + 1}: ${line.trim()}`);
+    });
+  }
+  return found;
+}
+
+export interface DeleteGraftOptions {
+  /** Retire with this status first (`upstreamed` or `obsolete`); defaults to the graft's own. */
+  status?: GraftStatus;
+  /** Reinstall afterwards so the installed copy and lockfiles drop the graft (default true). */
+  install?: boolean;
+}
+
+export interface DeleteGraftResult {
+  id: string;
+  package: string;
+  ecosystem?: string;
+  mechanism: string;
+  status: GraftStatus;
+  /** The deleted graft directory, relative to the project root. */
+  deleted: string;
+  /** Files the mechanism changed or removed to unwire the graft, relative to the project root. */
+  files: string[];
+  /** Reinstall command that was run, if any. */
+  installCommand?: string;
+  /** True when a reinstall is still needed (`install: false`). */
+  needsReinstall: boolean;
+  notes: string[];
+}
+
+/**
+ * Delete a retired graft: refuse an active one (and any mechanism without `unconfigure`), undo the
+ * mechanism's wiring, refuse if any project file still points into the graft directory, delete the
+ * directory, and reinstall. A graft must never be left half-removed silently: every refusal says why.
+ */
+export async function deleteGraft(project: Project, id: string, options: DeleteGraftOptions = {}): Promise<DeleteGraftResult> {
+  const graft = await project.get(id, { allowConflicts: true });
+  if (options.status && !GRAFT_STATUSES.includes(options.status)) {
+    throw new GraftError(`invalid status "${options.status}" (expected ${GRAFT_STATUSES.join(' | ')})`, 'status/invalid');
+  }
+  const status = options.status ?? graft.frontmatter.status;
+  if (ACTIVE_STATUSES.includes(status)) {
+    throw new GraftError(
+      `graft "${id}" is ${status}; only a retired graft can be deleted — retire it with --status upstreamed or --status obsolete`,
+      'delete/active',
+    );
+  }
+  const adapter = project.adapterFor(graft);
+  if (!adapter.unconfigure) {
+    throw new GraftError(
+      `the "${adapter.name}" mechanism can't remove its configuration from the project, so graft "${id}" can't be deleted safely; retire it with \`graft mark ${id} --status ${status}\` instead`,
+      'delete/unsupported',
+    );
+  }
+  const unwired = await adapter.unconfigure(project.context(graft));
+  const leftovers = await graftReferences(project, graft, unwired.files);
+  if (leftovers.length) {
+    throw new GraftError(
+      `graft "${id}" is still referenced after removing its configuration, so its directory was not deleted:\n${leftovers.map((l) => `  - ${l}`).join('\n')}\nRemove these references, then run the delete again.`,
+      'delete/references',
+    );
+  }
+  await rm(graft.dir, { recursive: true, force: true });
+  const fm = graft.frontmatter;
+  const result: DeleteGraftResult = {
+    id,
+    package: fm.rootstock.package,
+    ecosystem: fm.rootstock.ecosystem,
+    mechanism: fm.mechanism,
+    status,
+    deleted: path.relative(project.root, graft.dir).split(path.sep).join('/'),
+    files: unwired.files.map((f) => path.relative(project.root, path.resolve(f)).split(path.sep).join('/')),
+    needsReinstall: false,
+    notes: unwired.notes ?? [],
+  };
+  if (unwired.reinstall) {
+    if (options.install === false) result.needsReinstall = true;
+    else result.installCommand = await project.ecosystemFor(graft).reinstall(project);
+  }
+  return result;
 }
 
 const schemeLabel = (name: string) => (name === 'pep440' ? 'PEP 440' : 'semver');

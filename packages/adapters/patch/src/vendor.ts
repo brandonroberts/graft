@@ -326,3 +326,103 @@ export async function installVendoredTarball(
   }
   return { files };
 }
+
+/**
+ * Undo `installVendoredTarball` for a graft being deleted: remove `.grafts/.vendor/<pkg>-*.tgz`,
+ * drop overrides/resolutions pointing at it, restore any root dependency that pointed at the
+ * tarball back to the package version (with a note), and prune npm lockfile entries. Shared by
+ * the vendor applier and the fork mechanism (package mode).
+ */
+export async function unconfigureVendoredTarball(ctx: VendorContext, pkg: string): Promise<{ files: string[]; notes: string[] }> {
+  const { installRoot } = ctx;
+  const vendorDir = path.resolve(ctx.graftRoot, VENDOR_DIR);
+  const prefix = vendorPrefix(pkg);
+  const files: string[] = [];
+  const notes: string[] = [];
+
+  const tarballVersion = (spec: unknown): string | undefined => {
+    if (typeof spec !== 'string' || !spec.startsWith('file:')) return undefined;
+    const abs = path.resolve(installRoot, spec.slice('file:'.length));
+    if (path.dirname(abs) !== vendorDir) return undefined;
+    const base = path.basename(abs);
+    if (!base.startsWith(prefix) || !base.endsWith('.tgz')) return undefined;
+    const ver = base.slice(prefix.length, -'.tgz'.length);
+    return /^\d/.test(ver) ? ver : undefined;
+  };
+
+  if (existsSync(vendorDir)) {
+    const entries = await readdir(vendorDir);
+    for (const f of entries) {
+      if (f.startsWith(prefix) && f.endsWith('.tgz') && /^\d/.test(f.slice(prefix.length))) {
+        const full = path.join(vendorDir, f);
+        await rm(full, { force: true });
+        files.push(full);
+      }
+    }
+    if ((await readdir(vendorDir)).length === 0) await rm(vendorDir, { recursive: true, force: true });
+  }
+
+  const manifestFile = path.join(installRoot, 'package.json');
+  if (existsSync(manifestFile)) {
+    const m = await readManifest(installRoot);
+    let hadVendoredDep = false;
+    for (const field of DEP_FIELDS) {
+      const ver = tarballVersion(m.json[field]?.[pkg]);
+      if (ver) {
+        m.json[field][pkg] = ver;
+        hadVendoredDep = true;
+        notes.push(
+          `restored package.json ${field}["${pkg}"] to "${ver}" (was vendored tarball); widen the range or remove it if ${pkg} was only transitive`,
+        );
+      }
+    }
+    const ov = m.json.overrides as Record<string, unknown> | undefined;
+    if (ov && (tarballVersion(ov[pkg]) || (hadVendoredDep && ov[pkg] === `$${pkg}`))) {
+      delete ov[pkg];
+      if (!Object.keys(ov).length) delete m.json.overrides;
+    }
+    const res = m.json.resolutions as Record<string, unknown> | undefined;
+    if (res && tarballVersion(res[pkg])) {
+      delete res[pkg];
+      if (!Object.keys(res).length) delete m.json.resolutions;
+    }
+    const pnpmOv = m.json.pnpm?.overrides as Record<string, unknown> | undefined;
+    if (pnpmOv && tarballVersion(pnpmOv[pkg])) {
+      delete pnpmOv[pkg];
+      if (!Object.keys(pnpmOv).length) delete m.json.pnpm.overrides;
+      if (!Object.keys(m.json.pnpm).length) delete m.json.pnpm;
+    }
+    const indent = /^[ \t]+/m.exec(m.text)?.[0] ?? '  ';
+    const next = `${JSON.stringify(m.json, null, indent)}\n`;
+    if (next !== m.text) {
+      await writeFile(m.file, next);
+      files.push(m.file);
+    }
+  }
+
+  const yamlFile = path.join(installRoot, WORKSPACE_FILE);
+  if (existsSync(yamlFile)) {
+    const before = await readFile(yamlFile, 'utf8');
+    const doc = parseDocument(before);
+    const val = doc.getIn(['overrides', pkg]);
+    if (tarballVersion(val)) {
+      doc.deleteIn(['overrides', pkg]);
+      const ov = doc.get('overrides', true) as { items?: unknown[] } | undefined;
+      if (ov && !ov.items?.length) doc.delete('overrides');
+      const after = doc.toString();
+      if (after !== before) {
+        await writeFile(yamlFile, after);
+        files.push(yamlFile);
+      }
+    }
+  }
+
+  if (files.length && detectPackageManager(installRoot) === 'npm') {
+    const lock = await pruneNpmLock(installRoot, pkg);
+    if (lock) files.push(lock);
+  }
+
+  return { files, notes };
+}
+
+export const vendorUnconfigure = unconfigureVendoredTarball;

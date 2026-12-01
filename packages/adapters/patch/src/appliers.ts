@@ -28,8 +28,8 @@ import { detectPackageManager, findPnpRuntime, GraftError, type Project, type Up
 import { cargoVendorApplier } from './cargo.js';
 import { goReplaceApplier } from './go.js';
 import { wheelVendorApplier } from './pypi.js';
-import { configurePnpmPatch, findPnpmWorkspaceRoot, pnpmConfigProblems } from './pnpm.js';
-import { vendorConfigure, vendorProblems } from './vendor.js';
+import { configurePnpmPatch, findPnpmWorkspaceRoot, pnpmConfigProblems, unconfigurePnpmPatch } from './pnpm.js';
+import { vendorConfigure, vendorProblems, vendorUnconfigure } from './vendor.js';
 
 export type ApplierName =
   | 'pnpm'
@@ -63,6 +63,28 @@ export interface ApplierContext {
   project?: Project;
 }
 
+/** What an applier needs to undo its wiring for a graft that is being deleted. */
+export interface UnconfigureContext extends ApplierContext {
+  /** Absolute path of the graft directory: only entries pointing into it are removed. */
+  graftDir: string;
+  /** The graft's id (to tell its own wiring from other grafts' shared wiring). */
+  graftId?: string;
+}
+
+export interface UnconfigureOutcome {
+  /** Files changed or removed. */
+  files: string[];
+  /** True when the package manager should reinstall to update lockfiles / drop the patch. */
+  reinstall?: boolean;
+  notes?: string[];
+  /**
+   * The installed copy was patched in place, and a reinstall won't put pristine files back (e.g.
+   * Graft's own postinstall applier, patch-package, pip's "already satisfied"); the caller restores
+   * the files the variant touched.
+   */
+  restoreInstalled?: boolean;
+}
+
 export interface PatchApplier {
   name: ApplierName;
   /**
@@ -83,6 +105,12 @@ export interface PatchApplier {
     variantPath: string,
     ctx?: ApplierContext,
   ): Promise<{ files: string[]; install?: 'reinstall' }>;
+  /**
+   * Undo `configure` for a graft that is being deleted: remove the wiring for `pkg` that points
+   * into `ctx.graftDir` (or at Graft's vendored build of `pkg`), leaving everything else alone.
+   * Idempotent; never reinstalls.
+   */
+  unconfigure(root: string, pkg: string, ctx: UnconfigureContext): Promise<UnconfigureOutcome>;
 }
 
 /** Appliers of the ecosystems other than npm, and each one's default. */
@@ -118,6 +146,69 @@ export function selectApplier(root: string, config?: ApplierConfig, ecosystem = 
 
 const posix = (p: string) => p.split(path.sep).join('/');
 const keyIsFor = (key: string, pkg: string) => key === pkg || (key.startsWith(`${pkg}@`) && key.length > pkg.length + 1);
+
+/** Does `p` (relative to `base`) resolve to `dir` or a path inside it? */
+export const pointsInto = (base: string, p: string, dir: string) => {
+  const abs = path.resolve(base, p);
+  return abs === dir || abs.startsWith(dir + path.sep);
+};
+
+/** Drop `json.patchedDependencies` entries for `pkg` that point into `graftDir`; true when any were dropped. */
+function dropPatchedEntries(json: Record<string, any>, installRoot: string, pkg: string, graftDir: string): boolean {
+  const pd = json.patchedDependencies as Record<string, unknown> | undefined;
+  if (!pd || typeof pd !== 'object') return false;
+  let changed = false;
+  for (const [k, p] of Object.entries(pd)) {
+    if (keyIsFor(k, pkg) && typeof p === 'string' && pointsInto(installRoot, p, graftDir)) {
+      delete pd[k];
+      changed = true;
+    }
+  }
+  if (changed && !Object.keys(pd).length) delete json.patchedDependencies;
+  return changed;
+}
+
+/** Remove the postinstall steps matching `ours`; drops an emptied `postinstall` (and `scripts`). */
+function dropPostinstallSteps(json: Record<string, any>, ours: (step: string) => boolean): void {
+  const scripts = json.scripts as Record<string, string> | undefined;
+  if (typeof scripts?.postinstall !== 'string') return;
+  const tokens = scripts.postinstall.split(/(\s*(?:&&|;)\s*)/);
+  const kept: { step: string; sepBefore?: string }[] = [];
+  let removed = false;
+  for (let i = 0; i < tokens.length; i += 2) {
+    const step = tokens[i]!.trim();
+    if (!step) continue;
+    if (ours(step)) {
+      removed = true;
+      continue;
+    }
+    const sepBefore = i > 0 ? tokens[i - 1]!.trim() : undefined;
+    kept.push({ step, sepBefore });
+  }
+  if (!removed) return;
+  if (kept.length) {
+    scripts.postinstall = kept.map((k, idx) => (idx === 0 ? k.step : `${k.sepBefore === ';' ? '; ' : ' && '}${k.step}`)).join('');
+  } else {
+    delete scripts.postinstall;
+  }
+  if (!Object.keys(scripts).length) delete json.scripts;
+}
+
+/** Active grafts other than `ctx.graftId` that Graft applies to npm packages with the patch mechanism. */
+async function otherNpmPatchGrafts(ctx: UnconfigureContext): Promise<number> {
+  if (!ctx.project) return 1; // can't tell: keep shared wiring
+  const { grafts, invalid } = await ctx.project.loadAll();
+  return (
+    invalid.filter((g) => g.id !== ctx.graftId).length +
+    grafts.filter(
+      (g) =>
+        g.id !== ctx.graftId &&
+        g.frontmatter.mechanism === 'patch' &&
+        (g.frontmatter.rootstock.ecosystem ?? 'npm') === 'npm' &&
+        ['applied', 'conflicted'].includes(g.frontmatter.status),
+    ).length
+  );
+}
 
 /** Nearest directory at or above `from` with a package.json (the install root). */
 export function manifestRoot(from: string): string {
@@ -156,6 +247,10 @@ export const pnpmApplier: PatchApplier = {
   async configure(root, pkg, version, variantPath, ctx) {
     const r = await configurePnpmPatch(root, pkg, variantPath, version, { pinKeys: readPinKeys(ctx?.project) });
     return { files: [r.file] };
+  },
+  async unconfigure(root, pkg, ctx) {
+    const files = await unconfigurePnpmPatch(root, pkg, ctx.graftDir);
+    return { files, reinstall: files.length > 0 };
   },
 };
 
@@ -249,6 +344,7 @@ export const npmApplier: PatchApplier = {
     await writeManifest(m);
     return { files: [m.file] };
   },
+  unconfigure: (root, pkg, ctx) => unconfigurePatchedDependencies(root, pkg, ctx),
 };
 
 export const bunApplier: PatchApplier = {
@@ -282,7 +378,17 @@ export const bunApplier: PatchApplier = {
     await writeManifest(m);
     return { files: [m.file] };
   },
+  unconfigure: (root, pkg, ctx) => unconfigurePatchedDependencies(root, pkg, ctx),
 };
+
+/** npm and bun: drop root package.json patchedDependencies entries for `pkg` that point into the graft. */
+async function unconfigurePatchedDependencies(root: string, pkg: string, ctx: UnconfigureContext): Promise<UnconfigureOutcome> {
+  const installRoot = manifestRoot(root);
+  const m = await readManifest(installRoot);
+  dropPatchedEntries(m.json, installRoot, pkg, ctx.graftDir);
+  const changed = await writeManifest(m);
+  return { files: changed ? [m.file] : [], reinstall: changed };
+}
 
 /**
  * Appliers that patch files under node_modules after install cannot work under yarn
@@ -369,6 +475,39 @@ export const yarnApplier: PatchApplier = {
     }
     await writeManifest(m);
     return { files: [m.file], install: 'reinstall' };
+  },
+  async unconfigure(root, pkg, ctx) {
+    const installRoot = manifestRoot(root);
+    const m = await readManifest(installRoot);
+    const notes: string[] = [];
+    const patchTarget = (spec: unknown): { version?: string } | undefined => {
+      if (typeof spec !== 'string' || !spec.startsWith('patch:')) return undefined;
+      const hash = spec.indexOf('#');
+      if (hash < 0) return undefined;
+      const paths = spec
+        .slice(hash + 1)
+        .split('&')
+        .filter(Boolean);
+      if (!paths.length || !paths.every((p) => pointsInto(installRoot, p, ctx.graftDir))) return undefined;
+      const version = /@npm%3A([^#]+)$/.exec(spec.slice(0, hash))?.[1];
+      return { version };
+    };
+    const resolutions = m.json.resolutions as Record<string, unknown> | undefined;
+    if (resolutions && typeof resolutions === 'object') {
+      for (const [k, v] of Object.entries(resolutions)) {
+        if ((k === pkg || keyIsFor(k, pkg)) && patchTarget(v)) delete resolutions[k];
+      }
+      if (!Object.keys(resolutions).length) delete m.json.resolutions;
+    }
+    for (const field of DEP_FIELDS) {
+      const info = patchTarget(m.json[field]?.[pkg]);
+      if (info?.version) {
+        m.json[field][pkg] = info.version;
+        notes.push(`restored package.json ${field}["${pkg}"] to "${info.version}" (was yarn patch: descriptor)`);
+      }
+    }
+    const changed = await writeManifest(m);
+    return { files: changed ? [m.file] : [], reinstall: changed, ...(notes.length ? { notes } : {}) };
   },
 };
 
@@ -465,6 +604,31 @@ export const patchPackageApplier: PatchApplier = {
     await writeManifest(m);
     return { files: [file, m.file] };
   },
+  async unconfigure(root, pkg, ctx) {
+    const installRoot = manifestRoot(root);
+    const dir = path.join(installRoot, PATCH_PACKAGE_DIR);
+    const prefix = patchPackageFileName(pkg, '').replace(/\.patch$/, '');
+    const files: string[] = [];
+    let remaining = 0;
+    if (existsSync(dir)) {
+      for (const f of await readdir(dir)) {
+        if (f.startsWith(prefix) && /^\d/.test(f.slice(prefix.length))) {
+          const full = path.join(dir, f);
+          await rm(full, { force: true });
+          files.push(full);
+        }
+      }
+      const left = await readdir(dir);
+      remaining = left.filter((f) => f.endsWith('.patch')).length;
+      if (left.length === 0) await rm(dir, { recursive: true, force: true });
+    }
+    if (remaining === 0 && (await otherNpmPatchGrafts(ctx)) === 0) {
+      const m = await readManifest(installRoot);
+      dropPostinstallSteps(m.json, (step) => /\bpatch-package\b/.test(step) && step.includes(PATCH_PACKAGE_DIR));
+      if (await writeManifest(m)) files.push(m.file);
+    }
+    return { files, restoreInstalled: true };
+  },
 };
 
 export const GRAFT_POSTINSTALL = 'graft apply --installed';
@@ -522,6 +686,16 @@ export const graftApplier: PatchApplier = {
     await writeManifest(m);
     return { files: [m.file] };
   },
+  async unconfigure(root, _pkg, ctx) {
+    const files: string[] = [];
+    if ((await otherNpmPatchGrafts(ctx)) === 0) {
+      const installRoot = manifestRoot(root);
+      const m = await readManifest(installRoot);
+      dropPostinstallSteps(m.json, hasGraftPostinstall);
+      if (await writeManifest(m)) files.push(m.file);
+    }
+    return { files, restoreInstalled: true };
+  },
 };
 
 export const vendorApplier: PatchApplier = {
@@ -536,6 +710,10 @@ export const vendorApplier: PatchApplier = {
       variantPath,
     );
     return { ...r, install: 'reinstall' };
+  },
+  async unconfigure(root, pkg) {
+    const r = await vendorUnconfigure({ graftRoot: root, installRoot: manifestRoot(root) }, pkg);
+    return { files: r.files, reinstall: r.files.length > 0, ...(r.notes.length ? { notes: r.notes } : {}) };
   },
 };
 

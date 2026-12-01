@@ -141,6 +141,7 @@ graft diff <id> [<from>] [<to>]                # scoped upstream diff
 graft sync [--version X] [--install]           # deterministic first pass; writes .grafts/.report/
 graft outdated                                 # newer upstream versions
 graft replay <id> [--range R]                  # static checks across published versions
+graft mark <id> --status upstreamed [--delete] # retire a graft (and optionally delete + unwire it)
 ```
 
 Every command accepts `--json` and `--root` (exit codes: `0` ok, `1` needs attention, `2` tooling error). Agents use the same CLI plus `show`, `preview`, `variant add`, and `mark`, guided by the [`graft-sync` skill](skills/graft-sync/SKILL.md) (installable into a repo with `graft init --agent` or `npx skills add brandonroberts/graft`). See [`docs/agents.md`](docs/agents.md) for the Claude Code plugin marketplace, a copy-paste `AGENTS.md` / `CLAUDE.md` snippet, agent commands, and writing Invariants.

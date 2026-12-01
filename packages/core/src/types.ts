@@ -229,6 +229,16 @@ export interface Workspace {
   dispose(): Promise<void>;
 }
 
+/** What `MechanismAdapter.unconfigure` removed (see `deleteGraft`). */
+export interface UnconfigureResult {
+  /** Files it changed or removed (configuration, vendored builds, restored installed files). */
+  files: string[];
+  /** True when the project must reinstall for the installed copy to drop the graft (and lockfiles to follow). */
+  reinstall?: boolean;
+  /** What a human may want to revisit (e.g. a dependency pinned to the exact version the graft was on). */
+  notes?: string[];
+}
+
 export interface InstalledCheckReport {
   /** Configuration or installed-copy problems (fail `graft check` and `sync` at the installed version). */
   errors: string[];
@@ -315,6 +325,14 @@ export interface MechanismAdapter {
    * if newer than `rootstock.verified`. `tag` says where it came from (a tag, a branch).
    */
   newerVersion?(ctx: GraftContext): Promise<{ version: string; tag: string } | undefined>;
+  /**
+   * Undo what the mechanism wired into the project for this graft (package-manager configuration,
+   * vendored builds, installed files it patched in place), so its directory can be deleted
+   * (`graft mark --delete`). Removes only what points at this graft, is idempotent, and never
+   * reinstalls (the caller does, when `reinstall` says so). Throw `GraftError` (`delete/unsupported`)
+   * when it can't be undone safely. Without this hook, a graft of the mechanism can't be deleted.
+   */
+  unconfigure?(ctx: GraftContext): Promise<UnconfigureResult>;
   /** Validate a new variant module before it is registered. Throw to reject. */
   validateVariant?(ctx: GraftContext, variant: ResolvedVariant): Promise<void>;
   /**

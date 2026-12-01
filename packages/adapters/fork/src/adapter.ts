@@ -53,6 +53,7 @@ import {
   parsePatchFile,
   patchTarget,
   tarballContents,
+  unconfigureVendoredTarball,
   vendoredTarballProblems,
   vendorFileName,
   VENDOR_DIR,
@@ -877,6 +878,18 @@ export function createForkAdapter(): MechanismAdapter {
       );
       // A targeted `add <pkg>@<version>` would replace the vendored override.
       return { install: 'reinstall' as const };
+    },
+
+    async unconfigure(ctx: GraftContext) {
+      const { project, graft } = ctx;
+      const cache = repoDir(project, graft);
+      if (isStandalone(graft)) {
+        await rm(cache, { recursive: true, force: true });
+        return { files: [], reinstall: false };
+      }
+      const r = await unconfigureVendoredTarball(vendorContext(project), graft.frontmatter.rootstock.package);
+      await rm(cache, { recursive: true, force: true });
+      return { files: r.files, reinstall: r.files.length > 0, ...(r.notes.length ? { notes: r.notes } : {}) };
     },
 
     async validateVariant(ctx: GraftContext, variant: ResolvedVariant): Promise<void> {

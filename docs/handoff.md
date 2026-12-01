@@ -211,7 +211,7 @@ Verified against the real `vercel/ms` repo, with a local fork, on npm and pnpm:
 | `graft capture <id> [--version X]` | Write the edit of the installed package as the variant (diff against pristine); replaces the scaffold stub or adds a new variant |
 | `graft variant add <id> --range R --module M [--verify-version X] [--note N] [--no-narrow]` | Register a variant |
 | `graft apply [<id>]` · `graft apply --installed` | Wire the package manager to the selected variants and reinstall · the built-in applier |
-| `graft mark <id> [--status S] [--verified X] [--history H]` | Bookkeeping |
+| `graft mark <id> [--status S] [--verified X] [--history H] [--delete] [--no-install]` | Bookkeeping, or `--delete` a retired graft (unwires the mechanism via `unconfigure`, checks for leftover references, removes `.grafts/<id>`, reinstalls) |
 | `graft sync [--version X] [--install] [--probe-obsolete] [--dry-run]` | The deterministic first pass (plus nearby-upstream-change detection and opt-in without-variant `probe`); writes `.grafts/.report/sync.{json,md}` |
 | `graft outdated` · `graft replay <id> [--range R]` | Newer dist-tagged versions (latest, next, rc, beta; not canary), or for repo-mode forks the newest upstream tag or `fork.track` tip · static checks across every published version |
 

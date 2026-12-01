@@ -22,8 +22,8 @@ import {
   type Project,
 } from '@graftsync/core';
 import type { ApplierContext, PatchApplier } from './appliers.js';
-import { getTomlValue, inlineTableString, setTomlValue } from './toml.js';
-import { otherVendoredDirs, patchedDirProblems, writePatchedDir } from './vendor-dir.js';
+import { getTomlValue, inlineTableString, removeTomlValue, setTomlValue } from './toml.js';
+import { otherVendoredDirs, patchedDirProblems, pointsInto, removeIfEmpty, writePatchedDir } from './vendor-dir.js';
 
 export const VENDOR_DIR_NAME = '.vendor';
 
@@ -108,5 +108,29 @@ export const cargoVendorApplier: PatchApplier = {
     // `cargo update -p … --precise` only edits Cargo.lock and respects [patch.crates-io], so
     // sync can update the patched crate and its siblings atomically together (#93).
     return { files: [dest, ws] };
+  },
+  async unconfigure(_root, crate, ctx) {
+    if (!ctx.project) throw new GraftError('the cargo-vendor applier needs the project', 'applier/context');
+    const project = ctx.project;
+    const files: string[] = [];
+    const vendorRoot = path.join(project.graftsDir, VENDOR_DIR_NAME);
+    const ws = await cargoWorkspaceManifest(project);
+    const text = await readFile(ws, 'utf8');
+    const table = patchTable(project);
+    const declared = inlineTableString(getTomlValue(text, table, crate), 'path');
+    if (declared && pointsInto(path.dirname(ws), declared, vendorRoot)) {
+      const next = removeTomlValue(text, table, crate);
+      if (next !== text) {
+        await writeFile(ws, next);
+        files.push(ws);
+      }
+    }
+    for (const d of await otherVendoredDirs(vendorRoot, `${crate}-`, '')) {
+      const full = path.join(vendorRoot, d);
+      await rm(full, { recursive: true, force: true });
+      files.push(full);
+    }
+    await removeIfEmpty(vendorRoot);
+    return { files, reinstall: files.length > 0 };
   },
 };

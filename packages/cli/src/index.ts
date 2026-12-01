@@ -9,6 +9,7 @@ import {
   applyToProject,
   captureVariant,
   checkAnchors,
+  deleteGraft,
   GraftError,
   initProject,
   outdated,
@@ -618,7 +619,7 @@ const capture = defineCommand({
 const mark = defineCommand({
   meta: {
     name: 'mark',
-    description: `Set a graft's status (${GRAFT_STATUSES.join(' | ')}) and/or verified version, and append a History entry`,
+    description: `Set a graft's status (${GRAFT_STATUSES.join(' | ')}) and/or verified version, append a History entry, or --delete a retired graft`,
   },
   args: {
     ...common,
@@ -626,10 +627,38 @@ const mark = defineCommand({
     status: { type: 'string', description: GRAFT_STATUSES.join(' | ') },
     verified: { type: 'string', description: 'Set rootstock.verified (only after you verified the Invariants at that version)' },
     history: { type: 'string', description: 'History entry to append' },
+    delete: {
+      type: 'boolean',
+      description: 'Delete the graft directory and remove its package-manager configuration (only when retired as upstreamed or obsolete)',
+    },
+    install: {
+      type: 'boolean',
+      default: true,
+      description: 'With --delete: reinstall afterwards so installed packages and lockfiles drop the graft (--no-install to skip)',
+    },
   },
   run: guarded(async (args) => {
+    if (args.delete) {
+      if (args.verified || args.history) {
+        throw new GraftError('--delete removes the graft directory, so --verified and --history cannot be used with it', 'cli/usage');
+      }
+      const project = await open(args.root);
+      const result = await deleteGraft(project, args.id, {
+        status: args.status as GraftStatus | undefined,
+        install: args.install,
+      });
+      print(args.json, result, () => {
+        console.log(`deleted ${result.id} (${result.status}): removed ${result.deleted}`);
+        if (result.files.length) console.log(`unwired: ${result.files.join(', ')}`);
+        if (result.installCommand) console.log(`ran ${result.installCommand}`);
+        else if (result.needsReinstall)
+          console.log('skipped reinstall (--no-install); reinstall to drop the graft from installed packages and lockfiles');
+        for (const note of result.notes) console.log(`note: ${note}`);
+      });
+      return EXIT.ok;
+    }
     if (!args.status && !args.verified && !args.history)
-      throw new GraftError('nothing to change: pass --status, --verified and/or --history', 'cli/usage');
+      throw new GraftError('nothing to change: pass --status, --verified, --history and/or --delete', 'cli/usage');
     const project = await open(args.root);
     if (args.verified) await resolveVersion(project, await project.get(args.id, { allowConflicts: true }), args.verified);
     const graft = await updateGraft(project, args.id, {

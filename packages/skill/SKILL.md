@@ -56,7 +56,7 @@ the project root. Exit codes: `0` ok, `1` something needs attention, `2` tooling
 | Register a new variant | `graft variant add <id> --range R --module ./variants/… --verify-version X --note "…"` |
 | Wire the package manager to the selected variants + reinstall | `graft apply` |
 | Prove the Invariants | the project's own tests (see *Invariants*) |
-| Status, verified version, History | `graft mark <id> [--status S] [--verified X] [--history "…"]` |
+| Status, verified version, History, or delete retired | `graft mark <id> [--status S] [--verified X] [--history "…"] [--delete [--no-install]]` |
 | Where a variant fits across published versions | `graft replay <id> [--range R]` |
 
 Reports from `sync` land in `.grafts/.report/` (`sync.md`, `sync.json`, and per graft
@@ -70,7 +70,8 @@ Reports from `sync` land in `.grafts/.report/` (`sync.md`, `sync.json`, and per 
    Check the report for **likely obsolete** (when a graft's `probe` command passed on pristine
    upstream too) and **nearby upstream changes** (when upstream changed lines near a green graft's
    anchors): review the diff or run `graft sync --probe-obsolete`, and if the graft is no longer
-   needed, ask a human to confirm and retire it with `graft mark <id> --status obsolete --history "…"`.
+   needed, ask a human to confirm and retire it with `graft mark <id> --status obsolete --history "…"`
+   (or add `--delete` instead of `--history` to also unwire it and delete `.grafts/<id>`).
    If the project has an `upgrade` command, read its output in the report ("Output of …" in
    `sync.md`, `installOutput` in `sync.json`) even when sync is green. A tool may have left
    work for you there: e.g. `nx migrate --agentic` run from inside an agent prints steps for the
@@ -327,7 +328,8 @@ Stop and mark the graft `conflicted` (`graft mark <id> --status conflicted --his
   sync reports the graft as **likely upstreamed** (`likelyUpstreamed: true`, and
   `upstreamed.evidence` from `graft check --json`). Then don't write a new variant:
   confirm the invariants hold on pristine upstream, and recommend (or, if asked, apply with
-  `graft mark <id> --status upstreamed --history "…"`) the `upstreamed` status with a History entry citing the version.
+  `graft mark <id> --status upstreamed --history "…"`, or `graft mark <id> --status upstreamed --delete`
+  to remove `.grafts/<id>` and its package-manager wiring too) retiring it.
 
 Name the failing invariant, what moved upstream, and what you tried. Open a **draft** PR with
 the same information. Don't leave a half-working variant registered: if you recorded one that

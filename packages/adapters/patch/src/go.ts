@@ -14,7 +14,7 @@ import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { goListModule, goModuleDir, goVersion, GraftError, posixPath, tool, type Project } from '@graftsync/core';
 import type { ApplierContext, PatchApplier } from './appliers.js';
-import { otherVendoredDirs, patchedDirProblems, writePatchedDir } from './vendor-dir.js';
+import { otherVendoredDirs, patchedDirProblems, pointsInto, removeIfEmpty, writePatchedDir } from './vendor-dir.js';
 
 const need = (ctx: ApplierContext | undefined) => {
   if (!ctx?.project || !ctx.upstream)
@@ -112,5 +112,26 @@ export const goReplaceApplier: PatchApplier = {
     // No bare reinstall: for a new version the require must move too, which `go get` (the
     // ecosystem's targeted install) does, and the version-qualified replace then applies.
     return { files: [dest, target.file] };
+  },
+  async unconfigure(_root, mod, ctx) {
+    if (!ctx.project) throw new GraftError('the go-replace applier needs the project', 'applier/context');
+    const project = ctx.project;
+    const files: string[] = [];
+    const vendorRoot = path.join(project.graftsDir, '.vendor');
+    const target = await replaceFile(goModuleDir(project));
+    const drops = (await readReplaces(target))
+      .filter((r) => r.Old.Path === mod && r.New.Path && pointsInto(path.dirname(target.file), r.New.Path, vendorRoot))
+      .map((r) => `-dropreplace=${r.Old.Version ? `${mod}@${r.Old.Version}` : mod}`);
+    if (drops.length) {
+      await tool('go', [target.kind, 'edit', ...drops, target.file], { cwd: path.dirname(target.file), code: 'go/edit' });
+      files.push(target.file);
+    }
+    for (const d of await otherVendoredDirs(vendorRoot, `${escaped(mod)}-`, '')) {
+      const full = path.join(vendorRoot, d);
+      await rm(full, { recursive: true, force: true });
+      files.push(full);
+    }
+    await removeIfEmpty(vendorRoot);
+    return { files, reinstall: files.length > 0 };
   },
 };

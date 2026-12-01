@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { addGraft, checkAnchors, DirectoryUpstreamSource, Project, sync } from '@graftsync/core';
+import { addGraft, checkAnchors, deleteGraft, DirectoryUpstreamSource, Project, sync } from '@graftsync/core';
 import { tarballContents } from '@graftsync/adapter-patch';
 import { forkAdapter, parseNpmPackJson, resetFetchCache } from '../src/index.js';
 
@@ -237,5 +237,46 @@ describe('fork mechanism: sync, scoped diffs, validation', () => {
     expect(parseNpmPackJson(npm12)).toMatchObject({ name: 'lib', version: '2.0.0', filename: 'lib-2.0.0.tgz' });
 
     expect(parseNpmPackJson('no json here')).toBeUndefined();
+  });
+
+  it('unconfigures and deletes retired fork grafts in both package mode and repo mode', async () => {
+    const { root, upstream, fork } = await repos();
+    const app = path.join(root, 'app');
+    await mkdir(path.join(app, '.grafts/add-c/variants'), { recursive: true });
+    await writeFile(path.join(app, 'package.json'), JSON.stringify({ name: 'app', dependencies: { lib: '^1.0.0' } }, null, 2));
+    await writeFile(path.join(app, 'package-lock.json'), '');
+    await writeFile(path.join(app, '.grafts/add-c/variants/v1.json'), JSON.stringify({ ref: 'graft-1.x', base: '1.0.0' }));
+    await writeFile(
+      path.join(app, '.grafts/add-c/graft.md'),
+      `---\nid: add-c\nrootstock: { package: lib, verified: 1.0.0 }\nmechanism: fork\nfork: { upstream: file://${upstream}, repo: file://${fork}, tag: "v{version}" }\nvariants:\n  - range: ">=1.0.0"\n    module: ./variants/v1.json\n---\n## Why\nw\n## Invariants\ni\n## Where to look\nl\n## Anchors\na\n## History\n- created\n`,
+    );
+    const project = await Project.open({ root: app, adapters: [forkAdapter] });
+    const graft = await project.get('add-c');
+    await forkAdapter.beforeInstall!(project.context(graft), '1.0.0');
+    expect(existsSync(path.join(app, '.grafts/.vendor/lib-1.0.0.tgz'))).toBe(true);
+    expect(existsSync(path.join(app, '.grafts/.cache/fork/add-c'))).toBe(true);
+
+    const pkgRes = await deleteGraft(project, 'add-c', { status: 'upstreamed', install: false });
+    expect(pkgRes.deleted).toBe('.grafts/add-c');
+    expect(pkgRes.needsReinstall).toBe(true);
+    expect(existsSync(path.join(app, '.grafts/add-c'))).toBe(false);
+    expect(existsSync(path.join(app, '.grafts/.vendor'))).toBe(false);
+    expect(existsSync(path.join(app, '.grafts/.cache/fork/add-c'))).toBe(false);
+    const manifest = JSON.parse(await readFile(path.join(app, 'package.json'), 'utf8'));
+    expect(manifest.dependencies.lib).toBe('1.0.0');
+    expect(manifest.overrides).toBeUndefined();
+
+    // Repo mode (fork.install: none): nothing wired into package managers, cache clone cleaned.
+    await mkdir(path.join(app, '.grafts/repo-g/variants'), { recursive: true });
+    await mkdir(path.join(app, '.grafts/.cache/fork/repo-g'), { recursive: true });
+    await writeFile(path.join(app, '.grafts/repo-g/variants/v1.json'), JSON.stringify({ ref: '@worktree', base: '@verified' }));
+    await writeFile(
+      path.join(app, '.grafts/repo-g/graft.md'),
+      `---\nid: repo-g\nrootstock: { package: lib, verified: 1.0.0 }\nmechanism: fork\nfork: { upstream: file://${upstream}, repo: ., tag: "v{version}", install: none }\nvariants:\n  - range: ">=1.0.0"\n    module: ./variants/v1.json\n---\n## Why\nw\n## Invariants\ni\n## Where to look\nl\n## Anchors\na\n## History\n- created\n`,
+    );
+    const repoRes = await deleteGraft(project, 'repo-g', { status: 'obsolete', install: false });
+    expect(repoRes).toMatchObject({ deleted: '.grafts/repo-g', files: [], needsReinstall: false });
+    expect(existsSync(path.join(app, '.grafts/repo-g'))).toBe(false);
+    expect(existsSync(path.join(app, '.grafts/.cache/fork/repo-g'))).toBe(false);
   });
 });

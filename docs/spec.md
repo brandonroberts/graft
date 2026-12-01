@@ -181,6 +181,20 @@ Tooling applies and checks only **active** grafts (`applied`, `conflicted`). `sy
 inactive grafts as `skipped`. `rootstock.verified` MUST only be set to a version the graft was
 verified against (§5).
 
+A retired graft (`upstreamed` or `obsolete`) may either stay in `.grafts/` as historical record or
+be deleted (`graft mark <id> --status upstreamed|obsolete --delete`, or `graft mark <id> --delete`
+when already inactive; `deleteGraft` in core). Deleting:
+
+- refuses active grafts (`delete/active`) and mechanisms that do not implement `unconfigure`
+  (`delete/unsupported`);
+- calls `adapter.unconfigure(ctx)` to remove the mechanism's wiring (package-manager configuration,
+  vendored builds, or in-place patched files) pointing at this graft, leaving unrelated entries
+  untouched;
+- scans the project's wiring files for any remaining reference to `.grafts/<id>` and refuses
+  without deleting the directory if any remain (`delete/references`);
+- removes `.grafts/<id>` and, when `unconfigure` reports `reinstall: true`, reinstalls the
+  ecosystem so lockfiles and installed copies drop the graft (skipped with `--no-install`).
+
 ## 5. Verification
 
 Graft runs **no runtime check**. What the tooling proves is mechanical: that a graft's variant
@@ -378,6 +392,7 @@ under the name used in `mechanism`.
 | `newerVersion?(ctx)` | no | For standalone grafts (no dist-tags): the newest upstream version above `verified`, with where it came from. `outdated` lists one entry per such graft (`standalone: true`). |
 | `prepareAgent?(ctx, version)` | no | Called by `sync` when a graft needs an agent: prepare a starting point and return `{ description, repo?, ref?, upstream?, conflicts?, next? }` (`agentStart`; `description` is shown as "Start from", and `next`, when set, replaces the report's usual "write a new variant" next step). |
 | `capture?(ctx, version)` | no | `graft capture`: the change made to the installed copy at `version`, as a variant module (the patch mechanism: the diff against the pristine package; what the installed copy is depends on the ecosystem, §10). Throw when there's nothing capturable (`capture/no-changes`), including an installed copy that is exactly pristine + the selected variant, which would only register a duplicate of it. The tooling replaces the selected variant only while it is still the scaffold stub, otherwise registers a new one (§4.2), and keeps it only if it applies to pristine `version`. |
+| `unconfigure?(ctx)` | no | Undo what the mechanism wired into the project for this graft (package-manager configuration, vendored builds, or in-place patched installed files) so its directory can be deleted (`graft mark --delete`, §4.3). MUST remove only entries pointing at this graft, be idempotent, never reinstall itself, and return `{ files, reinstall?, notes? }`. Throw `delete/unsupported` when it cannot be undone safely. Mechanisms without this hook cannot be deleted. |
 | `validateVariant?(ctx, variant)` | no | Validate a new variant before it is registered; throw to reject. |
 | `exclusivePerPackage?` | no | When true, at most one active graft with this mechanism may target a package; more is a validation error. |
 | `variantExtension?` | no | File extension for scaffolded variant modules (default `.ts`). |

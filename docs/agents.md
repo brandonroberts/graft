@@ -31,7 +31,7 @@ Beyond `status`, `check`, `diff`, `apply` and `sync`, these commands cover the a
 | `graft capture <id> [--version X]` | Write your edit of the installed package as the variant: the diff against the published package. Replaces the untouched scaffold stub, or adds a new variant (`>=X`) if a real one exists; refuses a copy that is exactly pristine + the selected variant (no new change); rolls back unless it applies to pristine `X` |
 | `graft preview <id> [--version X] [--out dir]` | Apply a graft's variant to pristine upstream and write the modified files for inspection; installs nothing |
 | `graft variant add <id> --range R --module M [--verify-version X] [--note "…"]` | Register a new variant. Never edits existing variants. Narrows overlapping open-ended ranges (`--no-narrow` refuses instead). With `--verify-version`, rolls back unless every anchor matches there (the version must be inside the new range) |
-| `graft mark <id> [--status S] [--verified X] [--history "…"]` | Set status and `verified`, and append a History entry |
+| `graft mark <id> [--status S] [--verified X] [--history "…"] [--delete] [--no-install]` | Set status / `verified` and append History, or `--delete` a retired graft (unwiring its config and reinstalling) |
 
 ## The `graft-sync` skill
 
