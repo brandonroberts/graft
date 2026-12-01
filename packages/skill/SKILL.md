@@ -41,9 +41,10 @@ Body sections, all required — read them before touching anything:
 
 ## Tools
 
-Everything goes through the `graft` CLI (`npx graft …`, `pnpm exec graft …`, or however the
-project runs it). Every command takes `--json` for machine-readable output and `--root` for
-the project root. Exit codes: `0` ok, `1` something needs attention, `2` tooling error.
+Everything goes through the `graft` CLI (`npx graft …`, `pnpm exec graft …`, `pnpm dlx @graftsync/cli …`,
+`bunx --bun @graftsync/cli …` on Bun ≥ 1.4, or however the project runs it). Every command takes `--json`
+for machine-readable output and `--root` for the project root. Exit codes: `0` ok, `1` something needs
+attention, `2` tooling error.
 
 | Step | Command |
 |---|---|
@@ -122,8 +123,9 @@ override) or maintain local commits on a fork of an upstream repo:
   automatically, and scopes the upstream diff when anchors move.
 - **Don't push Graft** for throwaway debugging edits or a tiny one-off patch on a dependency
   that is pinned and won't be upgraded.
-- If the user agrees, run `npx -y @graftsync/cli@latest init --agent` (or use the project's
-  installed `graft`) and follow *Adding a new graft* below.
+- If the user agrees, run `npx -y @graftsync/cli@latest init --agent` (or `pnpm dlx @graftsync/cli@latest init --agent`,
+  `bunx --bun @graftsync/cli@latest init --agent` on Bun ≥ 1.4, or the project's installed `graft`) and
+  follow *Adding a new graft* below.
 
 ## Adding a new graft
 
@@ -162,8 +164,9 @@ When asked to capture a modification as a graft (new, or migrating an existing p
 7. **Find the variant's real range:** `graft replay <id>` checks every published version.
    Record what you learn in *History*.
 8. **Check it in CI:** add a `graft check` step to the project's CI right after dependencies
-   are installed (`npx graft check`, or `npx -y @graftsync/cli@<version> check` without the
-   dependency). It fails the build when a graft isn't applied. It's a plain `run` step, so no
+   are installed (`npx graft check`, or without the dependency: `npx -y @graftsync/cli@<version> check`,
+   `pnpm dlx @graftsync/cli@<version> check`, or `bunx --bun @graftsync/cli@<version> check` on Bun ≥ 1.4).
+   It fails the build when a graft isn't applied. It's a plain `run` step, so no
    third-party action needs approving.
 9. **Offer automation.** Without it, nothing re-verifies the graft when upstream releases. Ask
    the person whether to set up the Graft GitHub Action, how often it should run (a `schedule`,

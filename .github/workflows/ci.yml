@@ -51,3 +51,27 @@ jobs:
       - run: node packages/cli/dist/bin.js check
       # And they still behave like the pristine packages (Graft only checks that they fit).
       - run: pnpm test:grafts
+
+  bun:
+    name: Bun
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      # The ecosystem tests run against the real tools: the runners ship cargo, go and pip, not uv.
+      - run: pipx install uv
+      # Run the full test suite (in-process packages + spawned CLI) under Bun (>= 1.4).
+      - run: bun --bun node_modules/vitest/vitest.mjs run
+      # Dogfood: verify the CLI itself under Bun. (`pnpm test:grafts` relies on node:module
+      # registerHooks, which Bun does not implement yet, so it runs on Node in the matrix above.)
+      - run: bun --bun packages/cli/dist/bin.js check
+      - run: bun --bun packages/cli/dist/bin.js sync --quiet

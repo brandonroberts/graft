@@ -35,7 +35,10 @@ In ordinary CI you don't need the action for this: run the CLI right after insta
 ```yaml
       - run: npm ci --ignore-scripts
       - run: npx graft check                        # the project depends on @graftsync/cli
-      # or, without the dependency: npx -y @graftsync/cli@0.3.5 check
+      # or, without the dependency:
+      #   npx -y @graftsync/cli@0.3.6 check
+      #   pnpm dlx @graftsync/cli@0.3.6 check
+      #   bunx --bun @graftsync/cli@0.3.6 check     # Bun >= 1.4
 ```
 
 ## Usage
@@ -57,12 +60,23 @@ jobs:
       - uses: actions/setup-node@v7
         with: { node-version: 24 }
       - run: npm ci            # the project must depend on @graftsync/cli
-      - uses: brandonroberts/graft/packages/action@v0.3.5
+      - uses: brandonroberts/graft/packages/action@v0.3.6
         with:
           tags: latest         # only stable releases (see below)
 ```
 
-**Pin the action to a release tag** (`v<version>`, or that tag's commit SHA) and keep the CLI at the same version. A project that doesn't depend on `@graftsync/cli` (or isn't an npm project) passes it as `graft-command: npx -y @graftsync/cli@<version>`; the default, `npx --no-install graft`, needs the dependency. `@main` works but follows unreleased changes.
+**Pin the action to a release tag** (`v<version>`, or that tag's commit SHA) and keep the CLI at the same version. A project that doesn't depend on `@graftsync/cli` (or isn't an npm project) passes it as `graft-command: npx -y @graftsync/cli@<version>` (or `pnpm dlx @graftsync/cli@<version>`, or `bunx --bun @graftsync/cli@<version>` on Bun ≥ 1.4); the default, `npx --no-install graft`, needs the dependency. `@main` works but follows unreleased changes.
+
+**Bun projects** (Bun ≥ 1.4) can run the CLI under Bun by passing `--bun` in `graft-command` (GitHub-hosted runners already include `node` and `npm`, which the action harness and registry fetches still use):
+
+```yaml
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - uses: brandonroberts/graft/packages/action@v0.3.6
+        with:
+          graft-command: bunx --bun @graftsync/cli@0.3.6
+          tags: latest
+```
 
 **Prereleases:** the default `tags` (`latest,next,rc,beta`) proposes the highest newer version on any of them, so a beta of your dependency gets a sync PR. Set `tags: latest` to follow stable releases only.
 
@@ -74,9 +88,9 @@ Enable **Settings → Actions → General → Allow GitHub Actions to create and
       - uses: actions/setup-node@v7
         with: { node-version: 24 }
       - run: uv sync --locked            # or: python -m venv .venv && .venv/bin/pip install -r requirements.txt
-      - uses: brandonroberts/graft/packages/action@v0.3.5
+      - uses: brandonroberts/graft/packages/action@v0.3.6
         with:
-          graft-command: npx --yes @graftsync/cli@0.3.5   # 0.2.3 added Cargo, Go and PyPI
+          graft-command: npx --yes @graftsync/cli@0.3.6   # 0.2.3 added Cargo, Go and PyPI
 ```
 
 ## Tokens and pull requests
@@ -94,7 +108,7 @@ A **GitHub App token** (or a fine-grained PAT with contents, pull requests and i
         with:
           app-id: ${{ vars.GRAFT_APP_ID }}
           private-key: ${{ secrets.GRAFT_APP_PRIVATE_KEY }}
-      - uses: brandonroberts/graft/packages/action@v0.3.5
+      - uses: brandonroberts/graft/packages/action@v0.3.6
         with:
           github-token: ${{ steps.app-token.outputs.token }}
 ```
@@ -132,7 +146,7 @@ Each `graft sync` run shows in the job log as a collapsible group with Graft's p
 Example with Claude Code. Adjust the flags to your agent and your CLI version:
 
 ```yaml
-      - uses: brandonroberts/graft/packages/action@v0.3.5
+      - uses: brandonroberts/graft/packages/action@v0.3.6
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         with:

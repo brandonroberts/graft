@@ -56,15 +56,16 @@ Every adapter must follow these rules:
 
 ## Local setup
 
-Requires Node 22.22+, 24.15+, or 26+ and pnpm 10. All Graft packages are ESM only: import them with `import`; `require()` is not supported.
+Requires Node 22.22+, 24.15+, or 26+ (or Bun 1.4+ for running the CLI/tests) and pnpm 10. All Graft packages are ESM only: import them with `import`; `require()` is not supported.
 
 ```sh
 pnpm install
-pnpm build      # tsc -b across the workspace
-pnpm test       # vitest
-pnpm test:eval  # agent eval suite (see evals/README.md)
-pnpm lint       # oxlint
-pnpm format     # oxfmt (pnpm format:check in CI)
+pnpm build                                        # tsc -b across the workspace
+pnpm test                                         # vitest on Node
+bun --bun node_modules/vitest/vitest.mjs run      # vitest + CLI on Bun (>= 1.4)
+pnpm test:eval                                    # agent eval suite (see evals/README.md)
+pnpm lint                                         # oxlint
+pnpm format                                       # oxfmt (pnpm format:check in CI)
 pnpm graft status
 ```
 

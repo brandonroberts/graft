@@ -34,8 +34,9 @@ Paste this into Claude Code, Codex, Cursor or any agent that can run shell comma
 Set up Graft (https://github.com/brandonroberts/graft) in this repository so local modifications
 to upstream software keep working, and keep being re-verified, when upstream releases new versions.
 
-1. Run `npx -y @graftsync/cli@latest init --agent`, then read the graft-sync skill it installs.
-   Use that same CLI (`npx -y @graftsync/cli@latest …`) for every graft command below.
+1. Run `npx -y @graftsync/cli@latest init --agent` (or `pnpm dlx @graftsync/cli@latest init --agent`,
+   or `bunx --bun @graftsync/cli@latest init --agent` on Bun ≥ 1.4), then read the graft-sync skill
+   it installs. Use that same CLI command for every graft command below.
 2. Inspect this repository for modifications to upstream software: patch files (pnpm, bun, yarn,
    patch-package), vendored or overridden dependencies (including Cargo `[patch]`, Go `replace`,
    or Python overrides), or a fork relationship (such as an `upstream` git remote or commits on
@@ -144,22 +145,22 @@ graft replay <id> [--range R]                  # static checks across published 
 graft mark <id> --status upstreamed [--delete] # retire a graft (and optionally delete + unwire it)
 ```
 
-Every command accepts `--json` and `--root` (exit codes: `0` ok, `1` needs attention, `2` tooling error). Agents use the same CLI plus `show`, `preview`, `variant add`, and `mark`, guided by the [`graft-sync` skill](skills/graft-sync/SKILL.md) (installable into a repo with `graft init --agent` or `npx skills add brandonroberts/graft`). See [`docs/agents.md`](docs/agents.md) for the Claude Code plugin marketplace, a copy-paste `AGENTS.md` / `CLAUDE.md` snippet, agent commands, and writing Invariants.
+Every command accepts `--json` and `--root` (exit codes: `0` ok, `1` needs attention, `2` tooling error). The CLI runs on Node (22.22+ / 24.15+ / 26+) or Bun (1.4+ via `bunx --bun @graftsync/cli` or `bun run --bun graft`; `--bun` overrides the `#!/usr/bin/env node` shebang). Agents use the same CLI plus `show`, `preview`, `variant add`, and `mark`, guided by the [`graft-sync` skill](skills/graft-sync/SKILL.md) (installable into a repo with `graft init --agent` or `npx skills add brandonroberts/graft`). See [`docs/agents.md`](docs/agents.md) for the Claude Code plugin marketplace, a copy-paste `AGENTS.md` / `CLAUDE.md` snippet, agent commands, and writing Invariants.
 
 ## GitHub Action
 
 Run `graft check` in ordinary CI right after installing (no action needed):
 
 ```yaml
-- run: npx -y @graftsync/cli@0.3.5 check   # or: npx graft check
+- run: npx -y @graftsync/cli@0.3.6 check   # or: npx graft check / pnpm dlx @graftsync/cli@0.3.6 check / bunx --bun @graftsync/cli@0.3.6 check
 ```
 
 Use [`packages/action`](packages/action) to poll for newer upstream versions, run `graft sync`, open PRs, and hand failures to any `agent-command`:
 
 ```yaml
-- uses: brandonroberts/graft/packages/action@v0.3.5   # pin to a release tag matching the CLI
+- uses: brandonroberts/graft/packages/action@v0.3.6   # pin to a release tag matching the CLI
   with:
-    graft-command: npx -y @graftsync/cli@0.3.5        # omit if the project depends on @graftsync/cli
+    graft-command: npx -y @graftsync/cli@0.3.6        # or: pnpm dlx @graftsync/cli@0.3.6 / bunx --bun @graftsync/cli@0.3.6 (omit if the project depends on @graftsync/cli)
     tags: latest                                      # stable releases only
     agent-command: ''                                 # optional; see packages/action/README.md
 ```

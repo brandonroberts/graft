@@ -59,7 +59,7 @@ examples/angular-tr/                          a drop-in repo-mode setup for a re
 Rules:
 - **Logic lives in core and adapters.** The CLI is a thin front-end, and the Action and agents drive Graft through it.
 - **ESM only:** packages export only `import` conditions.
-- **Requirements:** Node `^22.22.2 || ^24.15.0 || >=26`, TypeScript 7 (`tsc -b`), vitest.
+- **Requirements:** Node `^22.22.2 || ^24.15.0 || >=26` (or Bun `>=1.4.0` for running the CLI), TypeScript 7 (`tsc -b`), vitest.
 
 ## 5. The graft format
 
@@ -340,6 +340,6 @@ pnpm lint                                    # oxlint, warnings fail
 pnpm format:check                            # oxfmt; `pnpm format` rewrites
 ```
 
-- **CI** (`.github/workflows/ci.yml`) runs the build, tests and graft checks on Node 22, 24 and 26 for every push and PR, and lint and format once on Node 24.
+- **CI** (`.github/workflows/ci.yml`) runs the build, tests and graft checks on Node 22, 24 and 26, runs the test suite and dogfood CLI checks (`check`, `sync --quiet`) under Bun (≥ 1.4; `pnpm test:grafts` stays on Node because Bun lacks `node:module` `registerHooks`), and runs lint and format once on Node 24.
 - **Releases** use Changesets; all `@graftsync/*` packages share one version. Add a changeset, version (`pnpm version-packages`, or let the Release workflow open a "Version packages" PR), then run **Release** manually: it publishes (npm stages new publishes for a few minutes), then tags `v<version>` and creates the GitHub release from the CLI changelog. Re-running Release backfills a missing tag. See [`development.md`](development.md#releasing). `@graftsync/cli` ships the root README: its `prepack` writes it in with links pointed at the `v<version>` tag (`tools/package-readme`), so those links resolve once Release has tagged, and images at the packed commit, which is on GitHub before the publish: npmjs.com fetches and caches README images on first render, and a tag URL was a 404 then (0.2.2-0.2.4 showed a broken image).
 - **Dogfood:** `pnpm install` applies the dogfood patches through pnpm. Don't edit a variant by hand; regenerate with the generator, or add a new variant with `graft variant add`.

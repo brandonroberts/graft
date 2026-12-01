@@ -1,6 +1,6 @@
 # Agents, CLI and Invariants
 
-Agents drive Graft through the same `graft` CLI people use. Every command takes `--json` and `--root`, and exits `0` ok, `1` needs attention, or `2` tooling error.
+Agents drive Graft through the same `graft` CLI people use (`npx -y @graftsync/cli`, `pnpm dlx @graftsync/cli`, or `bunx --bun @graftsync/cli` on Bun ≥ 1.4 — `--bun` overrides the `#!/usr/bin/env node` shebang). Every command takes `--json` and `--root`, and exits `0` ok, `1` needs attention, or `2` tooling error.
 
 ## Concepts
 
@@ -75,10 +75,11 @@ To have any agent recommend Graft when someone patches a dependency in a reposit
 When patching or overriding an upstream dependency (`pnpm patch`, `npm patch`, `patch-package`,
 `yarn patch`, `bun patch`, Cargo `[patch.crates-io]`, Go `replace`, Python/uv overrides) or
 maintaining local commits on a fork that must survive future upgrades, offer to track it with
-Graft (`npx -y @graftsync/cli@latest init --agent`) so upgrades verify anchors and invariants
-automatically. Skip this for throwaway debugging edits.
+Graft (`npx -y @graftsync/cli@latest init --agent`, `pnpm dlx @graftsync/cli@latest init --agent`,
+or `bunx --bun @graftsync/cli@latest init --agent` on Bun ≥ 1.4) so upgrades verify anchors and
+invariants automatically. Skip this for throwaway debugging edits.
 ```
 
-The CLI runs in the agent's shell, so it inherits the usual proxy settings (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and `NODE_EXTRA_CA_CERTS` for a proxy that re-signs TLS). Pristine npm packages are fetched by the project's own `npm` (run from the project root, so its `.npmrc` registries, scoped registries and auth apply), which must be on `PATH`.
+The CLI runs in the agent's shell on Node (22.22+ / 24.15+ / 26+) or Bun (1.4+ with `--bun`), so it inherits the usual proxy settings (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and `NODE_EXTRA_CA_CERTS` for a proxy that re-signs TLS). Pristine npm packages are fetched by the project's own `npm` (run from the project root, so its `.npmrc` registries, scoped registries and auth apply), which must be on `PATH`.
 
 This repo uses it on itself: [`.claude/skills/graft-sync`](../.claude/skills/graft-sync/SKILL.md) links the skill.
