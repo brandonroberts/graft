@@ -23,12 +23,14 @@ import semver from 'semver';
 import {
   distinctiveText,
   GraftError,
+  npmRegistryClient,
   rankFilesByContent,
   readInstalledFiles,
   renderPatch,
   runCommand,
   scopeFileDiff,
   updateGraft,
+  type NpmRegistryClient,
   type AnchorReport,
   type AnchorResult,
   type ApplyResult,
@@ -412,7 +414,7 @@ async function materialize(project: Project, graft: Graft, version: string, chan
 
 type PackInfo = { filename: string; name: string; version: string };
 
-/** Parse `npm pack --json` across npm < 12 (JSON array) and npm >= 12 (object keyed by package name). */
+/** Parse `npm pack --json` / `pnpm pack --json` across npm < 12 (array), npm >= 12 (keyed object), and pnpm (flat object). */
 export function parseNpmPackJson(output: string): PackInfo | undefined {
   const lines = output.split(/\r?\n/);
   const startLine = lines.findIndex((l) => /^\s*[[{]/.test(l));
@@ -426,13 +428,39 @@ export function parseNpmPackJson(output: string): PackInfo | undefined {
     }
   }
   if (endLine === -1) return undefined;
-  const parsed = JSON.parse(lines.slice(startLine, endLine + 1).join('\n')) as PackInfo[] | Record<string, PackInfo>;
-  return Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
+  const parsed = JSON.parse(lines.slice(startLine, endLine + 1).join('\n')) as PackInfo | PackInfo[] | Record<string, PackInfo>;
+  if (Array.isArray(parsed)) return parsed[0];
+  if (typeof (parsed as PackInfo).name === 'string' && typeof (parsed as PackInfo).version === 'string') {
+    return parsed as PackInfo;
+  }
+  return Object.values(parsed as Record<string, PackInfo>)[0];
+}
+
+function packSpec(client: NpmRegistryClient, destDir: string): { command: string; env: Record<string, string> } {
+  const q = `'${destDir.replaceAll("'", "'\\''")}'`;
+  if (client === 'pnpm') {
+    return {
+      // Env flags suppress prepack/prepare/postpack across both pnpm 10 (which rejects --ignore-scripts) and pnpm 12+.
+      command: `pnpm pack --pack-destination ${q}`,
+      env: { npm_config_ignore_scripts: 'true', pnpm_config_ignore_scripts: 'true', PNPM_CONFIG_UPDATE_NOTIFIER: 'false' },
+    };
+  }
+  if (client === 'bun') {
+    return {
+      command: `bun pm pack --ignore-scripts --destination ${q}`,
+      env: {},
+    };
+  }
+  return {
+    command: `npm pack --ignore-scripts --json --pack-destination ${q}`,
+    env: { npm_config_update_notifier: 'false' },
+  };
 }
 
 /** A builder that rebases, builds and packs the fork for `version` into a temp dir. */
 function tarballBuilder(project: Project, graft: Graft, version: string, change: ForkChange): TarballBuilder {
   return async () => {
+    const client = npmRegistryClient(project.config);
     const cfg = forkConfig(graft);
     const tree = await materialize(project, graft, version, change);
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'graft-fork-pack-'));
@@ -446,23 +474,35 @@ function tarballBuilder(project: Project, graft: Graft, version: string, change:
           );
       }
       // Scripts are not run: `fork.build` is where building happens, explicitly.
-      const pack = await runCommand(`npm pack --ignore-scripts --json --pack-destination '${tmp.replaceAll("'", "'\\''")}'`, {
+      const { command, env } = packSpec(client, tmp);
+      const pack = await runCommand(command, {
         cwd: tree.pkgDir,
-        env: { npm_config_update_notifier: 'false' },
+        env,
         timeoutMs: 10 * 60_000,
         maxOutput: 2_000_000,
       });
-      if (!pack.passed) throw new GraftError(`graft "${graft.id}": npm pack failed:\n${pack.output.slice(-3000)}`, 'fork/pack');
-      const info = parseNpmPackJson(pack.output);
-      if (!info) throw new GraftError(`graft "${graft.id}": npm pack printed no package`, 'fork/pack');
-      const pkg = graft.frontmatter.rootstock.package;
-      if (info.name !== pkg || info.version !== version) {
+      if (!pack.passed) throw new GraftError(`graft "${graft.id}": ${client} pack failed:\n${pack.output.slice(-3000)}`, 'fork/pack');
+      const tgzFiles = (await readdir(tmp)).filter((f) => f.endsWith('.tgz'));
+      if (tgzFiles.length !== 1) {
         throw new GraftError(
-          `graft "${graft.id}": ${tagFor(cfg, version)} packs as ${info.name}@${info.version}, not ${pkg}@${version}; check fork.tag and fork.dir`,
+          `graft "${graft.id}": ${client} pack wrote ${tgzFiles.length === 0 ? 'no tarball' : `${tgzFiles.length} tarballs (${tgzFiles.join(', ')})`}`,
+          'fork/pack',
+        );
+      }
+      const file = path.join(tmp, tgzFiles[0]!);
+      const contents = await tarballContents(file);
+      const rawManifest =
+        contents.get('package/package.json') ?? [...contents.entries()].find(([k]) => /^[^/]+\/package\.json$/.test(k))?.[1];
+      if (!rawManifest) throw new GraftError(`graft "${graft.id}": packed tarball has no package.json`, 'fork/pack');
+      const manifest = JSON.parse(rawManifest.toString('utf8')) as { name?: string; version?: string };
+      const pkg = graft.frontmatter.rootstock.package;
+      if (manifest.name !== pkg || manifest.version !== version) {
+        throw new GraftError(
+          `graft "${graft.id}": ${tagFor(cfg, version)} packs as ${manifest.name}@${manifest.version}, not ${pkg}@${version}; check fork.tag and fork.dir`,
           'fork/pack-mismatch',
         );
       }
-      return { file: path.join(tmp, info.filename.replace(/^@/, '').replace('/', '-')), tmp };
+      return { file, tmp };
     } catch (err) {
       await rm(tmp, { recursive: true, force: true });
       throw err;
@@ -526,7 +566,15 @@ function hunkAnchors(patch: FilePatch, content: string | undefined): AnchorResul
  * Environment, fetch, git, or config failures that an agent cannot fix by editing a variant.
  * Rethrowing them lets `sync` report `outcome: 'error'` (exit 2) instead of `needs-agent` (exit 1).
  */
-const FORK_TOOLING_ERRORS = new Set(['fork/partial-clone', 'fork/git', 'fork/config', 'fork/ecosystem', 'fork/no-commit', 'fork/no-base']);
+const FORK_TOOLING_ERRORS = new Set([
+  'fork/partial-clone',
+  'fork/git',
+  'fork/config',
+  'fork/ecosystem',
+  'fork/no-commit',
+  'fork/no-base',
+  'config/invalid',
+]);
 const isForkToolingError = (err: unknown): boolean => !(err instanceof GraftError) || FORK_TOOLING_ERRORS.has(err.code);
 
 export function createForkAdapter(): MechanismAdapter {

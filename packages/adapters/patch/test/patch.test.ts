@@ -1020,3 +1020,52 @@ describe('version-pinned patchedDependencies keys (mechanisms.patch.pinKeys, #83
     expect(report.grafts[0]!.reasons.join('\n')).toMatch(/mechanisms\.patch\.pinKeys must be a boolean/);
   });
 });
+
+describe('tooling errors in patch adapter (#124)', () => {
+  it('reports upstream/fetch failures as tooling errors (exit 2, outcome error), never needs-agent', async () => {
+    const { root, upstream } = await fixture('1.0.0');
+    const project = await Project.open({ root, adapters: [patchAdapter], upstream });
+    const graft = await project.get('add-c');
+
+    // DirectoryUpstreamSource throws upstream/fetch when the target version is unavailable.
+    await expect(checkAnchors(project, 'add-c', '9.9.9')).rejects.toMatchObject({ code: 'upstream/fetch' });
+    await expect(patchAdapter.apply(project.context(graft), { version: '9.9.9' })).rejects.toMatchObject({ code: 'upstream/fetch' });
+
+    const report = await sync(project, { version: '9.9.9', dryRun: true, writeReport: false });
+    expect(report.exitCode).toBe(2);
+    expect(report.grafts[0]).toMatchObject({ outcome: 'error' });
+    expect(report.grafts[0]!.reasons.join('\n')).toMatch(/no local directory for lib@9\.9\.9/);
+  });
+
+  it('reports missing registry client binary on PATH as exit 2 (error), never needs-agent', async () => {
+    const { root } = await fixture('1.0.0');
+    await mkdir(path.join(root, 'node_modules/lib'), { recursive: true });
+    await writeFile(path.join(root, 'node_modules/lib/package.json'), JSON.stringify({ name: 'lib', version: '1.0.0' }));
+    // Use the real NpmUpstreamSource (no injected DirectoryUpstreamSource) with an empty PATH.
+    const project = await Project.open({ root, adapters: [patchAdapter] });
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = path.join(root, 'empty-bin');
+    try {
+      await expect(checkAnchors(project, 'add-c')).rejects.toMatchObject({
+        code: 'upstream/fetch',
+        message: expect.stringMatching(/npm was not found on PATH/),
+      });
+      const report = await sync(project, { dryRun: true, writeReport: false });
+      expect(report.exitCode).toBe(2);
+      expect(report.grafts[0]).toMatchObject({ outcome: 'error' });
+      expect(report.grafts[0]!.reasons.join('\n')).toMatch(/npm was not found on PATH/);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('rejects unknown ecosystems.npm.registryClient with config/invalid (exit 2)', async () => {
+    const { root } = await fixture('1.0.0');
+    await writeFile(path.join(root, '.grafts/config.json'), JSON.stringify({ ecosystems: { npm: { registryClient: 'yarn' } } }));
+    const project = await Project.open({ root, adapters: [patchAdapter] });
+    await expect(checkAnchors(project, 'add-c', '1.0.0')).rejects.toMatchObject({ code: 'config/invalid' });
+    await expect(sync(project, { version: '1.0.0', dryRun: true, writeReport: false })).rejects.toMatchObject({
+      code: 'config/invalid',
+    });
+  });
+});

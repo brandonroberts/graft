@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { semverScheme } from '@graftsync/spec';
@@ -55,6 +56,26 @@ export interface UpstreamSource {
   installSpec(pkg: string, version: string): string;
 }
 
+/** Supported CLI clients for reading the npm registry and packing npm fork tarballs. */
+export type NpmRegistryClient = 'npm' | 'pnpm' | 'bun';
+export const NPM_REGISTRY_CLIENTS: readonly NpmRegistryClient[] = ['npm', 'pnpm', 'bun'];
+
+/**
+ * Resolve `ecosystems.npm.registryClient` from `.grafts/config.json` (default `npm`).
+ * Fails loudly with `config/invalid` on unknown values.
+ */
+export function npmRegistryClient(config: { ecosystems?: Partial<Record<string, Record<string, unknown>>> }): NpmRegistryClient {
+  const raw = (config.ecosystems?.npm as { registryClient?: unknown } | undefined)?.registryClient;
+  if (raw === undefined) return 'npm';
+  if (typeof raw === 'string' && (NPM_REGISTRY_CLIENTS as readonly string[]).includes(raw)) {
+    return raw as NpmRegistryClient;
+  }
+  throw new GraftError(
+    `.grafts/config.json: ecosystems.npm.registryClient must be one of ${NPM_REGISTRY_CLIENTS.join(', ')} (got ${JSON.stringify(raw)})`,
+    'config/invalid',
+  );
+}
+
 /**
  * Merge `resolveFrom` and `ecosystems.npm.resolveFrom` (`ecosystems.npm` wins), resolving
  * every path against `root`. Single source of truth for workspace-scoped npm resolution.
@@ -85,6 +106,8 @@ export interface NpmUpstreamOptions {
    * where the dependency is declared by a workspace package rather than the root.
    */
   resolveFrom?: Record<string, string>;
+  /** CLI client used to query the npm registry (`npm` | `pnpm` | `bun`; default `npm`). */
+  registryClient?: NpmRegistryClient;
 }
 
 /** The Plug'n'Play runtime (yarn 2+ `.pnp.cjs`) governing `from`, walking up; undefined without PnP. */
@@ -330,34 +353,39 @@ function uniqueDirs(dirs: (string | undefined)[]): string[] {
 }
 
 /**
- * Run the project's npm, from the project root, so the project's `.npmrc` applies (registries,
- * scoped registries, auth, proxies). Asking npm itself keeps Graft's own dependencies small.
+ * Run the configured npm registry client (`npm`, `pnpm`, or `bun`) from the project root so the
+ * project's registry configuration (`.npmrc`, `pnpm-workspace.yaml`, `bunfig.toml`) applies.
  */
-async function npm(args: string[], cwd: string): Promise<string> {
+async function runRegistryClient(client: NpmRegistryClient, args: string[], cwd: string): Promise<string> {
   try {
-    const { stdout } = await promisify(execFile)('npm', args, {
+    const { stdout } = await promisify(execFile)(client, args, {
       cwd,
       maxBuffer: 64 * 1024 * 1024,
       timeout: 5 * 60_000,
       shell: process.platform === 'win32',
       // A project pinned to another package manager (Corepack or devEngines.packageManager)
-      // or with a .npmrc min-release-age must not stop us from asking npm for read-only
-      // registry metadata/tarballs (cooldown filtering happens in versions(), and installs
-      // still enforce the project's policy).
+      // or with a .npmrc / pnpm-workspace.yaml release-age cooldown must not stop read-only
+      // registry queries (cooldown filtering happens in versions(), and installs still enforce
+      // the project's policy).
       env: {
         ...process.env,
         COREPACK_ENABLE_STRICT: '0',
         npm_config_force: 'true',
         npm_config_min_release_age: '0',
+        npm_config_minimum_release_age: '0',
         npm_config_update_notifier: 'false',
         npm_config_fund: 'false',
+        PNPM_CONFIG_MINIMUM_RELEASE_AGE: '0',
+        PNPM_CONFIG_UPDATE_NOTIFIER: 'false',
       },
     });
     return stdout;
   } catch (err) {
-    const e = err as { stderr?: string; message: string; code?: string };
-    if (e.code === 'ENOENT') throw new Error('npm was not found on PATH (Graft uses it to fetch pristine packages)', { cause: err });
-    const detail = (e.stderr || e.message)
+    const e = err as { stderr?: string; stdout?: string; message: string; code?: string };
+    if (e.code === 'ENOENT') {
+      throw new Error(`${client} was not found on PATH (Graft uses it to fetch pristine packages)`, { cause: err });
+    }
+    const detail = (e.stderr || e.stdout || e.message)
       .trim()
       .split('\n')
       .filter((l) => !/^npm (notice|warn)/.test(l))
@@ -367,9 +395,12 @@ async function npm(args: string[], cwd: string): Promise<string> {
   }
 }
 
-/** JSON from npm's stdout, ignoring any lines printed before it. */
-const npmJson = (stdout: string): unknown =>
-  JSON.parse(stdout.slice(Math.min(...['[', '{'].map((c) => stdout.indexOf(c)).filter((i) => i >= 0))));
+/** JSON from a registry client's stdout, ignoring any non-JSON lines printed before it. */
+const parseClientJson = (stdout: string, label: string): unknown => {
+  const starts = ['[', '{'].map((c) => stdout.indexOf(c)).filter((i) => i >= 0);
+  if (!starts.length) throw new Error(`${label} returned no JSON output`);
+  return JSON.parse(stdout.slice(Math.min(...starts)));
+};
 
 /**
  * Combine a primary installed copy with every copy found under `roots`' `node_modules` trees,
@@ -394,9 +425,68 @@ export async function mergeInstalledCopies(
   return [primary, ...rest];
 }
 
-/** Default source: pristine package contents from the npm registry (fetched by npm), cached per version. */
+export interface NpmDistInfo {
+  tarball: string;
+  integrity?: string;
+  shasum?: string;
+}
+
+/**
+ * Parse the JSON output of `<client> view|info <pkg>@<version> dist --json`.
+ * Unwraps single-element arrays (npm 12+ / pnpm < 12 passthrough) and fails loudly if no HTTP(S)
+ * tarball URL is present.
+ */
+export function parseNpmViewDist(raw: unknown, label = 'registry client'): NpmDistInfo {
+  const entry = Array.isArray(raw) ? raw.at(-1) : raw;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`${label} returned an unexpected JSON shape for dist`);
+  }
+  const info = entry as { tarball?: unknown; integrity?: unknown; shasum?: unknown };
+  if (typeof info.tarball !== 'string' || !/^https?:\/\//.test(info.tarball)) {
+    throw new Error(`${label} returned no valid dist.tarball URL`);
+  }
+  return {
+    tarball: info.tarball,
+    ...(typeof info.integrity === 'string' && info.integrity.trim() ? { integrity: info.integrity.trim() } : {}),
+    ...(typeof info.shasum === 'string' && info.shasum.trim() ? { shasum: info.shasum.trim() } : {}),
+  };
+}
+
+const SRI_STRENGTH = ['sha512', 'sha384', 'sha256', 'sha1'] as const;
+
+/** Verify downloaded tarball bytes against `dist.integrity` (SRI) or `dist.shasum` (SHA-1). */
+export function verifyTarballIntegrity(bytes: Buffer, dist: Pick<NpmDistInfo, 'integrity' | 'shasum'>): void {
+  if (dist.integrity) {
+    const tokens = dist.integrity
+      .split(/\s+/)
+      .map((t) => /^(sha512|sha384|sha256|sha1)-([A-Za-z0-9+/=]+)$/.exec(t))
+      .filter((m): m is RegExpExecArray => Boolean(m));
+    if (!tokens.length) throw new Error(`unsupported tarball integrity format: ${dist.integrity}`);
+    tokens.sort(
+      (a, b) => SRI_STRENGTH.indexOf(a[1] as (typeof SRI_STRENGTH)[number]) - SRI_STRENGTH.indexOf(b[1] as (typeof SRI_STRENGTH)[number]),
+    );
+    const [, alg, expected] = tokens[0]!;
+    const actual = createHash(alg!).update(bytes).digest('base64');
+    if (actual !== expected) {
+      throw new Error(`tarball integrity mismatch (${alg}: expected ${expected}, got ${actual})`);
+    }
+    return;
+  }
+  if (dist.shasum) {
+    const actual = createHash('sha1').update(bytes).digest('hex');
+    if (actual !== dist.shasum.toLowerCase()) {
+      throw new Error(`tarball shasum mismatch (expected ${dist.shasum}, got ${actual})`);
+    }
+  }
+}
+
+/** Default source: pristine package contents from the npm registry, cached per version. */
 export class NpmUpstreamSource implements UpstreamSource {
   constructor(private readonly options: NpmUpstreamOptions) {}
+
+  private get client(): NpmRegistryClient {
+    return this.options.registryClient ?? 'npm';
+  }
 
   private spec(pkg: string, version: string): string {
     const template = this.options.specs?.[pkg];
@@ -443,21 +533,55 @@ export class NpmUpstreamSource implements UpstreamSource {
     await mkdir(path.dirname(dest), { recursive: true });
     const tmp = `${dest}.tmp-${process.pid}`;
     try {
-      // npm downloads the tarball (through its own cache) without running any scripts.
-      await mkdir(path.join(tmp, 'tgz'), { recursive: true });
-      await npm(['pack', spec, '--json', '--ignore-scripts', '--pack-destination', path.join(tmp, 'tgz')], this.options.root);
-      const tgz = (await readdir(path.join(tmp, 'tgz'))).find((f) => f.endsWith('.tgz'));
-      if (!tgz) throw new Error('npm pack wrote no tarball');
+      let tgzFile: string;
+      if (spec.startsWith('file:')) {
+        const localPath = spec.slice(5);
+        if (!(await stat(localPath).catch(() => null))?.isFile()) {
+          throw new Error(`local tarball not found: ${localPath}`);
+        }
+        tgzFile = localPath;
+      } else if (this.client === 'npm') {
+        // npm downloads the tarball (through its own cache and .npmrc auth/proxies) without running scripts.
+        await mkdir(path.join(tmp, 'tgz'), { recursive: true });
+        await runRegistryClient(
+          'npm',
+          ['pack', spec, '--json', '--ignore-scripts', '--pack-destination', path.join(tmp, 'tgz')],
+          this.options.root,
+        );
+        const tgz = (await readdir(path.join(tmp, 'tgz'))).find((f) => f.endsWith('.tgz'));
+        if (!tgz) throw new Error('npm pack wrote no tarball');
+        tgzFile = path.join(tmp, 'tgz', tgz);
+      } else {
+        // pnpm pack and bun pm pack only pack local directories, so resolve dist.tarball through the
+        // configured client (picking up its registry/scope config) and fetch + integrity-check it directly.
+        const args = this.client === 'bun' ? ['info', spec, 'dist', '--json'] : ['view', spec, 'dist', '--json'];
+        const label = `${this.client} ${args[0]}`;
+        const dist = parseNpmViewDist(parseClientJson(await runRegistryClient(this.client, args, this.options.root), label), label);
+        const res = await fetch(dist.tarball, {
+          headers: { 'user-agent': 'graft (https://github.com/brandonroberts/graft)' },
+        });
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(
+            `GET ${dist.tarball}: ${res.status} ${res.statusText} (authenticated/private registry tarball downloads are not supported with ecosystems.npm.registryClient "${this.client}"; use "npm" or configure ecosystems.npm.upstream)`,
+          );
+        }
+        if (!res.ok) throw new Error(`GET ${dist.tarball}: ${res.status} ${res.statusText}`);
+        const bytes = Buffer.from(await res.arrayBuffer());
+        verifyTarballIntegrity(bytes, dist);
+        await mkdir(path.join(tmp, 'tgz'), { recursive: true });
+        tgzFile = path.join(tmp, 'tgz', 'package.tgz');
+        await writeFile(tgzFile, bytes);
+      }
       const out = path.join(tmp, 'package');
-      await mkdir(out);
-      await tarExtract({ file: path.join(tmp, 'tgz', tgz), cwd: out, strip: 1 });
+      await mkdir(out, { recursive: true });
+      await tarExtract({ file: tgzFile, cwd: out, strip: 1 });
       if (!existsSync(path.join(out, 'package.json'))) throw new Error('the tarball has no package.json');
       await rm(dest, { recursive: true, force: true });
       await rename(out, dest);
       await rm(tmp, { recursive: true, force: true });
     } catch (err) {
       await rm(tmp, { recursive: true, force: true });
-      throw new GraftError(`could not fetch ${spec}: ${(err as Error).message}`, 'upstream/fetch');
+      throw new GraftError(`could not fetch ${spec}: ${(err as Error).message}`, 'upstream/fetch', { cause: err });
     }
     return dest;
   }
@@ -467,28 +591,33 @@ export class NpmUpstreamSource implements UpstreamSource {
       const policy = readNpmReleaseAgePolicy(this.options.root);
       const hasCooldown = (policy.npmMs ?? 0) > 0 || (policy.pnpmMs ?? 0) > 0;
       const fields = hasCooldown ? ['versions', 'dist-tags', 'time'] : ['versions', 'dist-tags'];
-      const parsed = parseNpmViewVersions(npmJson(await npm(['view', pkg, ...fields, '--json'], this.options.root)));
+      const args = this.client === 'bun' ? ['info', pkg, ...fields, '--json'] : ['view', pkg, ...fields, '--json'];
+      const label = `${this.client} ${args[0]}`;
+      const parsed = parseNpmViewVersions(parseClientJson(await runRegistryClient(this.client, args, this.options.root), label), label);
       return hasCooldown ? filterVersionsByReleaseAge(pkg, parsed, policy) : { versions: parsed.versions, distTags: parsed.distTags };
     } catch (err) {
-      throw new GraftError(`could not read versions of ${pkg}: ${(err as Error).message}`, 'upstream/versions');
+      throw new GraftError(`could not read versions of ${pkg}: ${(err as Error).message}`, 'upstream/versions', { cause: err });
     }
   }
 }
 
 /**
- * Parse the JSON output of `npm view <pkg> versions dist-tags [time] --json`.
- * npm < 12 returns `{ versions, "dist-tags", time? }`, whereas npm 12+ wraps the object in a
- * single-element array `[{ versions, "dist-tags", time? }]`. Fails loudly on unexpected/empty
+ * Parse the JSON output of `npm view` / `pnpm view` / `bun info` for `versions dist-tags [time] --json`.
+ * npm < 12 and pnpm 12 return `{ versions, "dist-tags", time? }`, whereas npm 12+ wraps the object
+ * in a single-element array `[{ versions, "dist-tags", time? }]`. Fails loudly on unexpected/empty
  * shapes so registry format changes never silently look "up to date".
  */
-export function parseNpmViewVersions(raw: unknown): {
+export function parseNpmViewVersions(
+  raw: unknown,
+  label = 'npm view',
+): {
   versions: string[];
   distTags: Record<string, string>;
   time?: Record<string, string>;
 } {
   const entry = Array.isArray(raw) ? raw.at(-1) : raw;
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-    throw new Error('npm view returned an unexpected JSON shape (expected an object or non-empty array of objects)');
+    throw new Error(`${label} returned an unexpected JSON shape (expected an object or non-empty array of objects)`);
   }
   const info = entry as {
     versions?: string | string[];
@@ -499,7 +628,7 @@ export function parseNpmViewVersions(raw: unknown): {
   const distTags =
     info['dist-tags'] && typeof info['dist-tags'] === 'object' && !Array.isArray(info['dist-tags']) ? { ...info['dist-tags'] } : {};
   if (!versions.length && !Object.keys(distTags).length) {
-    throw new Error('npm view returned no versions or dist-tags');
+    throw new Error(`${label} returned no versions or dist-tags`);
   }
   const time = info.time && typeof info.time === 'object' && !Array.isArray(info.time) ? { ...info.time } : undefined;
   return { versions, distTags, ...(time ? { time } : {}) };

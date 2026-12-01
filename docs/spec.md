@@ -343,7 +343,7 @@ Optional. MUST be valid JSON if present. All keys are optional.
 
 | Key | Type | Meaning |
 |---|---|---|
-| `ecosystems` | `{ [ecosystem]: object }` | Ecosystem options (§10). `ecosystems.npm` takes `upstream` and `resolveFrom` (below), which win over the top-level keys. Every `ecosystems.<name>` takes `upgrade` (below, keyed by bare package name), which wins over the top-level map for that ecosystem; a value that isn't an object is `config/invalid`. |
+| `ecosystems` | `{ [ecosystem]: object }` | Ecosystem options (§10). `ecosystems.npm` takes `upstream` and `resolveFrom` (below), which win over the top-level keys, and `registryClient` (`"npm"` \| `"pnpm"` \| `"bun"`, default `"npm"`, §10.1). Every `ecosystems.<name>` takes `upgrade` (below, keyed by bare package name), which wins over the top-level map for that ecosystem; a value that isn't an object is `config/invalid`. |
 | `upstream` | `{ [package]: string }` | npm: spec template used instead of the npm registry to fetch and install the package. `{version}` is substituted; relative `file:` paths resolve against `.grafts/`. Example: `{ "lib": "file:../mirror/lib-{version}" }`. |
 | `resolveFrom` | `{ [package]: string }` | npm: directory, relative to the project root, whose `node_modules` resolution determines the installed version (for monorepos where a workspace package declares the dependency). Example: `{ "semver": "packages/core" }`. |
 | `upgrade` | `{ [package]: string \| { command: string, timeoutMinutes?: number, needsAgentIf?: { exists?: string \| string[], output?: string, command?: string } } }` | The project's own upgrade command for a rootstock package, run by `sync --install` instead of the tooling's single-package install (§6), in any ecosystem. For upgrades that also move companion packages or run migrations (e.g. `nx migrate`, `ng update`). Lookup order: `ecosystems.<ecosystem>.upgrade[<name>]`, then `upgrade["<ecosystem>:<name>"]`, then `upgrade[<name>]`. `{version}` (required, else `config/invalid`) and `{package}` are substituted. The object form sets how long the command may run (`timeoutMinutes`, a positive number, else `config/invalid`; default 30; a command that runs past it is stopped with everything it started and is `install/failed`) and optional `needsAgentIf` checks run after the command succeeds: `exists` (glob(s) relative to the project root), `output` (RegExp tested against ANSI-stripped output), and/or `command` (shell command with `{package}`/`{version}` substituted; exit `0` triggers hand-off; timeout or exit 126/127 fails with `install/failed`). Any match marks the grafts `needs-agent` (exit code 1, `verified` unchanged) instead of `green`. Example: `{ "nx": { "command": "pnpm nx migrate {version} && pnpm nx migrate --run-migrations --agentic", "timeoutMinutes": 60, "needsAgentIf": { "exists": [".nx/migrate-runs/*/run.json", "migrations.json"] } } }`. |
@@ -446,7 +446,9 @@ overrides, so it is for `rootstock.ecosystem: npm` only; any other ecosystem is 
 - Anchors are that diff's hunks, located in the upstream source at `tag(version)` (fuzz 0). The
   change is "likely upstreamed" when its reverse applies to the target tag.
 - To install a version, the tooling rebases the change onto `tag(version)`, runs `fork.build`
-  if set, packs the package with `npm pack --ignore-scripts`, and MUST verify that it packs as
+  if set, packs the package without running lifecycle scripts using `ecosystems.npm.registryClient`
+  (default `npm`: `npm pack --ignore-scripts`; `pnpm`: `pnpm pack` with ignore-scripts; `bun`:
+  `bun pm pack --ignore-scripts`), and MUST verify from the packed manifest that it packs as
   `rootstock.package@version`. It commits the result as `.grafts/.vendor/<pkg>-<version>.tgz`
   and points overrides and the root dependency at it. The tooling MUST NOT push to the fork.
 - At the installed version, checks MUST verify the committed tarball equals a fresh build and
@@ -523,16 +525,26 @@ it.
 
 ### 10.1 npm
 
-- **Pristine:** `npm pack <pkg>@<version>`, run from the project root so its `.npmrc` applies
-  (with `npm_config_min_release_age=0` so read-only tarball inspection is not blocked by a local
-  `.npmrc` cooldown), or `ecosystems.npm.upstream` (alias `upstream`).
-- **Versions:** `npm view <pkg> versions dist-tags`. When the project configures a release-age
-  cooldown (`.npmrc` `min-release-age` in days with `min-release-age-exclude[]`, or
-  `pnpm-workspace.yaml` `minimumReleaseAge` in minutes with `minimumReleaseAgeExclude`), Graft
-  also requests `time` and filters out versions younger than the cooldown (falling back `latest`
-  to the highest eligible stable version) so `outdated` does not recommend releases the package
-  manager will refuse. When `pnpm-workspace.yaml` sets `minimumReleaseAge`, pnpm's cooldown and
-  exclusions govern over `.npmrc`.
+- **Registry client (`ecosystems.npm.registryClient`):** `"npm"` (default), `"pnpm"` (pnpm ≥ 12
+  to run without `npm`), or `"bun"` (Bun with `bun info`); any other value is `config/invalid`.
+  Controls which CLI reads the npm registry and packs `fork` package-mode tarballs.
+- **Pristine:** for `file:` specs (`ecosystems.npm.upstream`, alias `upstream`), local directories
+  are read in place and local `.tgz` files are extracted directly. For registry specs: with
+  `registryClient: "npm"` (default), `npm pack <pkg>@<version>` run from the project root so its
+  `.npmrc` applies (with `npm_config_min_release_age=0` so read-only tarball inspection is not
+  blocked by a local `.npmrc` cooldown); with `"pnpm"` or `"bun"`, `pnpm view` / `bun info`
+  resolves `dist` (`tarball`, `integrity`, `shasum`) using the project's registry configuration,
+  and Graft fetches `dist.tarball` directly and verifies `dist.integrity` (or `dist.shasum`)
+  before extracting (failing loudly with `upstream/fetch` on `401`/`403` for authenticated private
+  registries, integrity mismatches, or missing clients). Pristine fetch failures (`upstream/fetch`)
+  are tooling errors (exit `2`, `outcome: "error"` in `sync`), never `needs-agent`.
+- **Versions:** `npm view` / `pnpm view` / `bun info` for `<pkg> versions dist-tags --json`. When
+  the project configures a release-age cooldown (`.npmrc` `min-release-age` in days with
+  `min-release-age-exclude[]`, or `pnpm-workspace.yaml` `minimumReleaseAge` in minutes with
+  `minimumReleaseAgeExclude`), Graft also requests `time` and filters out versions younger than
+  the cooldown (falling back `latest` to the highest eligible stable version) so `outdated` does
+  not recommend releases the package manager will refuse. When `pnpm-workspace.yaml` sets
+  `minimumReleaseAge`, pnpm's cooldown and exclusions govern over `.npmrc`.
 - **Installed copy:** `node_modules/<pkg>` walking up from the project root (or
   `ecosystems.npm.resolveFrom`), or through Plug'n'Play.
 - **Install and appliers:** §8 and §9.1. pnpm installs with `pnpm update -r <pkg>@<T> …`, except

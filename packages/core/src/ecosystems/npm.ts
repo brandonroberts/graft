@@ -15,7 +15,7 @@ import {
   updatePnpmPackageExtensions,
 } from '../install.js';
 import { findSiblings } from '../siblings.js';
-import { npmResolveFrom, NpmUpstreamSource } from '../upstream.js';
+import { npmRegistryClient, npmResolveFrom, NpmUpstreamSource } from '../upstream.js';
 
 /** npm packages, installed by pnpm, npm, yarn, bun or upm (spec §8). */
 export const npmEcosystem: Ecosystem = {
@@ -31,6 +31,7 @@ export const npmEcosystem: Ecosystem = {
       specs,
       specBase: project.graftsDir,
       resolveFrom: npmResolveFrom(project.config, project.root),
+      registryClient: npmRegistryClient(project.config),
     });
   },
   detect: (root) => detectPackageManager(root),

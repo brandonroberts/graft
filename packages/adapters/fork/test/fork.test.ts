@@ -229,14 +229,107 @@ describe('fork mechanism: sync, scoped diffs, validation', () => {
     expect(missingReport.grafts[0]!.reasons.join('\n')).toMatch(/git fetch .* fork .*failed/);
   });
 
-  it('parses npm pack --json output from both npm < 12 (array) and npm >= 12 (object) with trailing notices', () => {
+  it('parses npm pack --json output from npm < 12 (array), npm >= 12 (keyed object), and pnpm (flat object) with trailing notices', () => {
     const legacy = `npm warn something\n[\n  {\n    "name": "lib",\n    "version": "1.0.0",\n    "filename": "lib-1.0.0.tgz"\n  }\n]\nnpm notice\nnpm notice New patch version available!\n`;
     expect(parseNpmPackJson(legacy)).toMatchObject({ name: 'lib', version: '1.0.0', filename: 'lib-1.0.0.tgz' });
 
     const npm12 = `{\n  "lib": {\n    "name": "lib",\n    "version": "2.0.0",\n    "filename": "lib-2.0.0.tgz",\n    "files": [{ "path": "index.js" }],\n    "bundled": []\n  }\n}\nnpm notice New patch version available!\n`;
     expect(parseNpmPackJson(npm12)).toMatchObject({ name: 'lib', version: '2.0.0', filename: 'lib-2.0.0.tgz' });
 
+    const pnpmFlat = `{\n  "name": "@scope/lib",\n  "version": "3.0.0",\n  "filename": "/tmp/out/scope-lib-3.0.0.tgz",\n  "files": [{ "path": "index.js" }]\n}\n`;
+    expect(parseNpmPackJson(pnpmFlat)).toMatchObject({ name: '@scope/lib', version: '3.0.0', filename: '/tmp/out/scope-lib-3.0.0.tgz' });
+
     expect(parseNpmPackJson('no json here')).toBeUndefined();
+  });
+
+  it('packs fork tarballs via ecosystems.npm.registryClient pnpm (rewriting catalog: and skipping prepack) and bun (#124)', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'graft-fork-clients-'));
+    const upstream = path.join(root, 'upstream');
+    const prepackMarker = path.join(root, 'prepack-ran');
+    await mkdir(path.join(upstream, 'packages/lib'), { recursive: true });
+    gitIn(upstream, 'init', '-q');
+    await writeFile(path.join(upstream, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\ncatalog:\n  ms: ^2.1.3\n');
+    await writeFile(
+      path.join(upstream, 'packages/lib/package.json'),
+      JSON.stringify(
+        {
+          name: '@scope/lib',
+          version: '1.0.0',
+          dependencies: { ms: 'catalog:' },
+          scripts: { prepack: `node -e "require('fs').writeFileSync(${JSON.stringify(prepackMarker)}, 'ran')"` },
+        },
+        null,
+        2,
+      ),
+    );
+    await writeFile(path.join(upstream, 'packages/lib/index.js'), V1);
+    gitIn(upstream, 'add', '-A');
+    gitIn(upstream, 'commit', '-q', '-m', 'release 1.0.0');
+    gitIn(upstream, 'tag', 'v1.0.0');
+
+    const fork = path.join(root, 'fork');
+    gitIn(root, 'clone', '-q', upstream, fork);
+    gitIn(fork, 'checkout', '-q', '-b', 'graft-1.x', 'v1.0.0');
+    await writeFile(path.join(fork, 'packages/lib/index.js'), V1.replace('const b = 2\n', 'const b = 2\nconst c = 3\n'));
+    gitIn(fork, 'commit', '-q', '-am', 'add c');
+
+    const app = path.join(root, 'app');
+    const g = path.join(app, '.grafts/add-c');
+    await mkdir(path.join(g, 'variants'), { recursive: true });
+    await writeFile(path.join(g, 'variants/v1.json'), JSON.stringify({ ref: 'graft-1.x', base: '1.0.0' }));
+    await writeFile(
+      path.join(g, 'graft.md'),
+      `---\nid: add-c\nrootstock: { package: "@scope/lib", verified: 1.0.0 }\nmechanism: fork\nfork: { repo: "file://${fork}", upstream: "file://${upstream}", tag: "v{version}", dir: "packages/lib" }\nvariants:\n  - range: ">=1.0.0"\n    module: ./variants/v1.json\n---\n## Why\nw\n## Invariants\ni\n## Where to look\nl\n## Anchors\na\n## History\n- created\n`,
+    );
+    await writeFile(path.join(app, 'package.json'), JSON.stringify({ name: 'app', dependencies: { '@scope/lib': '1.0.0' } }, null, 2));
+    await writeFile(path.join(app, 'pnpm-lock.yaml'), '');
+    await writeFile(path.join(app, '.grafts/config.json'), JSON.stringify({ ecosystems: { npm: { registryClient: 'pnpm' } } }));
+
+    const pnpmProject = await Project.open({ root: app, adapters: [forkAdapter] });
+    const pnpmGraft = await pnpmProject.get('add-c');
+    await forkAdapter.beforeInstall!(pnpmProject.context(pnpmGraft), '1.0.0');
+    const tgzPath = path.join(app, '.grafts/.vendor/@scope+lib-1.0.0.tgz');
+    expect(existsSync(tgzPath)).toBe(true);
+    expect(existsSync(prepackMarker)).toBe(false);
+    const packedContents = await tarballContents(tgzPath);
+    const packedPkg = JSON.parse(packedContents.get('package/package.json')!.toString('utf8')) as {
+      name: string;
+      version: string;
+      dependencies: Record<string, string>;
+    };
+    expect(packedPkg.name).toBe('@scope/lib');
+    expect(packedPkg.version).toBe('1.0.0');
+    // pnpm pack resolves catalog: into the published manifest.
+    expect(packedPkg.dependencies.ms).toBe('^2.1.3');
+    expect(packedContents.get('package/index.js')!.toString('utf8')).toContain('const c = 3');
+
+    // Invalid registryClient fails with config/invalid.
+    await writeFile(path.join(app, '.grafts/config.json'), JSON.stringify({ ecosystems: { npm: { registryClient: 'yarn' } } }));
+    const badProject = await Project.open({ root: app, adapters: [forkAdapter] });
+    const badGraft = await badProject.get('add-c');
+    await expect(forkAdapter.beforeInstall!(badProject.context(badGraft), '1.0.0')).rejects.toMatchObject({ code: 'config/invalid' });
+  });
+
+  const hasBun = (() => {
+    try {
+      execFileSync('bun', ['--version'], { stdio: 'pipe' });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
+  it.runIf(hasBun)('packs fork tarballs via ecosystems.npm.registryClient bun (#124)', async () => {
+    const bunSetup = await setup();
+    await writeFile(path.join(bunSetup.app, '.grafts/config.json'), JSON.stringify({ ecosystems: { npm: { registryClient: 'bun' } } }));
+    const bunProject = await Project.open({ root: bunSetup.app, adapters: [forkAdapter] });
+    const bunGraft = await bunProject.get('add-c');
+    await forkAdapter.beforeInstall!(bunProject.context(bunGraft), '1.0.0');
+    const bunTgz = path.join(bunSetup.app, '.grafts/.vendor/lib-1.0.0.tgz');
+    expect(existsSync(bunTgz)).toBe(true);
+    const bunContents = await tarballContents(bunTgz);
+    expect(JSON.parse(bunContents.get('package/package.json')!.toString('utf8'))).toMatchObject({ name: 'lib', version: '1.0.0' });
+    expect(bunContents.get('package/index.js')!.toString('utf8')).toContain('const c = 3');
   });
 
   it('unconfigures and deletes retired fork grafts in both package mode and repo mode', async () => {

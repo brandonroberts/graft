@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { findInstalledPackage, NpmUpstreamSource } from '../src/upstream.js';
+import { findInstalledPackage, npmRegistryClient, NpmUpstreamSource, parseNpmViewDist, verifyTarballIntegrity } from '../src/upstream.js';
 
 /** A packed `lib@1.0.0` tarball in a temp dir (made with npm itself, offline). */
 async function packedLib() {
@@ -18,8 +20,58 @@ async function packedLib() {
   return root;
 }
 
+/** Local HTTP npm registry serving a single tarball (`lib@1.0.0`) with real SRI integrity and optional auth/tampering. */
+async function startFakeRegistry(
+  tarballFile: string,
+  opts: { tarballStatus?: number; tamperTarball?: boolean } = {},
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const realBytes = await readFile(tarballFile);
+  const integrity = `sha512-${createHash('sha512').update(realBytes).digest('base64')}`;
+  const shasum = createHash('sha1').update(realBytes).digest('hex');
+  const server = http.createServer((req, res) => {
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+    if (req.url === '/lib') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          name: 'lib',
+          'dist-tags': { latest: '1.0.0' },
+          versions: {
+            '1.0.0': {
+              name: 'lib',
+              version: '1.0.0',
+              dist: { tarball: `${base}/lib/-/lib-1.0.0.tgz`, integrity, shasum },
+            },
+          },
+          time: { '1.0.0': '2025-01-01T00:00:00.000Z' },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/lib/-/lib-1.0.0.tgz') {
+      if (opts.tarballStatus && opts.tarballStatus !== 200) {
+        res.writeHead(opts.tarballStatus, { 'content-type': 'text/plain' });
+        res.end('unauthorized');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(opts.tamperTarball ? Buffer.concat([realBytes, Buffer.from('corrupt')]) : realBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}/`,
+    close: () => new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
+  };
+}
+
 describe('NpmUpstreamSource (fetching through npm)', () => {
-  it('extracts the pristine contents of a spec with npm pack, and caches them', async () => {
+  it('extracts the pristine contents of a local file: tarball spec directly, and caches them', async () => {
     const root = await packedLib();
     const cacheDir = path.join(root, 'cache');
     const source = new NpmUpstreamSource({ root, cacheDir, specs: { lib: 'file:lib-{version}.tgz' }, specBase: root });
@@ -35,20 +87,26 @@ describe('NpmUpstreamSource (fetching through npm)', () => {
 
   it('still fetches through npm when package.json pins another package manager via devEngines (#58)', async () => {
     const root = await packedLib();
-    await writeFile(
-      path.join(root, 'package.json'),
-      JSON.stringify({
-        name: 'pnpm-app',
-        devEngines: { packageManager: { name: 'pnpm', version: '11.24.0', onFail: 'error' } },
-      }),
-    );
-    const cacheDir = path.join(root, 'cache');
-    const source = new NpmUpstreamSource({ root, cacheDir, specs: { lib: 'file:lib-{version}.tgz' }, specBase: root });
-    const dir = await source.resolve('lib', '1.0.0');
-    expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8')).version).toBe('1.0.0');
+    const reg = await startFakeRegistry(path.join(root, 'lib-1.0.0.tgz'));
+    try {
+      await writeFile(path.join(root, '.npmrc'), `registry=${reg.url}\n`);
+      await writeFile(
+        path.join(root, 'package.json'),
+        JSON.stringify({
+          name: 'pnpm-app',
+          devEngines: { packageManager: { name: 'pnpm', version: '11.24.0', onFail: 'error' } },
+        }),
+      );
+      const cacheDir = path.join(root, 'cache');
+      const source = new NpmUpstreamSource({ root, cacheDir });
+      const dir = await source.resolve('lib', '1.0.0');
+      expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8')).version).toBe('1.0.0');
+    } finally {
+      await reg.close();
+    }
   });
 
-  it('fails with the reason npm gives', async () => {
+  it('fails loudly when a local file: tarball is missing', async () => {
     const root = await packedLib();
     const source = new NpmUpstreamSource({
       root,
@@ -331,5 +389,176 @@ describe('release-age cooldown filtering (.npmrc min-release-age / pnpm minimumR
     expect(() => parseNpmViewVersions([])).toThrow(/unexpected JSON shape/);
     expect(() => parseNpmViewVersions({})).toThrow(/no versions or dist-tags/);
     expect(() => parseNpmViewVersions([{}])).toThrow(/no versions or dist-tags/);
+  });
+});
+
+describe('ecosystems.npm.registryClient (#124)', () => {
+  it('validates ecosystems.npm.registryClient and defaults to npm', () => {
+    expect(npmRegistryClient({})).toBe('npm');
+    expect(npmRegistryClient({ ecosystems: { npm: {} } })).toBe('npm');
+    expect(npmRegistryClient({ ecosystems: { npm: { registryClient: 'npm' } } })).toBe('npm');
+    expect(npmRegistryClient({ ecosystems: { npm: { registryClient: 'pnpm' } } })).toBe('pnpm');
+    expect(npmRegistryClient({ ecosystems: { npm: { registryClient: 'bun' } } })).toBe('bun');
+    expect(() => npmRegistryClient({ ecosystems: { npm: { registryClient: 'yarn' } } })).toThrow(/ecosystems\.npm\.registryClient/);
+    let caught: unknown;
+    try {
+      npmRegistryClient({ ecosystems: { npm: { registryClient: 42 } } });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code: 'config/invalid' });
+  });
+
+  it('parses dist metadata and verifies SRI integrity / shasum loudly', () => {
+    expect(
+      parseNpmViewDist({
+        tarball: 'https://registry.npmjs.org/ms/-/ms-2.1.3.tgz',
+        integrity: 'sha512-abc==',
+        shasum: 'deadbeef',
+      }),
+    ).toEqual({
+      tarball: 'https://registry.npmjs.org/ms/-/ms-2.1.3.tgz',
+      integrity: 'sha512-abc==',
+      shasum: 'deadbeef',
+    });
+    // npm 12 / pnpm < 12 array wrapper
+    expect(parseNpmViewDist([{ tarball: 'https://example.com/a.tgz' }])).toEqual({ tarball: 'https://example.com/a.tgz' });
+    expect(() => parseNpmViewDist({})).toThrow(/no valid dist\.tarball/);
+    expect(() => parseNpmViewDist({ tarball: 'file:///etc/passwd' })).toThrow(/no valid dist\.tarball/);
+    expect(() => parseNpmViewDist([])).toThrow(/unexpected JSON shape/);
+
+    const bytes = Buffer.from('hello-tarball');
+    const sha512 = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+    const sha256 = `sha256-${createHash('sha256').update(bytes).digest('base64')}`;
+    const shasum = createHash('sha1').update(bytes).digest('hex');
+
+    expect(() => verifyTarballIntegrity(bytes, { integrity: sha512 })).not.toThrow();
+    expect(() => verifyTarballIntegrity(bytes, { integrity: `${sha256} ${sha512}` })).not.toThrow();
+    expect(() => verifyTarballIntegrity(bytes, { shasum })).not.toThrow();
+    expect(() => verifyTarballIntegrity(Buffer.from('tampered'), { integrity: sha512 })).toThrow(/tarball integrity mismatch/);
+    expect(() => verifyTarballIntegrity(Buffer.from('tampered'), { shasum })).toThrow(/tarball shasum mismatch/);
+    expect(() => verifyTarballIntegrity(bytes, { integrity: 'md5-abc==' })).toThrow(/unsupported tarball integrity format/);
+  });
+
+  it('reads versions and fetches + verifies tarballs via real pnpm (without npm on PATH when pnpm >= 12)', async () => {
+    const root = await packedLib();
+    const tgzPath = path.join(root, 'lib-1.0.0.tgz');
+    const reg = await startFakeRegistry(tgzPath);
+    const pnpmPath = execFileSync('sh', ['-c', 'command -v pnpm'], { encoding: 'utf8' }).trim();
+    const nodePath = process.execPath;
+    const pnpmVersion = execFileSync(pnpmPath, ['--version'], { cwd: root, encoding: 'utf8' }).trim();
+    const pnpmMajor = Number(pnpmVersion.split('.')[0]);
+
+    const prevPath = process.env.PATH ?? '';
+    try {
+      await writeFile(path.join(root, '.npmrc'), `registry=${reg.url}\n`);
+      await writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pnpm-consumer' }));
+
+      if (pnpmMajor >= 12) {
+        // Prove pnpm >= 12 needs neither npm nor npx on PATH.
+        const isolatedBin = path.join(root, 'isolated-bin');
+        await mkdir(isolatedBin, { recursive: true });
+        await symlink(pnpmPath, path.join(isolatedBin, 'pnpm'));
+        await symlink(nodePath, path.join(isolatedBin, 'node'));
+        process.env.PATH = `${isolatedBin}${path.delimiter}/usr/bin${path.delimiter}/bin`;
+      }
+
+      const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache'), registryClient: 'pnpm' });
+      expect(await source.versions('lib')).toEqual({ versions: ['1.0.0'], distTags: { latest: '1.0.0' } });
+
+      const dir = await source.resolve('lib', '1.0.0');
+      expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'))).toMatchObject({ name: 'lib', version: '1.0.0' });
+      expect(await readFile(path.join(dir, 'lib/a.js'), 'utf8')).toBe('module.exports = 1\n');
+    } finally {
+      process.env.PATH = prevPath;
+      await reg.close();
+    }
+  });
+
+  it('fails loudly on 401/403 and tampered tarballs when using registryClient pnpm', async () => {
+    const root = await packedLib();
+    const tgzPath = path.join(root, 'lib-1.0.0.tgz');
+    await writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pnpm-consumer' }));
+
+    const authReg = await startFakeRegistry(tgzPath, { tarballStatus: 401 });
+    try {
+      await writeFile(path.join(root, '.npmrc'), `registry=${authReg.url}\n`);
+      const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache-auth'), registryClient: 'pnpm' });
+      await expect(source.resolve('lib', '1.0.0')).rejects.toThrow(/401.*ecosystems\.npm\.registryClient "pnpm"/);
+    } finally {
+      await authReg.close();
+    }
+
+    const tamperReg = await startFakeRegistry(tgzPath, { tamperTarball: true });
+    try {
+      await writeFile(path.join(root, '.npmrc'), `registry=${tamperReg.url}\n`);
+      const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache-tamper'), registryClient: 'pnpm' });
+      await expect(source.resolve('lib', '1.0.0')).rejects.toThrow(/tarball integrity mismatch/);
+    } finally {
+      await tamperReg.close();
+    }
+  });
+
+  it('invokes bun info for versions and dist, verifies tarball integrity, and reports ENOENT clearly', async () => {
+    const root = await packedLib();
+    const tgzPath = path.join(root, 'lib-1.0.0.tgz');
+    const bytes = await readFile(tgzPath);
+    const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+    const reg = await startFakeRegistry(tgzPath);
+    const binDir = path.join(root, 'fake-bun-bin');
+    const logFile = path.join(root, 'bun.log');
+    await mkdir(binDir, { recursive: true });
+    await writeFile(path.join(root, 'versions.json'), JSON.stringify({ versions: ['1.0.0'], 'dist-tags': { latest: '1.0.0' } }));
+    await writeFile(path.join(root, 'dist.json'), JSON.stringify({ tarball: `${reg.url}lib/-/lib-1.0.0.tgz`, integrity }));
+    await writeFile(
+      path.join(binDir, 'bun'),
+      [
+        '#!/bin/sh',
+        `echo "$@" >> "${logFile}"`,
+        'case "$@" in',
+        `  *" dist "*) /bin/cat "${path.join(root, 'dist.json')}" ;;`,
+        `  *) /bin/cat "${path.join(root, 'versions.json')}" ;;`,
+        'esac',
+      ].join('\n') + '\n',
+      { mode: 0o755 },
+    );
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = binDir;
+    try {
+      const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache'), registryClient: 'bun' });
+      expect(await source.versions('lib')).toEqual({ versions: ['1.0.0'], distTags: { latest: '1.0.0' } });
+      const dir = await source.resolve('lib', '1.0.0');
+      expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'))).toMatchObject({ name: 'lib', version: '1.0.0' });
+
+      // Local file: tarball extraction works without any registry client on PATH.
+      process.env.PATH = path.join(root, 'empty-bin');
+      const localSource = new NpmUpstreamSource({
+        root,
+        cacheDir: path.join(root, 'cache-local'),
+        specs: { lib: 'file:lib-{version}.tgz' },
+        specBase: root,
+        registryClient: 'bun',
+      });
+      const localDir = await localSource.resolve('lib', '1.0.0');
+      expect(JSON.parse(await readFile(path.join(localDir, 'package.json'), 'utf8')).version).toBe('1.0.0');
+
+      // Missing client binary fails loudly with upstream/fetch and upstream/versions.
+      const missingSource = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache-missing'), registryClient: 'bun' });
+      await expect(missingSource.resolve('lib', '1.0.0')).rejects.toMatchObject({
+        code: 'upstream/fetch',
+        message: expect.stringMatching(/bun was not found on PATH/),
+      });
+      await expect(missingSource.versions('lib')).rejects.toMatchObject({
+        code: 'upstream/versions',
+        message: expect.stringMatching(/bun was not found on PATH/),
+      });
+    } finally {
+      process.env.PATH = prevPath;
+      await reg.close();
+    }
+
+    const calls = (await readFile(logFile, 'utf8')).trim().split('\n');
+    expect(calls).toEqual(['info lib versions dist-tags --json', 'info lib@1.0.0 dist --json']);
   });
 });

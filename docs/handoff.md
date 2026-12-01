@@ -146,7 +146,7 @@ Variants are git-style patches with package-relative paths. Each hunk must fit e
 - otherwise lockfiles, in the order pnpm, npm, upm, then yarn (classic or berry) and bun;
 - with no signal, npm.
 
-`mechanisms.patch.applier` in `.grafts/config.json` overrides the choice, and `mechanisms.patch.pinKeys: true` keeps exact `<pkg>@<version>` keys in `pnpm` and `npm` ≥ 12 `patchedDependencies`.
+`mechanisms.patch.applier` in `.grafts/config.json` overrides the choice, `mechanisms.patch.pinKeys: true` keeps exact `<pkg>@<version>` keys in `pnpm` and `npm` ≥ 12 `patchedDependencies`, and `ecosystems.npm.registryClient` (`npm` | `pnpm` | `bun`, default `npm`, #124) chooses which CLI reads the npm registry and packs npm fork tarballs (for `"pnpm"` / `"bun"`, `pnpm view` / `bun info` resolves `dist`, Graft downloads `dist.tarball` with `fetch()` and verifies `dist.integrity`/`shasum`, and fails loudly on `401`/`403`; pristine fetch failures report as tooling errors, exit 2, never `needs-agent`).
 
 **Checks that apply whatever the applier:** at the installed version, `graft check` compares installed files with *pristine + variant*, reading through PnP's zip cache where needed (and verifying every covered nested copy under `node_modules` for the built-in `graft` applier, warning on uncovered ones). It catches dropped patches, including installs with `--ignore-scripts`.
 
@@ -164,7 +164,7 @@ Variants are git-style patches with package-relative paths. Each hunk must fit e
 | go | `go mod download` (verified, read-only module cache), run outside the module | `go-replace`: vendored dir + version-qualified `replace` (go.mod or go.work) | a replace for an unselected version is ignored (go build exits 0); `go list -m` must show it |
 | pypi | the wheel via `pip download`, extracted with a built-in zip reader | `wheel-vendor`: repacked wheel + `[tool.uv.sources]` (uv, direct deps only) or the requirements line (pip) | pip's "already satisfied" for a rebuilt wheel (exit 0); uv's stale hash on a plain `uv lock`, skipped same-version reinstall without `--reinstall-package`, and hardlinked cache archives on same-filesystem installs (`uv cache clean` + `uv lock --upgrade-package` + `uv sync --reinstall-package`, #95) |
 
-Verified in CI with real tools against the real registries (`itoa`, `golang.org/x/sync`, `packaging`; CI installs uv, runners ship cargo, go and pip), and live-validated against real upstream repos: Cargo on `BurntSushi/ripgrep` (`anyhow`, `serde` with transitive lockstep siblings `serde_core`/`serde_derive`, #93), Go on `caddyserver/caddy` (`cobra`, OTel siblings), `junegunn/fzf` (`golang.org/x/term`), and `spf13/cobra` (`pflag`, `go-md2man/v2`, `go.yaml.in/yaml/v3`), and PyPI/`uv` on `pallets/flask` (`click`, `werkzeug`, 494 `pytest` tests, #95). The Action resets between packages per ecosystem (nothing for cargo and go, whose installs are in git; `uv sync --locked`, `poetry install` or `pip install -r` for pypi; the npm reinstall otherwise), names non-npm branches `graft/sync-<ecosystem>-<package>-<version>`, and passes `--ecosystem` to `graft sync`. The `fork` mechanism's package mode (`npm pack`) is npm only (`fork/ecosystem`). The proposal and its findings are in [`ecosystems.md`](ecosystems.md).
+Verified in CI with real tools against the real registries (`itoa`, `golang.org/x/sync`, `packaging`; CI installs uv, runners ship cargo, go and pip), and live-validated against real upstream repos: Cargo on `BurntSushi/ripgrep` (`anyhow`, `serde` with transitive lockstep siblings `serde_core`/`serde_derive`, #93), Go on `caddyserver/caddy` (`cobra`, OTel siblings), `junegunn/fzf` (`golang.org/x/term`), and `spf13/cobra` (`pflag`, `go-md2man/v2`, `go.yaml.in/yaml/v3`), and PyPI/`uv` on `pallets/flask` (`click`, `werkzeug`, 494 `pytest` tests, #95). The Action resets between packages per ecosystem (nothing for cargo and go, whose installs are in git; `uv sync --locked`, `poetry install` or `pip install -r` for pypi; the npm reinstall otherwise), names non-npm branches `graft/sync-<ecosystem>-<package>-<version>`, and passes `--ecosystem` to `graft sync`. The `fork` mechanism's package mode (`npm pack` / `pnpm pack` / `bun pm pack`) is npm only (`fork/ecosystem`). The proposal and its findings are in [`ecosystems.md`](ecosystems.md).
 
 ### The `fork` mechanism
 
@@ -174,7 +174,7 @@ The modification lives as commits on a fork (`fork: { repo, upstream, tag, dir?,
 - **Installing a version:**
   1. Rebase the diff onto the target tag in a fresh checkout.
   2. Run `build`, if set.
-  3. `npm pack --ignore-scripts`, checking that it packs as `<package>@<version>`.
+  3. Pack without lifecycle scripts via `ecosystems.npm.registryClient` (default `npm pack --ignore-scripts`; also `pnpm pack` / `bun pm pack`), checking the packed `package.json` matches `<package>@<version>`.
   4. Commit the tarball as `.grafts/.vendor/<pkg>-<version>.tgz` and install it through the same override logic as the `vendor` applier (shared code).
 - **Graft never pushes to the fork.**
 - **Agent path:** on a conflict, sync prepares `graft/<id>/<version>-agent` in the cache clone: git's merge of the change onto the target, with conflict markers in just the conflicting files. The agent resolves them on a fork branch, then registers a new variant.

@@ -247,18 +247,19 @@ export function createPatchAdapter(): MechanismAdapter {
         return report;
       }
       let patches: FilePatch[];
-      let dir: string;
-      let maxOffset: HunkOffsetLimit | undefined;
       try {
         patches = await loadPatch(graft, report.variant);
-        dir = await project.upstreamFor(graft).resolve(pkg, version);
-        const applier = applierFor(project, graft);
-        if (applier.maxHunkOffset !== undefined) maxOffset = { limit: applier.maxHunkOffset, applier: applier.name };
       } catch (err) {
-        if (err instanceof GraftError && err.code === 'config/invalid') throw err;
-        report.errors.push((err as Error).message);
-        return report;
+        if (err instanceof GraftError && err.code.startsWith('variant/')) {
+          report.errors.push(err.message);
+          return report;
+        }
+        throw err;
       }
+      const dir = await project.upstreamFor(graft).resolve(pkg, version);
+      const applier = applierFor(project, graft);
+      const maxOffset: HunkOffsetLimit | undefined =
+        applier.maxHunkOffset !== undefined ? { limit: applier.maxHunkOffset, applier: applier.name } : undefined;
       for (const p of patches) {
         const content = await readIn(dir, patchTarget(p));
         const anchors = hunkAnchors(p, content, maxOffset);
@@ -292,13 +293,13 @@ export function createPatchAdapter(): MechanismAdapter {
       // must equal pristine upstream + this variant. Catches patches dropped silently.
       // Under Plug'n'Play the installed copy lives in a zip archive, read through the PnP runtime.
       let patches: FilePatch[];
-      let dir: string;
       try {
         patches = await loadPatch(graft, variant);
-        dir = await upstream.resolve(pkg, version);
-      } catch {
-        return { errors };
+      } catch (err) {
+        if (err instanceof GraftError && err.code.startsWith('variant/')) return { errors };
+        throw err;
       }
+      const dir = await upstream.resolve(pkg, version);
       if (installed.dir !== dir) {
         const primaryCheck = await verifyInstalledCopy({
           pkg,
@@ -369,18 +370,19 @@ export function createPatchAdapter(): MechanismAdapter {
         return result;
       }
       let patches: FilePatch[];
-      let dir: string;
-      let maxOffset: HunkOffsetLimit | undefined;
       try {
         patches = await loadPatch(graft, result.variant);
-        dir = await project.upstreamFor(graft).resolve(pkg, version);
-        const applier = applierFor(project, graft);
-        if (applier.maxHunkOffset !== undefined) maxOffset = { limit: applier.maxHunkOffset, applier: applier.name };
       } catch (err) {
-        if (err instanceof GraftError && err.code === 'config/invalid') throw err;
-        result.errors.push((err as Error).message);
-        return result;
+        if (err instanceof GraftError && err.code.startsWith('variant/')) {
+          result.errors.push(err.message);
+          return result;
+        }
+        throw err;
       }
+      const dir = await project.upstreamFor(graft).resolve(pkg, version);
+      const applier = applierFor(project, graft);
+      const maxOffset: HunkOffsetLimit | undefined =
+        applier.maxHunkOffset !== undefined ? { limit: applier.maxHunkOffset, applier: applier.name } : undefined;
       for (const p of patches) {
         const file = patchTarget(p);
         const content = await readIn(dir, file);
