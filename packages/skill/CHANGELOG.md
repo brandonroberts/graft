@@ -1,5 +1,13 @@
 # @graftsync/skill
 
+## 0.3.7
+
+### Patch Changes
+
+- 0fc4b2f: Support and test running the Graft CLI and packages under Bun ≥ 1.4 (#125): declare `engines.bun: ">=1.4.0"`, run the test suite and dogfood CLI checks under Bun in CI, and document `bunx --bun @graftsync/cli` and `pnpm dlx @graftsync/cli` alongside `npx` in the README, agent guide, skill, and GitHub Action docs.
+- 62ed2bb: Allow deleting retired grafts with `graft mark <id> --delete` (plus `--no-install`) via a new optional `MechanismAdapter.unconfigure` hook implemented across all `patch` appliers and `fork`.
+- 232eef3: Add `ecosystems.npm.registryClient` (`npm` | `pnpm` | `bun`, default `npm`) so npm registry queries and `fork` package-mode packing can run through `pnpm` or `bun` without requiring `npm` on `PATH` (resolving `dist` via `pnpm view` / `bun info` and verifying tarball `dist.integrity`/`shasum`, extracting local `file:*.tgz` specs directly, and verifying packed fork manifests from the `.tgz`). Also rethrow `upstream/fetch` and tooling/config errors in the `patch` adapter so missing clients or fetch failures report as tooling errors (`outcome: 'error'`, exit code `2`) instead of `needs-agent` (#124).
+
 ## 0.3.6
 
 No changes in this release.
