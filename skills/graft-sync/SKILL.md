@@ -270,7 +270,7 @@ When asked to capture a modification as a graft (new, or migrating an existing p
   version>" }`. The change is the fork's diff from `tag(base)` to `ref`. Every hunk is an
   anchor, located in the upstream source at the target version's tag (fuzz 0).
 - Graft installs a version by rebasing that diff onto the target tag, running `build`, and
-  `npm pack` (npm packages only; repo mode, `fork.install: none`, works for any repository). The tarball goes in `.grafts/.vendor/`, installed through overrides. Don't edit
+  packing with `ecosystems.npm.registryClient` (default `npm pack`; also `pnpm` / `bun`; npm packages only; repo mode, `fork.install: none`, works for any repository). The tarball goes in `.grafts/.vendor/`, installed through overrides. Don't edit
   the tarball or the overrides by hand; `graft apply` / `graft sync --install` write them.
 - When `sync` says the change no longer rebases onto a new tag:
   1. Work in the fork repository, not in `node_modules`. Create a new branch from the new

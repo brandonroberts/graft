@@ -70,6 +70,28 @@ async function startFakeRegistry(
   };
 }
 
+/**
+ * `pnpm test` injects `npm_config_registry` into the test process, which overrides `.npmrc` in
+ * temp fixtures. Temporarily unset inherited registry env vars so fixtures use their own `.npmrc`.
+ */
+async function withCleanRegistryEnv<T>(fn: () => Promise<T>): Promise<T> {
+  const saved: [string, string | undefined][] = [];
+  for (const key of Object.keys(process.env)) {
+    if (/^(npm|pnpm)_config_registry$/i.test(key)) {
+      saved.push([key, process.env[key]]);
+      delete process.env[key];
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, val] of saved) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  }
+}
+
 describe('NpmUpstreamSource (fetching through npm)', () => {
   it('extracts the pristine contents of a local file: tarball spec directly, and caches them', async () => {
     const root = await packedLib();
@@ -86,24 +108,26 @@ describe('NpmUpstreamSource (fetching through npm)', () => {
   });
 
   it('still fetches through npm when package.json pins another package manager via devEngines (#58)', async () => {
-    const root = await packedLib();
-    const reg = await startFakeRegistry(path.join(root, 'lib-1.0.0.tgz'));
-    try {
-      await writeFile(path.join(root, '.npmrc'), `registry=${reg.url}\n`);
-      await writeFile(
-        path.join(root, 'package.json'),
-        JSON.stringify({
-          name: 'pnpm-app',
-          devEngines: { packageManager: { name: 'pnpm', version: '11.24.0', onFail: 'error' } },
-        }),
-      );
-      const cacheDir = path.join(root, 'cache');
-      const source = new NpmUpstreamSource({ root, cacheDir });
-      const dir = await source.resolve('lib', '1.0.0');
-      expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8')).version).toBe('1.0.0');
-    } finally {
-      await reg.close();
-    }
+    await withCleanRegistryEnv(async () => {
+      const root = await packedLib();
+      const reg = await startFakeRegistry(path.join(root, 'lib-1.0.0.tgz'));
+      try {
+        await writeFile(path.join(root, '.npmrc'), `registry=${reg.url}\n`);
+        await writeFile(
+          path.join(root, 'package.json'),
+          JSON.stringify({
+            name: 'pnpm-app',
+            devEngines: { packageManager: { name: 'pnpm', version: '11.24.0', onFail: 'error' } },
+          }),
+        );
+        const cacheDir = path.join(root, 'cache');
+        const source = new NpmUpstreamSource({ root, cacheDir });
+        const dir = await source.resolve('lib', '1.0.0');
+        expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8')).version).toBe('1.0.0');
+      } finally {
+        await reg.close();
+      }
+    });
   });
 
   it('fails loudly when a local file: tarball is missing', async () => {
@@ -441,62 +465,66 @@ describe('ecosystems.npm.registryClient (#124)', () => {
   });
 
   it('reads versions and fetches + verifies tarballs via real pnpm (without npm on PATH when pnpm >= 12)', async () => {
-    const root = await packedLib();
-    const tgzPath = path.join(root, 'lib-1.0.0.tgz');
-    const reg = await startFakeRegistry(tgzPath);
-    const pnpmPath = execFileSync('sh', ['-c', 'command -v pnpm'], { encoding: 'utf8' }).trim();
-    const nodePath = process.execPath;
-    const pnpmVersion = execFileSync(pnpmPath, ['--version'], { cwd: root, encoding: 'utf8' }).trim();
-    const pnpmMajor = Number(pnpmVersion.split('.')[0]);
+    await withCleanRegistryEnv(async () => {
+      const root = await packedLib();
+      const tgzPath = path.join(root, 'lib-1.0.0.tgz');
+      const reg = await startFakeRegistry(tgzPath);
+      const pnpmPath = execFileSync('sh', ['-c', 'command -v pnpm'], { encoding: 'utf8' }).trim();
+      const nodePath = process.execPath;
+      const pnpmVersion = execFileSync(pnpmPath, ['--version'], { cwd: root, encoding: 'utf8' }).trim();
+      const pnpmMajor = Number(pnpmVersion.split('.')[0]);
 
-    const prevPath = process.env.PATH ?? '';
-    try {
-      await writeFile(path.join(root, '.npmrc'), `registry=${reg.url}\n`);
-      await writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pnpm-consumer' }));
+      const prevPath = process.env.PATH ?? '';
+      try {
+        await writeFile(path.join(root, '.npmrc'), `registry=${reg.url}\n`);
+        await writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pnpm-consumer' }));
 
-      if (pnpmMajor >= 12) {
-        // Prove pnpm >= 12 needs neither npm nor npx on PATH.
-        const isolatedBin = path.join(root, 'isolated-bin');
-        await mkdir(isolatedBin, { recursive: true });
-        await symlink(pnpmPath, path.join(isolatedBin, 'pnpm'));
-        await symlink(nodePath, path.join(isolatedBin, 'node'));
-        process.env.PATH = `${isolatedBin}${path.delimiter}/usr/bin${path.delimiter}/bin`;
+        if (pnpmMajor >= 12) {
+          // Prove pnpm >= 12 needs neither npm nor npx on PATH.
+          const isolatedBin = path.join(root, 'isolated-bin');
+          await mkdir(isolatedBin, { recursive: true });
+          await symlink(pnpmPath, path.join(isolatedBin, 'pnpm'));
+          await symlink(nodePath, path.join(isolatedBin, 'node'));
+          process.env.PATH = `${isolatedBin}${path.delimiter}/usr/bin${path.delimiter}/bin`;
+        }
+
+        const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache'), registryClient: 'pnpm' });
+        expect(await source.versions('lib')).toEqual({ versions: ['1.0.0'], distTags: { latest: '1.0.0' } });
+
+        const dir = await source.resolve('lib', '1.0.0');
+        expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'))).toMatchObject({ name: 'lib', version: '1.0.0' });
+        expect(await readFile(path.join(dir, 'lib/a.js'), 'utf8')).toBe('module.exports = 1\n');
+      } finally {
+        process.env.PATH = prevPath;
+        await reg.close();
       }
-
-      const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache'), registryClient: 'pnpm' });
-      expect(await source.versions('lib')).toEqual({ versions: ['1.0.0'], distTags: { latest: '1.0.0' } });
-
-      const dir = await source.resolve('lib', '1.0.0');
-      expect(JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'))).toMatchObject({ name: 'lib', version: '1.0.0' });
-      expect(await readFile(path.join(dir, 'lib/a.js'), 'utf8')).toBe('module.exports = 1\n');
-    } finally {
-      process.env.PATH = prevPath;
-      await reg.close();
-    }
+    });
   });
 
   it('fails loudly on 401/403 and tampered tarballs when using registryClient pnpm', async () => {
-    const root = await packedLib();
-    const tgzPath = path.join(root, 'lib-1.0.0.tgz');
-    await writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pnpm-consumer' }));
+    await withCleanRegistryEnv(async () => {
+      const root = await packedLib();
+      const tgzPath = path.join(root, 'lib-1.0.0.tgz');
+      await writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pnpm-consumer' }));
 
-    const authReg = await startFakeRegistry(tgzPath, { tarballStatus: 401 });
-    try {
-      await writeFile(path.join(root, '.npmrc'), `registry=${authReg.url}\n`);
-      const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache-auth'), registryClient: 'pnpm' });
-      await expect(source.resolve('lib', '1.0.0')).rejects.toThrow(/401.*ecosystems\.npm\.registryClient "pnpm"/);
-    } finally {
-      await authReg.close();
-    }
+      const authReg = await startFakeRegistry(tgzPath, { tarballStatus: 401 });
+      try {
+        await writeFile(path.join(root, '.npmrc'), `registry=${authReg.url}\n`);
+        const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache-auth'), registryClient: 'pnpm' });
+        await expect(source.resolve('lib', '1.0.0')).rejects.toThrow(/401.*ecosystems\.npm\.registryClient "pnpm"/);
+      } finally {
+        await authReg.close();
+      }
 
-    const tamperReg = await startFakeRegistry(tgzPath, { tamperTarball: true });
-    try {
-      await writeFile(path.join(root, '.npmrc'), `registry=${tamperReg.url}\n`);
-      const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache-tamper'), registryClient: 'pnpm' });
-      await expect(source.resolve('lib', '1.0.0')).rejects.toThrow(/tarball integrity mismatch/);
-    } finally {
-      await tamperReg.close();
-    }
+      const tamperReg = await startFakeRegistry(tgzPath, { tamperTarball: true });
+      try {
+        await writeFile(path.join(root, '.npmrc'), `registry=${tamperReg.url}\n`);
+        const source = new NpmUpstreamSource({ root, cacheDir: path.join(root, 'cache-tamper'), registryClient: 'pnpm' });
+        await expect(source.resolve('lib', '1.0.0')).rejects.toThrow(/tarball integrity mismatch/);
+      } finally {
+        await tamperReg.close();
+      }
+    });
   });
 
   it('invokes bun info for versions and dist, verifies tarball integrity, and reports ENOENT clearly', async () => {
