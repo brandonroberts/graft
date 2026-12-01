@@ -14,7 +14,8 @@ releases. Before changing anything, read these:
 ```sh
 pnpm install --frozen-lockfile
 pnpm build                                   # tsc -b (TypeScript 7)
-pnpm test                                    # vitest: unit, CLI, Action (real git, fake gh), yarn/PnP fixtures
+pnpm test                                    # vitest: unit, CLI, Action (real git, fake gh), yarn/PnP fixtures, eval harness
+pnpm test:eval                               # vitest agent eval suite (GRAFT_EVAL_AGENT=claude|codex|gemini|stub, GRAFT_EVAL_REAL=1)
 node packages/cli/dist/bin.js check          # the dogfood grafts must be applied
 node packages/cli/dist/bin.js sync --quiet   # and green
 pnpm test:grafts                             # and still behave like the pristine packages
@@ -39,6 +40,7 @@ pnpm format:check                            # oxfmt; `pnpm format` rewrites
 | `packages/skill` | `SKILL.md`, which teaches agents to use Graft |
 | `packages/action` | The GitHub Action: plain ESM `.mjs`, no build step, private, used from `main` |
 | `packages/kody` | The Kody package (`@brandontroberts/sync-fork`): private, keeps forked Kody community packages in sync natively in Kody Cloud (`workerd`) over Git Smart HTTP v1, with optional Execution Context delegation for `testCommand`/`agentCommand` |
+| `evals/` | Vitest-based agent eval suite (`pnpm test:eval`): offline patch/fork/repo-mode/silent-drift/upstreamed/conflicted fixtures, opt-in real-world cases (`GRAFT_EVAL_REAL=1`), Action-compatible runner presets, rule/drift grader, and JSON/Markdown scorecards |
 | `tools/cjs-to-esm` | Generator for the dogfood grafts |
 | `tools/package-readme` | Writes the root README into `@graftsync/cli` on pack, with links pointed at the release tag and images at the packed commit |
 | `.grafts/` | This repo's own grafts: pacote, semver and yaml converted to native ESM; their behavior checks are `check.mjs`, run by `pnpm test:grafts` |

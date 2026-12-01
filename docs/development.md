@@ -62,6 +62,7 @@ Requires Node 22.22+, 24.15+, or 26+ and pnpm 10. All Graft packages are ESM onl
 pnpm install
 pnpm build      # tsc -b across the workspace
 pnpm test       # vitest
+pnpm test:eval  # agent eval suite (see evals/README.md)
 pnpm lint       # oxlint
 pnpm format     # oxfmt (pnpm format:check in CI)
 pnpm graft status
@@ -84,5 +85,5 @@ Prerequisites: the `graftsync` npm organization exists, and npm Trusted Publishi
 - **M0 — Spec and skeleton:** schema, parser, validator, adapter interface, `graft init/add/status`. *(Done.)*
 - **M1 — First mechanism adapter, with a design partner.** Capture one real modification as a graft, with Invariants its project's tests cover. *(The `patch` adapter is done and dogfooded on pacote, semver and yaml; an external design partner is still to come.)*
 - **M2 — Deterministic first pass in CI:** `graft check/diff/sync/verify`, reports, and a GitHub Action that opens PRs when everything passes. *(Done.)*
-- **M3 — Agent path:** agent-facing CLI commands, skill file, and the action's hand-off to an agent. Evaluated by replaying historical prereleases. *(The CLI commands, skill and Action hand-off are done; the historical-prerelease eval is pending. The brief's MCP server was built and then removed: agents use the CLI.)*
+- **M3 — Agent path:** agent-facing CLI commands, skill file, and the action's hand-off to an agent. Evaluated by replaying historical prereleases. *(The CLI commands, skill, Action hand-off, and Vitest eval harness in [`evals/`](../evals) are done; running the eval against real coding agents with API credentials is pending. The brief's MCP server was built and then removed: agents use the CLI.)*
 - **M4 — Second, unrelated mechanism,** to prove the abstraction generalizes. Spec v1 is frozen only after this. *(The `fork` mechanism is done: git commits on a fork, rebased, built and packed per upstream version, using the same adapter interface. Freezing spec v1 is still open.)*

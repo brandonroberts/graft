@@ -6,7 +6,7 @@ import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { addGraft, checkAnchors, DirectoryUpstreamSource, Project, sync } from '@graftsync/core';
 import { tarballContents } from '@graftsync/adapter-patch';
-import { forkAdapter, resetFetchCache } from '../src/index.js';
+import { forkAdapter, parseNpmPackJson, resetFetchCache } from '../src/index.js';
 
 const V1 = 'const a = 1\nconst b = 2\nmodule.exports = { a, b }\n';
 const gitIn = (cwd: string, ...args: string[]) =>
@@ -227,5 +227,15 @@ describe('fork mechanism: sync, scoped diffs, validation', () => {
     expect(missingReport.exitCode).toBe(2);
     expect(missingReport.grafts[0]?.outcome).toBe('error');
     expect(missingReport.grafts[0]!.reasons.join('\n')).toMatch(/git fetch .* fork .*failed/);
+  });
+
+  it('parses npm pack --json output from both npm < 12 (array) and npm >= 12 (object) with trailing notices', () => {
+    const legacy = `npm warn something\n[\n  {\n    "name": "lib",\n    "version": "1.0.0",\n    "filename": "lib-1.0.0.tgz"\n  }\n]\nnpm notice\nnpm notice New patch version available!\n`;
+    expect(parseNpmPackJson(legacy)).toMatchObject({ name: 'lib', version: '1.0.0', filename: 'lib-1.0.0.tgz' });
+
+    const npm12 = `{\n  "lib": {\n    "name": "lib",\n    "version": "2.0.0",\n    "filename": "lib-2.0.0.tgz",\n    "files": [{ "path": "index.js" }],\n    "bundled": []\n  }\n}\nnpm notice New patch version available!\n`;
+    expect(parseNpmPackJson(npm12)).toMatchObject({ name: 'lib', version: '2.0.0', filename: 'lib-2.0.0.tgz' });
+
+    expect(parseNpmPackJson('no json here')).toBeUndefined();
   });
 });

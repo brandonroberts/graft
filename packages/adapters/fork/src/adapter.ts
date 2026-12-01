@@ -409,6 +409,26 @@ async function materialize(project: Project, graft: Graft, version: string, chan
   return { root: co.path, pkgDir, files, targetRev, dispose: co.dispose };
 }
 
+type PackInfo = { filename: string; name: string; version: string };
+
+/** Parse `npm pack --json` across npm < 12 (JSON array) and npm >= 12 (object keyed by package name). */
+export function parseNpmPackJson(output: string): PackInfo | undefined {
+  const lines = output.split(/\r?\n/);
+  const startLine = lines.findIndex((l) => /^\s*[[{]/.test(l));
+  if (startLine === -1) return undefined;
+  const close = lines[startLine]!.trimStart().startsWith('[') ? ']' : '}';
+  let endLine = -1;
+  for (let i = lines.length - 1; i >= startLine; i--) {
+    if (lines[i]!.trimEnd().endsWith(close)) {
+      endLine = i;
+      break;
+    }
+  }
+  if (endLine === -1) return undefined;
+  const parsed = JSON.parse(lines.slice(startLine, endLine + 1).join('\n')) as PackInfo[] | Record<string, PackInfo>;
+  return Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
+}
+
 /** A builder that rebases, builds and packs the fork for `version` into a temp dir. */
 function tarballBuilder(project: Project, graft: Graft, version: string, change: ForkChange): TarballBuilder {
   return async () => {
@@ -427,12 +447,12 @@ function tarballBuilder(project: Project, graft: Graft, version: string, change:
       // Scripts are not run: `fork.build` is where building happens, explicitly.
       const pack = await runCommand(`npm pack --ignore-scripts --json --pack-destination '${tmp.replaceAll("'", "'\\''")}'`, {
         cwd: tree.pkgDir,
+        env: { npm_config_update_notifier: 'false' },
         timeoutMs: 10 * 60_000,
         maxOutput: 2_000_000,
       });
       if (!pack.passed) throw new GraftError(`graft "${graft.id}": npm pack failed:\n${pack.output.slice(-3000)}`, 'fork/pack');
-      const json = pack.output.slice(pack.output.indexOf('['));
-      const [info] = JSON.parse(json) as { filename: string; name: string; version: string }[];
+      const info = parseNpmPackJson(pack.output);
       if (!info) throw new GraftError(`graft "${graft.id}": npm pack printed no package`, 'fork/pack');
       const pkg = graft.frontmatter.rootstock.package;
       if (info.name !== pkg || info.version !== version) {
