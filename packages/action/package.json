@@ -1,0 +1,12 @@
+{
+  "name": "@graftsync/action",
+  "version": "0.0.0-20261203T214844Z",
+  "private": true,
+  "type": "module",
+  "description": "GitHub Action: poll upstream dist-tags, re-verify grafts, open PRs, and hand failures to your agent.",
+  "license": "MIT",
+  "graftDist": {
+    "timestamp": "20261203T214844Z",
+    "sourceCommit": "6430f0532be3407541bf39cc31eee13e0203cbbd"
+  }
+}

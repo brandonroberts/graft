@@ -1,0 +1,51 @@
+{
+  "name": "@graftsync/cli",
+  "version": "0.0.0-20261203T214844Z",
+  "description": "The graft CLI: keep local patches, overrides, and forks of upstream packages (npm, Cargo, Go, PyPI) in sync across releases.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brandonroberts/graft.git"
+  },
+  "homepage": "https://github.com/brandonroberts/graft#readme",
+  "bugs": "https://github.com/brandonroberts/graft/issues",
+  "keywords": [
+    "graft",
+    "cli",
+    "patch",
+    "patch-package",
+    "pnpm-patch",
+    "fork",
+    "vendor",
+    "npm",
+    "cargo",
+    "go",
+    "pypi",
+    "uv",
+    "upstream",
+    "sync",
+    "agent",
+    "coding-agent"
+  ],
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0",
+    "bun": ">=1.4.0"
+  },
+  "bin": {
+    "graft": "./dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "packages/action",
+    "packages/skill",
+    "skills",
+    ".claude-plugin",
+    "LICENSE",
+    "README.md"
+  ],
+  "graftDist": {
+    "timestamp": "20261203T214844Z",
+    "sourceCommit": "6430f0532be3407541bf39cc31eee13e0203cbbd"
+  }
+}
