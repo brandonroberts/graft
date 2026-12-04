@@ -36,6 +36,7 @@ pnpm format:check                            # oxfmt; `pnpm format` rewrites
 | `packages/core` | Project loading, the `MechanismAdapter` interface, sync, scoped diffs, outdated, replay, scaffold, capture |
 | `packages/adapters/patch` | The `patch` mechanism and its appliers (pnpm, npm ≥ 12, bun, yarn berry, built-in `graft`, patch-package, vendor) |
 | `packages/adapters/fork` | The `fork` mechanism, including repo mode (`fork.install: none`) |
+| `packages/adapters/watch` | The `watch` mechanism for tracking upstream commits/diffs into clean-room reimplementations (`mechanism: watch`, #131) |
 | `packages/cli` | The `graft` CLI, a thin front-end |
 | `packages/skill` | `SKILL.md`, which teaches agents to use Graft |
 | `packages/action` | The GitHub Action: plain ESM `.mjs`, no build step, private, used from `main` |

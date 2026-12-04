@@ -17,6 +17,9 @@
     },
     {
       "path": "../adapters/fork"
+    },
+    {
+      "path": "../adapters/watch"
     }
   ]
 }

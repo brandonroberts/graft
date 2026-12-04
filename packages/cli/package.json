@@ -54,6 +54,7 @@
     "citty": "^0.2.2",
     "@graftsync/adapter-patch": "workspace:*",
     "@graftsync/skill": "workspace:*",
-    "@graftsync/adapter-fork": "workspace:*"
+    "@graftsync/adapter-fork": "workspace:*",
+    "@graftsync/adapter-watch": "workspace:*"
   }
 }

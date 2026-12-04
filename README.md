@@ -10,7 +10,7 @@ Teams modify upstream dependencies with patch files, vendored copies, and forks.
 
 Graft does not ship an LLM or hosted service. See [`docs/why-graft.md`](docs/why-graft.md) for why it exists and [`docs/dogfood.md`](docs/dogfood.md) for how this repo uses Graft on itself.
 
-> **Status: early development.** Works for **npm** (pnpm, npm, yarn, bun, upm), **Cargo**, **Go**, and **PyPI** (`patch` mechanism), plus git **forks** (package mode and repo mode). See [Roadmap](docs/development.md#roadmap).
+> **Status: early development.** Works for **npm** (pnpm, npm, yarn, bun, upm), **Cargo**, **Go**, and **PyPI** (`patch` mechanism), git **forks** (package mode and repo mode), and **clean-room ports / upstream watches** (`watch` mechanism). See [Roadmap](docs/development.md#roadmap).
 
 ## Quick start
 
@@ -129,6 +129,7 @@ status: applied
 | `patch` — **Go** | Vendored module under `.grafts/.vendor/` + version-qualified `replace` in `go.mod` / `go.work` | [Cargo, Go & PyPI](docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
 | `patch` — **PyPI** | Repacked wheel under `.grafts/.vendor/` + `[tool.uv.sources]` (uv) or `requirements.txt` (pip) | [Cargo, Go & PyPI](docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
 | `fork` (package & repo mode) | Rebased fork commits packed as a tarball (npm), or verified in place for product forks (`install: none`, e.g. [`examples/angular-tr`](examples/angular-tr)) | [Fork mechanism & repo mode](docs/mechanisms.md#fork-modification-kept-as-commits-on-a-fork) |
+| `watch` (git & tarball mode) | Tracks upstream commits & scoped diffs into clean-room reimplementations or behavioral ports (standalone, variantless, skips untouched releases) | [Watch mechanism](docs/mechanisms.md#watch-tracking-upstream-into-a-clean-room-reimplementation) |
 
 All mechanisms support companion-package sibling upgrades, custom `upgrade` commands (with `needsAgentIf` hand-off), and installed-copy verification in `graft check`.
 

@@ -64,6 +64,64 @@ describe('parseGraft', () => {
     expect(selectVariant(variants, '2.0.0-rc.1')).toBe(variants[1]);
     expect(selectVariant(variants, '1.9.0')).toBe(variants[0]);
   });
+
+  it('accepts mechanism: watch without variants, and rejects missing variants for other mechanisms', () => {
+    const gitWatch = parseGraft(
+      doc(
+        `id: router-parity
+rootstock: { package: "@angular/router", verified: 22.3.0 }
+mechanism: watch
+watch:
+  upstream: https://github.com/angular/angular.git
+  tag: "{version}"
+  dir: packages/router/src
+  include: ["**/*.ts"]
+  exclude: ["**/*.spec.ts"]
+  localTargets: ["packages/router/signals/src/**"]`,
+      ),
+      { directoryName: 'router-parity' },
+    );
+    expect(gitWatch.ok).toBe(true);
+    expect(gitWatch.diagnostics).toEqual([]);
+    expect(gitWatch.graft?.frontmatter.variants).toEqual([]);
+    expect(gitWatch.graft?.frontmatter.watch).toEqual({
+      upstream: 'https://github.com/angular/angular.git',
+      tag: '{version}',
+      dir: 'packages/router/src',
+      include: ['**/*.ts'],
+      exclude: ['**/*.spec.ts'],
+      localTargets: ['packages/router/signals/src/**'],
+    });
+
+    const tarballWatch = parseGraft(
+      doc(
+        `id: tarball-watch
+rootstock: { package: my-lib, verified: 1.0.0 }
+mechanism: watch
+targets: [dist/index.mjs]`,
+      ),
+      { directoryName: 'tarball-watch' },
+    );
+    expect(tarballWatch.ok).toBe(true);
+    expect(tarballWatch.diagnostics).toEqual([]);
+
+    const patchNoVariants = parseGraft(doc(`id: x\nrootstock: { package: p, verified: 1.0.0 }\nmechanism: patch`), { directoryName: 'x' });
+    expect(patchNoVariants.ok).toBe(false);
+    expect(patchNoVariants.diagnostics.some((d) => d.code === 'frontmatter/variants-missing')).toBe(true);
+
+    const trackNoUpstream = parseGraft(doc(`id: x\nrootstock: { package: p, verified: 1.0.0 }\nmechanism: watch\nwatch: { track: main }`), {
+      directoryName: 'x',
+    });
+    expect(trackNoUpstream.ok).toBe(false);
+    expect(trackNoUpstream.diagnostics.some((d) => d.code === 'frontmatter/invalid' && d.path === 'watch.track')).toBe(true);
+
+    const traversal = parseGraft(
+      doc(`id: x\nrootstock: { package: p, verified: 1.0.0 }\nmechanism: watch\nwatch: { dir: "../escape", localTargets: ["../bad/**"] }`),
+      { directoryName: 'x' },
+    );
+    expect(traversal.ok).toBe(false);
+    expect(traversal.diagnostics.filter((d) => d.code === 'frontmatter/invalid')).toHaveLength(2);
+  });
 });
 
 describe('GraftDocumentEditor', () => {

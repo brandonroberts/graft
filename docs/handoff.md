@@ -15,7 +15,7 @@ Coding agents can do the fixing, but nothing triggers them and nothing tells the
 - **Graft:** one local modification to an upstream package, described by `.grafts/<id>/graft.md`.
 - **Rootstock:** the upstream package, its ecosystem (`rootstock.ecosystem`: npm, cargo, go or pypi) and the last version the graft was verified against (`rootstock.verified`).
 - **Intent:** the `graft.md` body: Why, Invariants, Where to look, Anchors, History. It's written for an agent to act on.
-- **Mechanism:** how the modification is applied. Two exist: `patch` (a diff against the published package) and `fork` (commits on a fork of the upstream source repo).
+- **Mechanism:** how the modification is applied. Three exist: `patch` (a diff against the published package), `fork` (commits on a fork of the upstream source repo), and `watch` (tracking upstream commits/diffs into a clean-room reimplementation or behavioral port).
 - **Applier:** for the `patch` mechanism, how a package manager is made to apply the patch (§6).
 - **Anchors:** what a variant matches on in upstream code. For patches, every hunk is an anchor.
 - **Variant:** one implementation of the mechanism for a version range. Variants are added, never edited.
@@ -47,6 +47,8 @@ packages/
   adapters/patch/   @graftsync/adapter-patch  the patch mechanism and its appliers
   adapters/fork/    @graftsync/adapter-fork   the fork mechanism: rebase a fork's commits per upstream tag; build and
                                               pack, or (repo mode) verify the rebased checkout in place
+  adapters/watch/   @graftsync/adapter-watch  the watch mechanism: track upstream commits/diffs (git or published
+                                              artifacts) into clean-room reimplementations or behavioral ports (#131)
   cli/              @graftsync/cli            the `graft` command, for people, CI and agents
   skill/            @graftsync/skill          SKILL.md teaching agents the sync loop through the CLI
   action/           (private)                 composite GitHub Action, plain ESM .mjs, no build step; used from main
@@ -197,6 +199,14 @@ Verified against the real `vercel/ms` repo, with a local fork, on npm and pnpm:
 - Also run on [ScriptedAlchemy/t3code](https://github.com/ScriptedAlchemy/t3code), a product fork of pingdotgg/t3code that merges upstream every day or two. A fork like this always takes the agent path.
   - First run (435 commits ahead, 1,635 files): in place at the merge base, `check` matched 3,975 anchors (20s). `sync` to upstream main 240 commits later was needs-agent, with markers in exactly git's 50 conflicting files (42s); even +5 commits conflicts in 2. It showed that adopting by tree swap dropped upstream from the fork's history (fixed in #22) and that partial clones failed cryptically (#23).
   - Rechecked 2026-11-10 (577 commits ahead, 1,811 files): `check` matched 5,018 anchors in 1,823 files (72s with the first upstream fetch, 12s after). `outdated` offered main's tip, 118 commits on. `sync` to it was needs-agent in 26s: 67 anchors missed in 38 files, and the `-agent` branch had markers in exactly the 28 files `git merge-tree` reports. The scoped diff was 139 files and 1,895 changed lines, against about 250,000 in upstream's full diff. After resolving, `sync` in place was green (36s), and the adopted commit's parents were the fork and upstream, with a clean `merge-tree` against upstream main and `check` green (13s). It found two gaps in the manual flow, now fixed: the needs-agent "Next" line said to write a new variant for the permanent in-place one, and committing after the green sync left graft.md `conflicted` (take the green result's tree into the open merge with `git read-tree`; the report now says so).
+
+### The `watch` mechanism (#131)
+
+For clean-room reimplementations, behavioral ports, or local mirrors that track upstream releases without patching `node_modules` or sharing git ancestry with upstream (e.g. `@analogjs/router/signals` tracking `@angular/router`).
+
+- **Standalone and variantless:** `standalone` and `variantless` are `true`, `exclusivePerPackage` is `false`, `variants` is optional in `graft.md`, and `graft add` writes no variant stub. `probe:` keeps its without-variant obsolescence semantics (`probe/unsupported` on `watch`, consistent with `fork`); behavioral tests stay in `## Invariants`.
+- **Two upstream sources:** git-backed (`watch.upstream`, preferring `--filter=blob:none` for remote URLs, supporting `tag`, `track`, `dir`, `include`, `exclude`, and extracting both the scoped commit log and unified diff) or tarball-backed (`watch.upstream` omitted, diffing pristine published artifacts via `project.upstreamFor(graft)` across all 4 ecosystems).
+- **Deterministic skip & guardrails:** at `verified`, `graft check` runs offline and verifies every `watch.localTargets` pattern matches ≥ 1 local file. On a version bump, 0 watched upstream changes (ignoring trivial manifest `"version"` bumps) → `green` (skipped by the Action under `on-unchanged: skip`); ≥ 1 watched change → `needs-agent` with commit log + scoped diff and a watch-specific Action prompt. Empty upstream watch matches fail loudly, and missing tags/commits or fetch/partial-clone failures report as tooling errors (`error`, exit 2).
 
 ## 7. CLI
 

@@ -1,3 +1,4 @@
+import { GraftError } from './errors.js';
 import { summarizeMisses } from './operations.js';
 import type { Project } from './project.js';
 import type { AnchorReport, ApplyResult } from './types.js';
@@ -27,6 +28,9 @@ export interface ReplayOptions {
 export async function replay(project: Project, id: string, options: ReplayOptions = {}): Promise<ReplayEntry[]> {
   const graft = await project.get(id);
   const adapter = project.adapterFor(graft);
+  if (adapter.variantless) {
+    throw new GraftError(`mechanism "${adapter.name}" does not use variants; replay is not supported`, 'replay/unsupported');
+  }
   const ctx = project.context(graft);
   const scheme = project.schemeFor(graft);
   const { versions } = await project.upstreamFor(graft).versions(graft.frontmatter.rootstock.package);

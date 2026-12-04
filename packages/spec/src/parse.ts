@@ -137,6 +137,14 @@ export function parseGraft(text: string, options: ParseOptions = {}): ParseResul
       message: 'mechanism "fork" needs a `fork:` block ({ repo, upstream, tag })',
     });
   }
+  if (fm.mechanism !== 'watch' && fm.variants.length === 0) {
+    diagnostics.push({
+      severity: 'error',
+      code: 'frontmatter/variants-missing',
+      path: 'variants',
+      message: `mechanism "${fm.mechanism}" requires at least one entry in \`variants\``,
+    });
+  }
 
   return done({ frontmatter: fm, body: split.body, sections });
 }
@@ -167,7 +175,7 @@ function checkVariantRanges(fm: GraftFrontmatter, scheme: VersionScheme): Diagno
     }
     modules.add(v.module);
   });
-  if (!fm.variants.some((v) => scheme.satisfies(fm.rootstock.verified, v.range))) {
+  if (fm.variants.length > 0 && !fm.variants.some((v) => scheme.satisfies(fm.rootstock.verified, v.range))) {
     out.push({
       severity: 'warning',
       code: 'variants/verified-uncovered',

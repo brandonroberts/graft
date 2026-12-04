@@ -29,10 +29,11 @@ import {
 } from '@graftsync/core';
 import { patchAdapter } from '@graftsync/adapter-patch';
 import { forkAdapter } from '@graftsync/adapter-fork';
+import { watchAdapter } from '@graftsync/adapter-watch';
 import { GRAFT_STATUSES, REQUIRED_SECTIONS, type GraftStatus } from '@graftsync/spec';
 
 /** Mechanisms the CLI knows about. */
-export const defaultAdapters: MechanismAdapter[] = [patchAdapter, forkAdapter];
+export const defaultAdapters: MechanismAdapter[] = [patchAdapter, forkAdapter, watchAdapter];
 
 const EXIT = { ok: 0, attention: 1, tooling: 2 } as const;
 
@@ -225,9 +226,19 @@ const add = defineCommand({
     },
     'repo-mode': { type: 'boolean', description: 'fork: the fork is the product, nothing is installed (install: none)' },
     'fork-repo': { type: 'string', description: 'fork: git URL (or path) of the fork' },
-    upstream: { type: 'string', description: "fork: git URL of the upstream repo (in place, default: the checkout's `upstream` remote)" },
-    tag: { type: 'string', description: 'fork: upstream release tag pattern (default: v{version})' },
-    track: { type: 'string', description: 'fork, repo mode: upstream branch whose tip `outdated` offers' },
+    upstream: {
+      type: 'string',
+      description: "fork/watch: git URL of the upstream repo (fork in place defaults to the checkout's `upstream` remote)",
+    },
+    tag: { type: 'string', description: 'fork/watch: upstream release tag pattern (default: v{version})' },
+    track: { type: 'string', description: 'fork (repo mode) / watch: upstream branch whose tip `outdated` offers' },
+    dir: { type: 'string', description: 'watch: subdirectory inside the upstream repo or package to watch' },
+    include: { type: 'string', description: 'watch: comma-separated globs (relative to --dir) of upstream files to watch' },
+    exclude: { type: 'string', description: 'watch: comma-separated globs (relative to --dir) of upstream files to exclude' },
+    'local-target': {
+      type: 'string',
+      description: 'watch: comma-separated local file paths or globs (relative to project root) where ported changes land',
+    },
   },
   run: guarded(async (args) => {
     const project = await open(args.root);
@@ -244,19 +255,29 @@ const add = defineCommand({
         upstream: args.upstream,
         tag: args.tag,
         track: args.track,
+        dir: args.dir,
+        include: args.include,
+        exclude: args.exclude,
+        localTargets: args['local-target'],
       }).filter(([, v]) => v !== undefined && v !== false && v !== ''),
     ) as Record<string, string | boolean>;
-    const flag: Record<string, string> = {
-      inPlace: '--in-place',
-      repoMode: '--repo-mode',
-      repo: '--fork-repo',
-      upstream: '--upstream',
-      tag: '--tag',
-      track: '--track',
+    const flagMeta: Record<string, { flag: string; mechanisms: string[] }> = {
+      inPlace: { flag: '--in-place', mechanisms: ['fork'] },
+      repoMode: { flag: '--repo-mode', mechanisms: ['fork'] },
+      repo: { flag: '--fork-repo', mechanisms: ['fork'] },
+      upstream: { flag: '--upstream', mechanisms: ['fork', 'watch'] },
+      tag: { flag: '--tag', mechanisms: ['fork', 'watch'] },
+      track: { flag: '--track', mechanisms: ['fork', 'watch'] },
+      dir: { flag: '--dir', mechanisms: ['watch'] },
+      include: { flag: '--include', mechanisms: ['watch'] },
+      exclude: { flag: '--exclude', mechanisms: ['watch'] },
+      localTargets: { flag: '--local-target', mechanisms: ['watch'] },
     };
-    if (Object.keys(options).length && args.mechanism !== 'fork') {
-      const used = Object.keys(options).map((k) => flag[k]);
-      throw new GraftError(`${used.join(', ')} ${used.length > 1 ? 'apply' : 'applies'} only to --mechanism fork`, 'add/options');
+    const invalid = Object.keys(options).filter((k) => !flagMeta[k]?.mechanisms.includes(args.mechanism));
+    if (invalid.length) {
+      const used = invalid.map((k) => flagMeta[k]!.flag);
+      const allowed = [...new Set(invalid.flatMap((k) => flagMeta[k]!.mechanisms))].map((m) => `--mechanism ${m}`).join(' or ');
+      throw new GraftError(`${used.join(', ')} ${used.length > 1 ? 'apply' : 'applies'} only to ${allowed}`, 'add/options');
     }
     const files = await addGraft(project, {
       id: args.id,

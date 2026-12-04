@@ -1,6 +1,6 @@
 # Mechanisms and ecosystems
 
-Graft supports two mechanisms — `patch` (diffs against published packages across npm, Cargo, Go and PyPI) and `fork` (commits on a fork of the upstream repository, either packed as a dependency or verified in place in repo mode).
+Graft supports three mechanisms — `patch` (diffs against published packages across npm, Cargo, Go and PyPI), `fork` (commits on a fork of the upstream repository, either packed as a dependency or verified in place in repo mode), and `watch` (tracking upstream commits and diffs into a clean-room reimplementation or behavioral port).
 
 The normative contract is in [`spec.md`](spec.md).
 
@@ -179,3 +179,30 @@ A ready-to-use setup for it, with a translation check for agents and a workflow,
 - **At its own base,** `sync` materialized a tree identical to the fork's branch (text, a binary image, an executable bit).
 - **Onto `v22.3.0-next.3`** (also given as the commit `22.3.0-next.3+<sha>`), 2,833 hunks were checked. The 7 files that miss are exactly the ones `git apply --3way` conflicts on, and the prepared `-agent` branch has conflict markers in just those 7. One is a page the fork rewrote whole, where upstream appended a section right after it. The agent is handed a 364-line diff of what upstream changed in the 10 translated files it touched; the full upstream diff for that range is about 51,000 changed lines.
 - **Upstream English that rebases cleanly** into a translated page (a 63-line addition to `i18n/deploy.md`) is not a conflict, so sync can't see it; the example's translation check (`check-pages.mjs`), which the agent runs, does.
+
+## `watch` (tracking upstream into a clean-room reimplementation)
+
+For clean-room reimplementations, behavioral ports, or local mirrors that intentionally mirror an upstream package's behavior without patching `node_modules` or sharing git ancestry with upstream (for example, a standalone signal-native router tracking `@angular/router`).
+
+```yaml
+id: angular-router-signals-parity
+rootstock:
+  package: '@angular/router'
+  verified: 22.3.0
+mechanism: watch
+watch:
+  upstream: https://github.com/angular/angular.git
+  tag: '{version}'
+  dir: packages/router/src
+  include: ['**/*.ts']
+  exclude: ['**/*.spec.ts']
+  localTargets: ['packages/router/signals/src/**']
+status: applied
+```
+
+- **Standalone and variantless:** nothing is installed into `node_modules`, `variants` is optional, and multiple `watch` grafts can track different subsets of the same upstream package.
+- **Git-backed or tarball-backed:** with `watch.upstream` set, Graft fetches the upstream repo (using `--filter=blob:none` for remotes) and extracts both the scoped commit log and unified diff from tags (or `watch.track`). Omit `watch.upstream` to diff pristine published artifacts directly from `rootstock.ecosystem` (npm, Cargo, Go, PyPI) with no git clone.
+- **Deterministic skip on untouched releases:** if zero watched upstream files changed between `verified` and the target version (common in monorepos when a release only touched other packages), `graft sync` passes `green` and bumps `verified` (and the GitHub Action skips opening a PR under `on-unchanged: skip`).
+- **Agent hand-off:** when watched upstream files changed, `sync` returns `needs-agent` (exit `1`) with the commit log and scoped diff in `.grafts/.report/<id>/diff.{patch,json}`. The agent classifies each commit as **port** or **skip (out of scope)** using `graft.md`, ports applicable fixes with regression tests into `localTargets`, verifies the tests named in `## Invariants`, and records the review with `graft mark <id> --verified <version> --history "…"`.
+- **Fast offline `graft check`:** at `rootstock.verified`, `graft check` validates `graft.md` and verifies every `watch.localTargets` pattern matches at least one local file without hitting the network.
+

@@ -115,12 +115,27 @@ export interface ScopedFileDiff {
   candidates?: string[];
 }
 
+export interface ScopedCommit {
+  /** Full commit hash. */
+  sha: string;
+  /** Short commit hash. */
+  shortSha: string;
+  /** Commit date (YYYY-MM-DD). */
+  date: string;
+  /** Commit subject line. */
+  subject: string;
+  /** Scoped files touched by this commit, if available. */
+  files?: string[];
+}
+
 export interface ScopedDiff {
   graft: string;
   package: string;
   from: string;
   to: string;
   files: ScopedFileDiff[];
+  /** Upstream commits touching the scoped files between `from` and `to` (git-backed mechanisms). */
+  commits?: ScopedCommit[];
   /** Unified patch text of the kept hunks, ready to show an agent. */
   patch: string;
 }
@@ -322,9 +337,9 @@ export interface MechanismAdapter {
   capture?(ctx: GraftContext, version: string): Promise<string>;
   /**
    * For standalone grafts (which have no npm dist-tags): the newest upstream version to sync to,
-   * if newer than `rootstock.verified`. `tag` says where it came from (a tag, a branch).
+   * if newer than `rootstock.verified`. `tag` says where it came from (a tag, a branch, a dist-tag).
    */
-  newerVersion?(ctx: GraftContext): Promise<{ version: string; tag: string } | undefined>;
+  newerVersion?(ctx: GraftContext, options?: { tags?: string[] }): Promise<{ version: string; tag: string } | undefined>;
   /**
    * Undo what the mechanism wired into the project for this graft (package-manager configuration,
    * vendored builds, installed files it patched in place), so its directory can be deleted
@@ -335,6 +350,12 @@ export interface MechanismAdapter {
   unconfigure?(ctx: GraftContext): Promise<UnconfigureResult>;
   /** Validate a new variant module before it is registered. Throw to reject. */
   validateVariant?(ctx: GraftContext, variant: ResolvedVariant): Promise<void>;
+  /**
+   * True when the mechanism does not use variant modules (e.g. `watch`, which tracks upstream
+   * changes into local implementation files directly). `variants` is optional in `graft.md`,
+   * `sync` skips variant selection, and `graft add` writes no variant stub.
+   */
+  variantless?: boolean;
   /**
    * True when the mechanism can apply only one graft per package (e.g. one pnpm
    * patchedDependencies entry, one vendored tarball). Two active grafts with this mechanism on

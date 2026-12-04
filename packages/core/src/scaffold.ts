@@ -187,13 +187,29 @@ export async function addGraft(project: Project, input: AddGraftInput): Promise<
   };
 
   const extra = adapter.scaffoldFrontmatter?.({ ...scaffold, version });
+  await initProject(project.root);
+  if (adapter.variantless) {
+    await mkdir(dir, { recursive: true });
+    const graftPath = path.join(dir, GRAFT_FILE);
+    await writeFile(
+      graftPath,
+      renderGraftTemplate({
+        id: input.id,
+        rootstock: { package: input.package, ...(ecosystem.name === 'npm' ? {} : { ecosystem: ecosystem.name }), verified: version },
+        mechanism: input.mechanism,
+        ...(input.targets?.length ? { targets: input.targets } : {}),
+        ...extra,
+        status: 'applied',
+      }),
+    );
+    return [graftPath];
+  }
   const variants =
     Array.isArray(extra?.variants) && extra.variants.length
       ? (extra.variants as { range: string; module: string }[])
       : [{ range: ecosystem.scheme.fromMajor(version), module: variantFile }];
   const targetVariantFile = variants[0]!.module;
 
-  await initProject(project.root);
   await mkdir(path.dirname(path.join(dir, targetVariantFile)), { recursive: true });
   const files: [string, string][] = [
     [

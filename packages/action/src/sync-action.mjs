@@ -148,6 +148,8 @@ export function detectInstallCommand(cwd) {
   return 'npm install';
 }
 
+const isWatch = (candidate) => candidate.mechanism === 'watch';
+
 /** Markdown PR body for one candidate. */
 export function renderPrBody({ candidate, report, agentBody, outcome }) {
   const lines = [];
@@ -157,15 +159,19 @@ export function renderPrBody({ candidate, report, agentBody, outcome }) {
     lines.push(`## Graft sync: ${packageLabel(candidate)} ${candidate.verified} → ${candidate.version}`, '');
   }
   lines.push(
-    candidate.standalone
-      ? `Upstream \`${candidate.package}\` at \`${candidate.version}\` (${candidate.tag}); this branch is the fork rebased onto it.`
-      : `Upstream \`${packageLabel(candidate)}@${candidate.version}\` (${sourceLabel(candidate)}).`,
+    isWatch(candidate)
+      ? `Upstream \`${packageLabel(candidate)}\` moved to \`${candidate.version}\` (${candidate.tag}); watched upstream files were checked against this repository's local implementation.`
+      : candidate.standalone
+        ? `Upstream \`${candidate.package}\` at \`${candidate.version}\` (${candidate.tag}); this branch is the fork rebased onto it.`
+        : `Upstream \`${packageLabel(candidate)}@${candidate.version}\` (${sourceLabel(candidate)}).`,
     '',
   );
   if (outcome === 'needs-agent') {
     lines.push(
       '> [!WARNING]',
-      '> One or more grafts still fail on this version. The details below say which, and why; the graft-sync skill describes how to finish the job.',
+      isWatch(candidate)
+        ? '> Watched upstream files changed in this version. Review the commits and scoped diff below to port applicable fixes or record them as out of scope.'
+        : '> One or more grafts still fail on this version. The details below say which, and why; the graft-sync skill describes how to finish the job.',
       '',
     );
   }
@@ -211,6 +217,13 @@ export function renderPrBody({ candidate, report, agentBody, outcome }) {
           '',
         );
       for (const r of g.reasons ?? []) lines.push(`- ${r}`);
+      if (g.commits?.length) {
+        lines.push('', 'Upstream commits:');
+        for (const c of g.commits.slice(0, 15)) {
+          lines.push(`- \`${c.shortSha}\` ${c.date} ${c.subject}`);
+        }
+        if (g.commits.length > 15) lines.push(`- … and ${g.commits.length - 15} more commit(s)`);
+      }
       if (g.agentStart?.conflicts?.length)
         lines.push(
           '',
@@ -221,13 +234,39 @@ export function renderPrBody({ candidate, report, agentBody, outcome }) {
   }
   lines.push(
     '---',
-    candidate.standalone
-      ? outcome === 'green'
-        ? "_Opened by the [Graft](https://github.com/brandonroberts/graft) GitHub Action. This branch is the fork's change rebased onto the new upstream; Graft checked that it still applies, not how it behaves. Let your CI run and review the diff before merging._"
-        : "_Opened by the [Graft](https://github.com/brandonroberts/graft) GitHub Action. This branch holds git's merge of the fork's change onto the new upstream; finish it before merging._"
-      : "_Opened by the [Graft](https://github.com/brandonroberts/graft) GitHub Action. Graft checked that each graft still fits the new version and installs; it doesn't check behavior. Let your CI run and review the variant diffs before merging._",
+    isWatch(candidate)
+      ? "_Opened by the [Graft](https://github.com/brandonroberts/graft) GitHub Action. Graft tracked upstream changes in the watched scope; behavior is verified by your project's tests and CI._"
+      : candidate.standalone
+        ? outcome === 'green'
+          ? "_Opened by the [Graft](https://github.com/brandonroberts/graft) GitHub Action. This branch is the fork's change rebased onto the new upstream; Graft checked that it still applies, not how it behaves. Let your CI run and review the diff before merging._"
+          : "_Opened by the [Graft](https://github.com/brandonroberts/graft) GitHub Action. This branch holds git's merge of the fork's change onto the new upstream; finish it before merging._"
+        : "_Opened by the [Graft](https://github.com/brandonroberts/graft) GitHub Action. Graft checked that each graft still fits the new version and installs; it doesn't check behavior. Let your CI run and review the variant diffs before merging._",
   );
   return lines.join('\n');
+}
+
+/** Prompt for a watch graft (clean-room reimplementation / behavioral port tracking upstream changes). */
+export function renderWatchAgentPrompt({ candidate, report, files }) {
+  const needs = report.grafts.filter((g) => g.outcome === 'needs-agent').map((g) => g.id);
+  const idArg = candidate.grafts.join(',');
+  return `Graft sync needs an agent.
+
+Upstream ${packageLabel(candidate)} moved to ${candidate.version} (${candidate.tag}); watched upstream files changed since ${candidate.verified} for: ${needs.join(', ')}.
+
+Follow the graft-sync skill: ${files.skill}
+The sync report is at ${files.reportMarkdown} (JSON: ${files.reportJson}); the upstream commit log and scoped diff are under .grafts/.report/<id>/diff.patch (and diff.json).
+Drive Graft with its CLI, \`${files.graftCommand}\` (also in $GRAFT_COMMAND; every command takes --json): \`show\`, \`check\`, \`diff\`, \`sync\`, \`mark\`.
+
+You are running inside the Graft GitHub Action on branch ${files.branch}:
+- Do NOT commit, push, or open a pull request; the action does that after re-verifying your work.
+- Read each graft's \`.grafts/<id>/graft.md\` (Why, Invariants, Where to look mapping and explicit non-goals, History) and \`.grafts/.report/<id>/diff.patch\`.
+- Classify each upstream commit/change as **port** or **skip (out of scope / non-goal)**.
+- For applicable changes, port the fix and add regression tests in the local implementation targets. Do NOT write a variant file.
+- Verify every Invariant with the project's own tests (as named in \`## Invariants\`). Never weaken a test.
+- Once verified (or if all upstream changes are out of scope), record the review with \`${files.graftCommand} mark <id> --verified ${candidate.version} --history "…"\` (summarizing ported and skipped commits), then run \`${files.graftCommand} sync --version ${candidate.version} --id ${idArg}\` to confirm it is green.
+- If an invariant cannot be satisfied, mark the graft conflicted (\`mark <id> --status conflicted --history "…"\`) instead of forcing a pass.
+- Write the pull request description (summarizing ported vs. skipped upstream commits and how you verified the Invariants) to ${files.prBody}.
+`;
 }
 
 /** Prompt for a repo-mode graft (the fork is the product): resolve the merged branch in place. */
@@ -438,6 +477,7 @@ export async function runAction(rawOptions, deps) {
     .map((e) => ({
       package: e.package,
       ecosystem: ecosystemOf(e),
+      mechanism: e.mechanism,
       version: e.candidate.version,
       tag: e.candidate.tag,
       verified: e.verified,
@@ -488,8 +528,10 @@ export async function runAction(rawOptions, deps) {
     };
     results.push(result);
     // Outside npm the branch names the ecosystem too, so an npm `ms` and a crate `ms` never share one.
+    // Watch grafts include the graft id so multiple watch grafts (or a watch + patch graft) on the same package never collide.
     const ecoPart = candidate.ecosystem === 'npm' ? '' : `${candidate.ecosystem}-`;
-    const branch = `${options.branchPrefix}${ecoPart}${slug(candidate.package)}-${candidate.version}`;
+    const branchKey = isWatch(candidate) ? slug(candidate.grafts[0] || candidate.package) : slug(candidate.package);
+    const branch = `${options.branchPrefix}${ecoPart}${branchKey}-${candidate.version}`;
     result.branch = branch;
     log(`graft: ${packageLabel(candidate)} ${candidate.verified} → ${candidate.version} (${candidate.tag}) on ${branch}`);
     try {
@@ -543,7 +585,7 @@ export async function runAction(rawOptions, deps) {
           legacyTitles,
           body,
           draft,
-          file: slug(candidate.package),
+          file: branchKey,
         });
         continue;
       }
@@ -564,8 +606,10 @@ export async function runAction(rawOptions, deps) {
       };
 
       let preNeedsAgent;
-      if (options.onUnchanged === 'skip' && !options.probeObsolete && !candidate.standalone) {
-        const dryRunCmd = `${options.graftCommand} sync --json --dry-run --version ${quote(candidate.version)} --package ${quote(candidate.package)}${ecosystemFlag(candidate)}`;
+      if (options.onUnchanged === 'skip' && !options.probeObsolete && (!candidate.standalone || isWatch(candidate))) {
+        const dryRunCmd = isWatch(candidate)
+          ? `${options.graftCommand} sync --json --dry-run --version ${quote(candidate.version)} --id ${quote(candidate.grafts.join(','))}`
+          : `${options.graftCommand} sync --json --dry-run --version ${quote(candidate.version)} --package ${quote(candidate.package)}${ecosystemFlag(candidate)}`;
         const pre = await runSync(dryRunCmd);
         if (pre.code === 2) {
           result.syncExitCode = 2;
@@ -578,7 +622,9 @@ export async function runAction(rawOptions, deps) {
           result.grafts = pre.report.grafts.map((g) => ({ id: g.id, outcome: g.outcome }));
           result.outcome = 'skipped-unchanged';
           result.reasons.push(
-            `existing variant(s) already fit ${packageLabel(candidate)}@${candidate.version}; skipping upgrade (on-unchanged: skip)`,
+            isWatch(candidate)
+              ? `no watched upstream files changed in ${packageLabel(candidate)}@${candidate.version}; skipping (on-unchanged: skip)`
+              : `existing variant(s) already fit ${packageLabel(candidate)}@${candidate.version}; skipping upgrade (on-unchanged: skip)`,
           );
           for (const g of pre.report.grafts.filter((x) => x.nearbyChanges)) {
             result.reasons.push(
@@ -605,7 +651,7 @@ export async function runAction(rawOptions, deps) {
             result.body = body;
             continue;
           }
-          const issue = await openIssue(issueTitle, body, `issue-${slug(candidate.package)}.md`, branch, legacyTitles);
+          const issue = await openIssue(issueTitle, body, `issue-${branchKey}.md`, branch, legacyTitles);
           result.issue = issue.url;
           if (issue.existing) {
             result.outcome = 'skipped-existing';
@@ -685,15 +731,17 @@ export async function runAction(rawOptions, deps) {
           skill,
           reportJson: path.join(cwd, '.grafts/.report/sync.json'),
           reportMarkdown: path.join(cwd, '.grafts/.report/sync.md'),
-          prBody: path.join(deps.tmpDir, `pr-body-${slug(candidate.package)}.md`),
-          prompt: path.join(deps.tmpDir, `prompt-${slug(candidate.package)}.md`),
+          prBody: path.join(deps.tmpDir, `pr-body-${branchKey}.md`),
+          prompt: path.join(deps.tmpDir, `prompt-${branchKey}.md`),
           graftCommand: options.graftCommand,
           branch,
         };
-        await writeFile(
-          files.prompt,
-          (candidate.standalone ? renderStandaloneAgentPrompt : renderAgentPrompt)({ candidate, report, files }),
-        );
+        const renderPrompt = isWatch(candidate)
+          ? renderWatchAgentPrompt
+          : candidate.standalone
+            ? renderStandaloneAgentPrompt
+            : renderAgentPrompt;
+        await writeFile(files.prompt, renderPrompt({ candidate, report, files }));
         log(`graft: handing ${packageLabel(candidate)}@${candidate.version} to the agent`);
         const agent = await run(options.agentCommand, {
           env: {
@@ -753,7 +801,7 @@ export async function runAction(rawOptions, deps) {
           result.body = body;
           continue;
         }
-        const issue = await openIssue(issueTitle, body, `issue-${slug(candidate.package)}.md`, branch, legacyTitles);
+        const issue = await openIssue(issueTitle, body, `issue-${branchKey}.md`, branch, legacyTitles);
         result.issue = issue.url;
         if (issue.existing) {
           result.outcome = 'skipped-existing';
@@ -791,7 +839,7 @@ export async function runAction(rawOptions, deps) {
         legacyTitles,
         body,
         draft: outcome === 'needs-agent',
-        file: slug(candidate.package),
+        file: branchKey,
       });
     } catch (err) {
       result.outcome = 'error';

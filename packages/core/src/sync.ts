@@ -9,7 +9,7 @@ import { checkUpgradeNeedsAgent, resolveUpgrade, runUpgrade } from './install.js
 import { recordVariant, summarizeMisses, updateGraft } from './operations.js';
 import type { Project } from './project.js';
 import { snapshotInstallConfig, type WorkspaceSnapshot } from './snapshot.js';
-import type { AgentStart, AnchorReport, ApplyResult, FetchableRef, Graft, GraftUpdate, ResolvedVariant } from './types.js';
+import type { AgentStart, AnchorReport, ApplyResult, FetchableRef, Graft, GraftUpdate, ResolvedVariant, ScopedCommit } from './types.js';
 import { npmResolveFrom } from './upstream.js';
 
 export type SyncOutcome = 'green' | 'needs-agent' | 'skipped' | 'error';
@@ -47,6 +47,8 @@ export interface SyncGraftResult {
   package: string;
   /** The rootstock's ecosystem (`npm`, `cargo`, `go`, `pypi`). */
   ecosystem?: string;
+  /** Mechanism name (`patch`, `fork`, `watch`). */
+  mechanism?: string;
   /** rootstock.verified before this sync. */
   from: string;
   /** Version synced against. */
@@ -61,6 +63,8 @@ export interface SyncGraftResult {
   materialized?: { description?: string; fetch?: FetchableRef };
   /** Scoped upstream diff (from → to) written for the agent path or nearby-change review. */
   diffPath?: string;
+  /** Upstream commits touching scoped files between `from` and `to` (git-backed mechanisms). */
+  commits?: ScopedCommit[];
   /** True when graft.md was updated (verified bumped / status set to applied). */
   updated?: boolean;
   /**
@@ -471,20 +475,26 @@ async function staticCheck(project: Project, graft: Graft, version: string, mark
   const adapter = project.adapterFor(graft);
   const ctx = project.context(graft);
   const fm = graft.frontmatter;
+  const variantless = Boolean(adapter.variantless);
   const result: SyncGraftResult = {
     id: graft.id,
     package: fm.rootstock.package,
     ecosystem: fm.rootstock.ecosystem,
+    mechanism: fm.mechanism,
     from: fm.rootstock.verified,
     to: version,
     outcome: 'green',
     reasons: [],
   };
 
-  result.variant = project.selectVariant(graft, version);
-  if (!result.variant) result.reasons.push(`no variant covers ${fm.rootstock.package}@${version}`);
+  if (variantless) {
+    result.variant = null;
+  } else {
+    result.variant = project.selectVariant(graft, version);
+    if (!result.variant) result.reasons.push(`no variant covers ${fm.rootstock.package}@${version}`);
+  }
 
-  if (result.variant) {
+  if (variantless || result.variant) {
     result.anchors = await adapter.checkAnchors(ctx, version);
     if (!result.anchors.ok) result.reasons.push(`anchors: ${summarizeMisses(result.anchors)}`);
     if (result.anchors.upstreamed) {
@@ -495,7 +505,7 @@ async function staticCheck(project: Project, graft: Graft, version: string, mark
     }
   }
 
-  if (result.variant && result.anchors?.ok) {
+  if ((variantless || result.variant) && result.anchors?.ok) {
     result.apply = await adapter.apply(ctx, { version, outDir: path.join(project.reportDir, graft.id, 'applied') });
     if (!result.apply.ok) {
       result.reasons.push(
@@ -705,6 +715,7 @@ async function markNeedsAgent(project: Project, graft: Graft, result: SyncGraftR
     const dir = path.join(project.reportDir, graft.id);
     await mkdir(dir, { recursive: true });
     result.diffPath = path.join(dir, 'diff.patch');
+    if (diff.commits?.length) result.commits = diff.commits;
     await writeFile(result.diffPath, diff.patch || '# no differences in target files\n');
     await writeFile(path.join(dir, 'diff.json'), JSON.stringify(diff, null, 2));
   } catch (err) {
@@ -850,7 +861,9 @@ async function finish(project: Project, graft: Graft, result: SyncGraftResult, o
         fm.rootstock.verified !== version
           ? result.regenerated
             ? `Verified against ${fm.rootstock.package}@${version} by \`graft sync\` with regenerated variant ${result.regenerated.module}.`
-            : `Verified against ${fm.rootstock.package}@${version} by \`graft sync\` (cheap path, variant ${result.variant!.module} unchanged).`
+            : result.variant
+              ? `Verified against ${fm.rootstock.package}@${version} by \`graft sync\` (cheap path, variant ${result.variant.module} unchanged).`
+              : `Verified against ${fm.rootstock.package}@${version} by \`graft sync\` (no tracked upstream changes).`
           : `Re-verified against ${fm.rootstock.package}@${version}; status set to applied.`,
     };
   }
@@ -950,9 +963,19 @@ export function renderSyncMarkdown(report: SyncReport, root: string = report.roo
     if (g.variant) lines.push(`Selected variant: \`${g.variant.module}\` (\`${g.variant.range}\`)`, '');
     const missed = g.anchors?.anchors.filter((a) => !a.matched) ?? [];
     if (missed.length) {
-      lines.push('Missed anchors:', '');
+      lines.push(g.mechanism === 'watch' ? 'Watched items needing attention:' : 'Missed anchors:', '');
       for (const a of missed)
         lines.push(`- \`${a.name}\` in \`${a.file}\`${a.description ? ` — ${a.description}` : ''}${a.error ? ` (${a.error})` : ''}`);
+      lines.push('');
+    }
+    if (g.commits?.length) {
+      const shown = g.commits.slice(0, 50);
+      lines.push(`Upstream commits (${g.from} → ${g.to ?? '?'}):`, '');
+      for (const c of shown) {
+        const files = c.files?.length ? ` (${c.files.join(', ')})` : '';
+        lines.push(`- \`${c.shortSha}\` ${c.date} ${c.subject}${files}`);
+      }
+      if (g.commits.length > shown.length) lines.push(`- … and ${g.commits.length - shown.length} more commit(s) in \`diff.json\``);
       lines.push('');
     }
     if (g.diffPath) lines.push(`Scoped upstream diff: \`${rel(g.diffPath)}\``, '');

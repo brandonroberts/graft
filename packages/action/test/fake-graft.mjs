@@ -91,6 +91,54 @@ if (args[0] === 'sync' && arg('--id') && arg('--id') !== 'sync') {
     console.log(JSON.stringify(report('green', { materialized: { fetch } })));
     process.exit(0);
   }
+  if (mode === 'watch-unchanged') {
+    const dryRun = args.includes('--dry-run');
+    if (!dryRun) {
+      mkdirSync(`.grafts/${id}`, { recursive: true });
+      writeFileSync(`.grafts/${id}/graft.md`, `verified: ${version}\nstatus: applied\n`);
+    }
+    console.log(
+      JSON.stringify({
+        exitCode: 0,
+        targets: [{ package: '@angular/router', version, standalone: true }],
+        grafts: [{ id, package: '@angular/router', mechanism: 'watch', from: '22.3.0', to: version, outcome: 'green', reasons: [] }],
+      }),
+    );
+    process.exit(0);
+  }
+  if (mode === 'watch-changed') {
+    if (existsSync('.watch-ported')) {
+      mkdirSync(`.grafts/${id}`, { recursive: true });
+      writeFileSync(`.grafts/${id}/graft.md`, `verified: ${version}\nstatus: applied\n`);
+      console.log(
+        JSON.stringify({
+          exitCode: 0,
+          targets: [{ package: '@angular/router', version, standalone: true }],
+          grafts: [{ id, package: '@angular/router', mechanism: 'watch', from: version, to: version, outcome: 'green', reasons: [] }],
+        }),
+      );
+      process.exit(0);
+    }
+    console.log(
+      JSON.stringify({
+        exitCode: 1,
+        targets: [{ package: '@angular/router', version, standalone: true }],
+        grafts: [
+          {
+            id,
+            package: '@angular/router',
+            mechanism: 'watch',
+            from: '22.3.0',
+            to: version,
+            outcome: 'needs-agent',
+            reasons: ['anchors: url_tree.ts (watched upstream file modified)'],
+            commits: [{ sha: 'abcdef1234567890', shortSha: 'abcdef1', date: '2026-11-10', subject: 'fix(router): trim trailing slash' }],
+          },
+        ],
+      }),
+    );
+    process.exit(1);
+  }
   if (mode === 'repo-conflict') {
     const start = commitRef(
       `graft/${id}/${version}-agent`,

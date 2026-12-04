@@ -320,6 +320,31 @@ When asked to capture a modification as a graft (new, or migrating an existing p
   translate the new paragraph), remove every marker, commit, and register the new variant
   (`base` = the target). Don't redo the files that merged cleanly.
 
+### `watch` (clean-room reimplementation or behavioral port)
+
+- Use `mechanism: watch` when local code reimplements or mirrors an upstream package without
+  patching `node_modules` or sharing git ancestry with upstream. `watch` grafts are standalone
+  and variantless: `variants` is optional, nothing is installed, and you never write a variant
+  file (`graft variant add` / `graft capture` / `graft replay` are not used).
+- The `watch:` block configures either a git upstream (`upstream`, `tag` default `v{version}`,
+  optional `track` branch, `dir`, `include`/`exclude` globs) or omits `upstream` to diff pristine
+  published artifacts from `rootstock.ecosystem` (using `dir`/`include`/`exclude` or `targets`),
+  plus `localTargets` (globs/paths in this repo verified to exist by `graft check`).
+- When `graft sync --version <target>` returns `green`, zero watched upstream files changed and
+  `rootstock.verified` is bumped automatically.
+- When it returns `needs-agent`:
+  1. Read `.grafts/<id>/graft.md` (*Why*, *Invariants*, *Where to look* upstream-to-local mapping
+     and explicit non-goals, *History*) and `.grafts/.report/<id>/diff.patch` (plus the upstream
+     commit list in `sync.md` / `diff.json`).
+  2. Classify every upstream commit/change as **port** or **skip (out of scope / non-goal)**.
+  3. Port applicable fixes with regression tests into `watch.localTargets`.
+  4. Verify every Invariant with the project's own tests (as listed in *Invariants*). Never weaken
+     a test. (`probe:` is reserved for without-variant obsolescence checks and is unsupported on
+     `watch`.)
+  5. Record the review — whether fixes were ported or all changes were out of scope — with
+     `graft mark <id> --verified <target> --history "<summary of ported and skipped commits>"`,
+     then re-run `graft sync --version <target> --id <id>` to confirm it is green.
+
 ## When to stop: `conflicted`
 
 Stop and mark the graft `conflicted` (`graft mark <id> --status conflicted --history "…"`) when:

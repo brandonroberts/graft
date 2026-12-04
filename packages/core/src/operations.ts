@@ -240,6 +240,10 @@ export async function recordVariant(
   options: RecordVariantOptions = {},
 ): Promise<RecordVariantResult> {
   const graft = await project.get(id);
+  const adapter = project.adapterFor(graft);
+  if (adapter.variantless) {
+    throw new GraftError(`mechanism "${adapter.name}" does not use variants`, 'variant/unsupported');
+  }
   const scheme = project.schemeFor(graft);
   if (!scheme.validRange(input.range)) {
     throw new GraftError(`"${input.range}" is not a valid ${schemeLabel(scheme.name)} range`, 'variant/invalid-range');
@@ -418,18 +422,23 @@ export async function applyToProject(project: Project, options: { ids?: string[]
       (g.frontmatter.status === 'applied' || g.frontmatter.status === 'conflicted') && (!options.ids?.length || options.ids.includes(g.id)),
   );
   for (const graft of selected) {
+    const adapter = project.adapterFor(graft);
+    if (project.isStandalone(graft) && !options.ids?.length) continue;
     const pkg = graft.frontmatter.rootstock.package;
     try {
       const version = await resolveVersion(project, graft);
-      const variant = project.selectVariant(graft, version);
-      if (!variant) throw new GraftError(`no variant covers ${pkg}@${version}`, 'variant/none');
-      await project.adapterFor(graft).beforeInstall?.(project.context(graft), version);
+      if (project.isStandalone(graft) && !adapter.beforeInstall) {
+        throw new GraftError(`graft "${graft.id}": mechanism "${adapter.name}" installs nothing; nothing to apply`, 'apply/standalone');
+      }
+      const variant = adapter.variantless ? null : project.selectVariant(graft, version);
+      if (!adapter.variantless && !variant) throw new GraftError(`no variant covers ${pkg}@${version}`, 'variant/none');
+      await adapter.beforeInstall?.(project.context(graft), version);
       result.configured.push({
         id: graft.id,
         package: pkg,
         ecosystem: graft.frontmatter.rootstock.ecosystem,
         version,
-        variant: variant.module,
+        variant: variant?.module ?? '(none)',
       });
     } catch (err) {
       result.errors.push({ id: graft.id, error: (err as Error).message });

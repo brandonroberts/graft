@@ -63,6 +63,60 @@ export const ForkSchema = z.object({
   timeout: z.number().int().positive().optional(),
 });
 
+const hasPathTraversal = (p: string): boolean => {
+  const normalized = p.replaceAll('\\', '/');
+  return normalized.startsWith('/') || normalized.split('/').includes('..');
+};
+
+export const WatchSchema = z
+  .object({
+    /**
+     * Optional git URL (or local path relative to the project root) of the upstream source
+     * repository. When set, Graft reads commits and diffs from git history (tags or `track`
+     * branch). When omitted, Graft diffs pristine published artifacts from `rootstock.ecosystem`.
+     */
+    upstream: z.string().min(1).optional(),
+    /** Upstream release tag pattern when `upstream` is set; `{version}` is substituted. */
+    tag: z
+      .string()
+      .min(1)
+      .default('v{version}')
+      .refine((t) => t.includes('{version}'), { message: 'must contain {version}' }),
+    /**
+     * Optional upstream branch to follow (e.g. `main`) when `upstream` is set. `graft outdated`
+     * then offers its tip as `<version>+<commit>` instead of the newest release tag.
+     */
+    track: z.string().min(1).optional(),
+    /** Subdirectory inside the upstream repository or published package to watch. Default: root. */
+    dir: z
+      .string()
+      .min(1)
+      .refine((d) => !hasPathTraversal(d), { message: 'must be a relative path without ".."' })
+      .optional(),
+    /** Optional globs relative to `dir` selecting upstream files to watch. Default: all files under `dir` (or `targets`). */
+    include: z.array(z.string().min(1)).optional(),
+    /** Optional globs relative to `dir` excluding noisy upstream files (e.g. `**\/*.spec.ts`). */
+    exclude: z.array(z.string().min(1)).optional(),
+    /** Local file paths or globs (relative to the project root) where ported changes land; verified to exist by `graft check`. */
+    localTargets: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .refine((p) => !hasPathTraversal(p), { message: 'must be a relative path without ".."' }),
+      )
+      .optional(),
+  })
+  .superRefine((w, ctx) => {
+    if (w.track && !w.upstream) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['track'],
+        message: 'requires `watch.upstream` to be set',
+      });
+    }
+  });
+
 export const GeneratorSchema = z.object({
   /**
    * Shell command that writes a new variant module for an upstream version, run from the
@@ -104,13 +158,15 @@ const FrontmatterObject = z.object({
   mechanism: z.string().min(1),
   /** Upstream files the mechanism operates on, relative to the package root. */
   targets: z.array(z.string().min(1)).optional(),
-  variants: z.array(VariantRefSchema).min(1),
+  variants: z.array(VariantRefSchema).default([]),
   /** Optional command that regenerates a variant for a new upstream version. */
   generator: GeneratorSchema.optional(),
   /** Optional command that exercises the graft's Invariants for the without-variant obsolescence probe. */
   probe: ProbeSchema.optional(),
   /** For `mechanism: fork`: where the modification lives as commits, and how to build it. */
   fork: ForkSchema.optional(),
+  /** For `mechanism: watch`: upstream source/globs to monitor and local implementation targets. */
+  watch: WatchSchema.optional(),
   status: z.enum(GRAFT_STATUSES).default('applied'),
 });
 
@@ -140,6 +196,7 @@ export const GraftFrontmatterSchema = FrontmatterObject.superRefine((fm, ctx) =>
 export type Rootstock = z.infer<typeof RootstockSchema>;
 export type VariantRef = z.infer<typeof VariantRefSchema>;
 export type ForkConfig = z.infer<typeof ForkSchema>;
+export type WatchConfig = z.infer<typeof WatchSchema>;
 export type Generator = z.infer<typeof GeneratorSchema>;
 export type Probe = z.infer<typeof ProbeSchema>;
 export type GraftFrontmatter = z.infer<typeof GraftFrontmatterSchema>;

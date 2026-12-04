@@ -870,3 +870,72 @@ describe('on-unchanged: skip (default)', () => {
     expect(resolveGraftCommand(parseInputs({ 'graft-command': 'custom-graft' }), { actionPath: actionDir })).toBe('custom-graft');
   });
 });
+
+describe('mechanism: watch', () => {
+  const watchEntry = (version: string) => ({
+    package: '@angular/router',
+    ecosystem: 'npm',
+    mechanism: 'watch',
+    grafts: ['router-parity'],
+    verified: '22.3.0',
+    distTags: {},
+    candidate: { version, tag: version },
+    standalone: true,
+  });
+
+  it('skips releases with no watched upstream changes by default (on-unchanged: skip), and opens a PR with on-unchanged: pr', async () => {
+    const t = setup({ outdated: [watchEntry('22.3.1')], sync: { 'router-parity': 'watch-unchanged' } });
+    const skipped = await t.run();
+    expect(skipped.failed).toBe(false);
+    expect(skipped.results[0]).toMatchObject({
+      outcome: 'skipped-unchanged',
+      branch: 'graft/sync-router-parity-22.3.1',
+    });
+    expect(skipped.results[0]!.reasons.join('\n')).toContain('no watched upstream files changed');
+    expect(t.calls()).toContain('--dry-run --version');
+    expect(t.calls()).not.toContain('"pr","create"');
+    expect(t.remoteBranches()).not.toContain('graft/sync');
+
+    const t2 = setup({ outdated: [watchEntry('22.3.1')], sync: { 'router-parity': 'watch-unchanged' } });
+    const pr = await t2.run({ 'on-unchanged': 'pr' });
+    expect(pr.failed).toBe(false);
+    expect(pr.results[0]).toMatchObject({
+      outcome: 'pr',
+      branch: 'graft/sync-router-parity-22.3.1',
+    });
+    expect(t2.calls()).toContain('watched upstream files were checked');
+    expect(t2.calls()).not.toContain('fork rebased onto it');
+  });
+
+  it('opens an issue with upstream commits when watched files changed and no agent is configured', async () => {
+    const t = setup({ outdated: [watchEntry('22.3.2')], sync: { 'router-parity': 'watch-changed' } });
+    const { results, failed } = await t.run();
+    expect(failed).toBe(false);
+    expect(results[0]).toMatchObject({ outcome: 'issue', issue: 'https://github.com/o/r/issues/7' });
+    expect(t.calls()).toContain('fix(router): trim trailing slash');
+    expect(t.calls()).toContain('Watched upstream files changed in this version');
+    expect(t.remoteBranches()).not.toContain('graft/sync');
+  });
+
+  it('hands off watched upstream changes to the agent with watch prompt, re-verifies, and opens a PR', async () => {
+    const t = setup({ outdated: [watchEntry('22.3.2')], sync: { 'router-parity': 'watch-changed' } });
+    const agent = [
+      'grep -q "Classify each upstream commit/change as" "$GRAFT_PROMPT_FILE"',
+      'grep -q "Do NOT write a variant file" "$GRAFT_PROMPT_FILE"',
+      'grep -q "mark <id> --verified 22.3.2" "$GRAFT_PROMPT_FILE"',
+      'touch .watch-ported',
+      'printf "Ported trailing slash fix." > "$GRAFT_PR_BODY_FILE"',
+    ].join(' && ');
+    const { results, failed } = await t.run({ 'agent-command': agent });
+    expect(failed).toBe(false);
+    expect(results[0]).toMatchObject({
+      outcome: 'pr',
+      agent: true,
+      agentExitCode: 0,
+      syncExitCode: 0,
+      branch: 'graft/sync-router-parity-22.3.2',
+    });
+    expect(t.calls()).toContain('Ported trailing slash fix.');
+    expect(t.git('show', 'origin/graft/sync-router-parity-22.3.2:.grafts/router-parity/graft.md')).toContain('verified: 22.3.2');
+  });
+});

@@ -362,4 +362,59 @@ describe('graft sync: output of the commands it runs', () => {
     expect(del2.out).toMatch(/skipped reinstall \(--no-install\)/);
     expect(existsSync(g2)).toBe(false);
   });
+
+  it('scaffolds, validates, and checks a mechanism: watch graft via the CLI', async () => {
+    const { root, graft } = await fixture();
+    await mkdir(path.join(root, 'packages/router/signals/src'), { recursive: true });
+    await writeFile(path.join(root, 'packages/router/signals/src/url_tree.ts'), 'export const parseUrl = () => {};\n');
+
+    const added = graft(
+      'add',
+      'router-parity',
+      '--package',
+      '@angular/router',
+      '--mechanism',
+      'watch',
+      '--version',
+      '22.3.0',
+      '--upstream',
+      'https://github.com/angular/angular.git',
+      '--tag',
+      '{version}',
+      '--dir',
+      'packages/router/src',
+      '--include',
+      '**/*.ts',
+      '--exclude',
+      '**/*.spec.ts',
+      '--local-target',
+      'packages/router/signals/src/**',
+      '--json',
+    );
+    expect(added.code, added.err).toBe(0);
+    expect(added.json().created).toHaveLength(1);
+    expect(existsSync(path.join(root, '.grafts/router-parity/variants'))).toBe(false);
+    const md = await readFile(path.join(root, '.grafts/router-parity/graft.md'), 'utf8');
+    expect(md).toContain('mechanism: watch');
+    expect(md).toContain('dir: packages/router/src');
+    expect(md).toContain('localTargets:');
+    expect(md).not.toContain('variants:');
+
+    const shown = graft('show', 'router-parity', '--json');
+    expect(shown.code, shown.err).toBe(0);
+    expect(shown.json()).toMatchObject({ id: 'router-parity', variants: [], installed: '22.3.0', selectedForInstalled: null });
+
+    const checked = graft('check', 'router-parity', '--json');
+    expect(checked.code, checked.err).toBe(0);
+    expect(checked.json()[0]).toMatchObject({ graft: 'router-parity', ok: true, variant: null });
+
+    // Watch-only flags rejected on patch, fork-only flags rejected on watch.
+    const badPatch = graft('add', 'bad-p', '--package', 'lib', '--version', '1.0.0', '--dir', 'src');
+    expect(badPatch.code).toBe(2);
+    expect(badPatch.err).toContain('--dir applies only to --mechanism watch');
+
+    const badWatch = graft('add', 'bad-w', '--package', 'lib', '--mechanism', 'watch', '--version', '1.0.0', '--in-place');
+    expect(badWatch.code).toBe(2);
+    expect(badWatch.err).toContain('--in-place applies only to --mechanism fork');
+  });
 });

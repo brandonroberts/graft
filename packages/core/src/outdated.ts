@@ -5,6 +5,8 @@ export interface OutdatedEntry {
   package: string;
   /** The package's ecosystem (`npm`, `cargo`, `go`, `pypi`). */
   ecosystem?: string;
+  /** Mechanism name when all grafts in this entry share one (always set for standalone grafts). */
+  mechanism?: string;
   grafts: string[];
   /** Lowest rootstock.verified among the package's grafts. */
   verified: string;
@@ -60,11 +62,13 @@ export async function outdated(project: Project, options: OutdatedOptions = {}):
       candidate,
     });
   }
-  // Standalone grafts: their mechanism knows where upstream versions come from (e.g. git tags).
+  // Standalone grafts: their mechanism knows where upstream versions come from (e.g. git tags or dist-tags).
   for (const g of grafts.filter((g) => ACTIVE_STATUSES.includes(g.frontmatter.status) && project.isStandalone(g))) {
-    const candidate = await project.adapterFor(g).newerVersion?.(project.context(g));
+    const candidate = await project.adapterFor(g).newerVersion?.(project.context(g), { tags });
     entries.push({
       package: g.frontmatter.rootstock.package,
+      ecosystem: g.frontmatter.rootstock.ecosystem,
+      mechanism: g.frontmatter.mechanism,
       grafts: [g.id],
       verified: g.frontmatter.rootstock.verified,
       distTags: {},

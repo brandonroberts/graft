@@ -62,7 +62,7 @@ YAML, is an error.
 | `rootstock.verified` | version in the ecosystem's scheme (§4.1) | yes | — | Last upstream version the graft was verified against (§5). In fork repo mode it may name a commit as build metadata (`22.3.0-next.2+e36a63e20e`, §9.2). |
 | `mechanism` | non-empty string | yes | — | Name of the mechanism adapter that applies the graft (e.g. `patch`). MUST name an adapter the tooling has registered. |
 | `targets` | array of non-empty strings | no | — | Upstream files the mechanism operates on, relative to the package root. |
-| `variants` | array of variant objects, at least one | yes | — | One mechanism implementation per upstream version range. |
+| `variants` | array of variant objects | yes (except `mechanism: watch`) | `[]` | One mechanism implementation per upstream version range. Optional for `variantless` mechanisms (`watch`). |
 | `variants[].range` | range in the ecosystem's scheme (§4.1) | yes | — | Upstream versions this variant is valid for, prereleases included. |
 | `variants[].module` | non-empty string | yes | — | Path of the variant module, relative to the graft directory. |
 | `generator` | object | no | — | A command that writes a new variant mechanically; `sync` runs it when no existing variant fits (§6). |
@@ -78,6 +78,14 @@ YAML, is an error.
 | `fork.dir` | non-empty string | no | repo root | Package directory inside the repositories (monorepos). |
 | `fork.build` | non-empty string | no | — | Command run in the rebased package directory before packing. |
 | `fork.timeout` | positive integer (seconds) | no | 1800 | Build timeout. |
+| `watch` | object | no | — | Upstream watch scope and local implementation targets for `mechanism: watch` (§9.3). |
+| `watch.upstream` | non-empty string | no | — | Optional git URL (or local path relative to project root) of the upstream source repo; when omitted, diffs pristine published artifacts from `rootstock.ecosystem`. |
+| `watch.tag` | string containing `{version}` | no | `v{version}` | Upstream release tag pattern when `watch.upstream` is set. |
+| `watch.track` | non-empty string | no | — | Upstream branch whose tip `outdated` offers (`<version>+<commit>`); requires `watch.upstream`. |
+| `watch.dir` | relative path without `..` | no | repo/package root | Subdirectory inside the upstream repo or package to watch. |
+| `watch.include` | array of non-empty globs | no | all files under `dir` (or `targets`) | Globs relative to `watch.dir` selecting upstream files to watch. |
+| `watch.exclude` | array of non-empty globs | no | `[]` | Globs relative to `watch.dir` excluding noisy upstream files (e.g. `**/*.spec.ts`). |
+| `watch.localTargets` | array of relative paths/globs without `..` | no | `[]` | Local files or globs (relative to project root) where ported changes land; verified to match at least one file by `graft check`. |
 | `status` | `applied` \| `conflicted` \| `upstreamed` \| `obsolete` | no | `applied` | Lifecycle state (§4). |
 
 Unknown frontmatter keys are ignored. Tools that edit `graft.md` (bookkeeping such as
@@ -113,11 +121,12 @@ A graft is valid when it has no error diagnostics. Diagnostics, by code:
 | `frontmatter/id-mismatch` | error | `id` differs from the directory name. |
 | `frontmatter/unknown-mechanism` | error | No registered adapter has the `mechanism` name. |
 | `frontmatter/unknown-ecosystem` | error | `rootstock.ecosystem` is not one of the ecosystems in §10. |
+| `frontmatter/variants-missing` | error | `variants` is missing or empty for a mechanism other than `watch`. |
 | `body/missing-section` | error | A required section is absent. |
 | `body/empty-section` | warning | A required section has no content. |
 | `variants/overlap` | error | Two variant ranges intersect (prereleases included). Every version MUST select at most one variant. For PEP 440 the test may over-approximate (report an overlap no real version is in), never under-approximate. |
 | `variants/duplicate-module` | error | The same `module` path is listed by more than one variant. |
-| `variants/verified-uncovered` | warning | `rootstock.verified` is not satisfied by any variant range. |
+| `variants/verified-uncovered` | warning | `rootstock.verified` is not satisfied by any variant range (when `variants` is non-empty). |
 | `frontmatter/fork-missing` | error | `mechanism: fork` without a `fork` block. |
 | `frontmatter/oracle-ignored` | warning | An `oracle` block from an earlier draft; it is ignored (§5). |
 | `graft/duplicate-rootstock` | error | Two active grafts with an `exclusivePerPackage` mechanism (§9) target the same package in the same ecosystem. Reported on both. |
@@ -389,15 +398,16 @@ under the name used in `mechanism`.
 | `workspace?(ctx, version)` | with `standalone` | Materialize the upstream at `version` with the graft applied, as the graft's result (e.g. a branch to fetch); returns `{ dir, result?, fetch?, dispose }` (`result`/`fetch`: where to get the materialized result afterwards). Throw when it can't be done. |
 | `afterVerified?(ctx, version, update?)` | no | Called by `sync` after a green result (not on dry runs); `update` is the graft.md change when `recordsInResult` said to record it in the result. |
 | `recordsInResult?(ctx, version)` | no | True when a green sync at `version` is recorded in the materialized result instead of graft.md; `afterVerified` then receives the update. |
-| `newerVersion?(ctx)` | no | For standalone grafts (no dist-tags): the newest upstream version above `verified`, with where it came from. `outdated` lists one entry per such graft (`standalone: true`). |
+| `newerVersion?(ctx, options?)` | no | For standalone grafts: the newest upstream version above `verified`, with where it came from (`options.tags` forwards the requested release tags). `outdated` lists one entry per such graft (`standalone: true`, `mechanism`). |
 | `prepareAgent?(ctx, version)` | no | Called by `sync` when a graft needs an agent: prepare a starting point and return `{ description, repo?, ref?, upstream?, conflicts?, next? }` (`agentStart`; `description` is shown as "Start from", and `next`, when set, replaces the report's usual "write a new variant" next step). |
 | `capture?(ctx, version)` | no | `graft capture`: the change made to the installed copy at `version`, as a variant module (the patch mechanism: the diff against the pristine package; what the installed copy is depends on the ecosystem, §10). Throw when there's nothing capturable (`capture/no-changes`), including an installed copy that is exactly pristine + the selected variant, which would only register a duplicate of it. The tooling replaces the selected variant only while it is still the scaffold stub, otherwise registers a new one (§4.2), and keeps it only if it applies to pristine `version`. |
 | `unconfigure?(ctx)` | no | Undo what the mechanism wired into the project for this graft (package-manager configuration, vendored builds, or in-place patched installed files) so its directory can be deleted (`graft mark --delete`, §4.3). MUST remove only entries pointing at this graft, be idempotent, never reinstall itself, and return `{ files, reinstall?, notes? }`. Throw `delete/unsupported` when it cannot be undone safely. Mechanisms without this hook cannot be deleted. |
 | `validateVariant?(ctx, variant)` | no | Validate a new variant before it is registered; throw to reject. |
+| `variantless?` | no | When true, the mechanism does not use variant modules (`variants` is optional, `sync` skips variant selection, `graft add` writes no variant stub, and `variant add` / `replay` refuse with `variant/unsupported` / `replay/unsupported`). |
 | `exclusivePerPackage?` | no | When true, at most one active graft with this mechanism may target a package; more is a validation error. |
 | `variantExtension?` | no | File extension for scaffolded variant modules (default `.ts`). |
 | `variantTemplate?(input)` | no | Contents of a scaffolded variant stub. `input` has the graft's id, package, targets, the project root, and mechanism-specific `options` from `graft add`. |
-| `scaffoldFrontmatter?(input)` | no | Extra frontmatter for a scaffolded graft (e.g. the `fork:` block). |
+| `scaffoldFrontmatter?(input)` | no | Extra frontmatter for a scaffolded graft (e.g. the `fork:` or `watch:` block). |
 
 Every adapter MUST follow these rules:
 
@@ -509,6 +519,48 @@ a tool run from source), not a dependency:
   (the version from its `package.json` when valid JSON with a valid version string, else the
   newest tag, else `verified`'s version); otherwise it offers the newest release tag above
   `verified` (`newerVersion`).
+
+### 9.3 The `watch` mechanism
+
+For clean-room reimplementations, behavioral ports, or local mirrors that track upstream releases
+without patching `node_modules` or sharing git ancestry with upstream.
+
+- **Standalone and variantless:** `standalone` and `variantless` are `true`, and
+  `exclusivePerPackage` is `false` (multiple `watch` grafts may track different subsets of the
+  same upstream package). Nothing is installed, `variants` is optional, `graft add` writes no
+  variant stub, and `graft variant add`, `graft replay`, and `graft capture` fail loudly
+  (`variant/unsupported`, `replay/unsupported`, `capture/unsupported`). `graft apply` skips
+  standalone grafts unless explicitly named (`apply/standalone`).
+- **Two upstream sources:**
+  - **Git-backed (`watch.upstream` set):** fetches the upstream repo into
+    `.grafts/.cache/watch/<id>` (preferring `--filter=blob:none` for remote URLs; refusing local
+    partial clones with `watch/partial-clone`). Tracks files under `watch.dir` filtered by
+    `watch.include` (or `targets`, default all files) and `watch.exclude`, capturing both the
+    upstream commit log (`ScopedDiff.commits`, also rendered in `diff.patch` and `sync.md`) and
+    the unified diff between `rootstock.verified` and the target. `watch.track` follows a branch
+    tip as `<version>+<commit>`; otherwise `outdated` resolves upstream tags matching `watch.tag`
+    (default `v{version}`), honoring `tags` (`latest` skips prereleases).
+  - **Tarball-backed (`watch.upstream` omitted):** diffs pristine published artifacts from
+    `rootstock.ecosystem` via `project.upstreamFor(graft)` (works across npm, Cargo, Go, and
+    PyPI), and `outdated` resolves registry dist-tags.
+- **Deterministic pass and silent-failure checks:**
+  - At `version === rootstock.verified` (`graft check` in CI), checks are offline and validate
+    `graft.md` plus every `watch.localTargets` pattern (failing loudly if any pattern matches 0
+    files).
+  - At `version !== rootstock.verified`, missing tags/commits or fetch failures report as tooling
+    errors (`watch/no-commit`, `watch/git`, `watch/partial-clone`, `upstream/fetch`; exit code
+    `2`), never `needs-agent`. If the watch filter matches 0 upstream files at the target version,
+    the check fails loudly so renamed directories never silently pass. Trivial `"version"`-only
+    hunks in `package.json` / `Cargo.toml` are ignored.
+  - Zero watched upstream changes → `green` (exit `0`), bumping `rootstock.verified` and
+    `## History`. One or more watched upstream changes → `needs-agent` (exit `1`), writing the
+    commit log and scoped diff to `.grafts/.report/<id>/diff.{patch,json}` and handing off with
+    `agentStart.next` instructing the agent to classify commits as port vs. skip, port applicable
+    fixes with tests, verify `## Invariants`, and record the review with `graft mark --verified`.
+- **Probes:** `probe` keeps its without-variant obsolescence semantics (§6). Because `watch` does
+  not implement `withPristine`, running a configured `probe` fails loudly with
+  `probe/unsupported` (exit `2`); behavioral test commands belong in `## Invariants`.
+- **Deletion (`unconfigure`):** removes `.grafts/.cache/watch/<id>` with `reinstall: false`.
 
 ## 10. Ecosystems
 
