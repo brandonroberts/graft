@@ -1,17 +1,17 @@
 # Graft sync GitHub Action
 
-First runs **`graft check`** on the installed tree, then polls for a newer version of each graft's rootstock package: npm dist-tags, the newest release and prerelease for Cargo, Go and PyPI packages (`latest`, `next`), or, for [repo-mode forks](#repo-mode-forks-that-are-the-product), the upstream's git tags or a tracked branch. When there's a newer version, it runs
+First runs **`graft check`** on the installed tree, then polls for a newer version of each graft's rootstock package: npm dist-tags, the newest release and prerelease for Cargo, Go and PyPI packages (`latest`, `next`), or, for [repo-mode forks](#repo-mode-forks-that-are-the-product) and [watch grafts](#watch-mode-clean-room-reimplementations), the upstream's git tags, tracked branch, or registry dist-tags. When there's a newer version, it runs
 Graft's deterministic first pass and then does one of the following:
 
 | `graft sync` result | Action |
 |---|---|
-| ✅ every graft green with existing variants unchanged | Skips the upgrade by default (`on-unchanged: skip`) — nothing in the graft needs work. Set `on-unchanged: pr` to upgrade and open a PR anyway (generator regenerations and repo-mode forks always open a **PR**) |
+| ✅ every graft green with existing variants unchanged (or zero watched upstream changes) | Skips the upgrade by default (`on-unchanged: skip`) — nothing in the graft needs work. Set `on-unchanged: pr` to upgrade/bump `verified` and open a PR anyway (generator regenerations and repo-mode forks always open a **PR**) |
 | 🛠️ needs an agent, `agent-command` set | Runs your agent with the report and the skill (the agent drives Graft through its CLI). Then **re-runs `graft sync`** itself, never trusting the agent's word. Green → PR (with the agent's description). Still failing → **draft PR** |
 | 🛠️ needs an agent, no agent (or nothing to commit) | Opens an **issue** with the sync report, once per package@version |
 | 📝 a PR to open, but Actions may not open PRs here | Pushes the branch anyway and opens an **issue** with the report and a one-click "Open the pull request" link (see [Tokens](#tokens-and-pull-requests)). Not an error |
 | ❌ tooling error | Fails the job for that package and still processes the others |
 
-Each package@version gets its own branch (`graft/sync-<package>-<version>`; outside npm, `graft/sync-<ecosystem>-<package>-<version>`). A package@version whose branch already has a pull request (open or closed) or an open issue is skipped, so the action is safe to run on a schedule. A branch with neither (an earlier run pushed it but couldn't open its pull request) is **resumed**: the action opens its pull request as pushed, without syncing again.
+Each package@version gets its own branch (`graft/sync-<package>-<version>`; outside npm, `graft/sync-<ecosystem>-<package>-<version>`; for `watch` grafts, `graft/sync-<graft-id>-<version>` so multiple watches or a watch + patch on the same package never collide). A package@version whose branch already has a pull request (open or closed) or an open issue is skipped, so the action is safe to run on a schedule. A branch with neither (an earlier run pushed it but couldn't open its pull request) is **resumed**: the action opens its pull request as pushed, without syncing again.
 
 Syncing switches branches and resets the working tree, so when there is something to sync the action **requires a clean working tree**. That's what CI gives it. If the tree has uncommitted changes or untracked files that aren't gitignored, it stops before touching any branch and lists them. This includes `dry-run`. Without the check it would discard them, or commit them into a sync PR. Check-only runs (`sync: false`) and runs with nothing to sync don't need a clean tree.
 
@@ -123,6 +123,13 @@ For a `fork` graft with `install: none` that lives in the fork itself (e.g. a tr
 - **conflicts:** takes Graft's `-agent` branch (git's merge, conflict markers in the listed files, graft.md at the new version), as the same merge. With `agent-command`, the agent resolves the markers in place and the action re-runs `graft sync`; green → PR with Graft's result. Otherwise → a **draft PR** listing the files to resolve.
 
 The project must gitignore `.grafts/.cache/` and `.grafts/.report/`.
+
+## Watch mode (clean-room reimplementations)
+
+For a `watch` graft tracking upstream commits or pristine artifacts into a clean-room reimplementation:
+
+- **Zero watched upstream changes:** skipped by default under `on-unchanged: skip` without branching, running an agent, or opening a PR (set `on-unchanged: pr` to open a PR bumping `rootstock.verified`).
+- **Watched upstream files changed:** without `agent-command`, opens an issue carrying the upstream commit list and sync report. With `agent-command`, hands off a watch-specific prompt telling the agent to classify each commit as port vs. skip, port applicable fixes with regression tests into `localTargets`, verify the tests in `## Invariants`, and record `rootstock.verified` + `## History` via `graft mark`; the action then re-runs `graft sync --version <target> --id <id>` and opens a PR on green (or a draft PR if still failing).
 
 ## Logs
 

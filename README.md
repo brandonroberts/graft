@@ -4,13 +4,13 @@ Agent-first tooling for keeping local modifications to upstream software in sync
 
 Teams modify upstream dependencies with patch files, vendored copies, and forks. When upstream releases a new version, those diffs break and someone has to figure out why the patch existed and port it by hand. Graft gives coding agents and CI the missing pieces:
 
-- an open spec for describing each modification ([`graft.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/spec.md)): its intent and **Invariants**,
+- an open spec for describing each modification ([`graft.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/spec.md)): its intent and **Invariants**,
 - deterministic tooling (`graft`) that checks whether each modification still fits a new upstream version and carries it forward when it does,
 - a structured hand-off to any coding agent when anchors move, so the agent writes a new variant and proves the Invariants with your project's own tests.
 
-Graft does not ship an LLM or hosted service. See [`docs/why-graft.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/why-graft.md) for why it exists and [`docs/dogfood.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/dogfood.md) for how this repo uses Graft on itself.
+Graft does not ship an LLM or hosted service. See [`docs/why-graft.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/why-graft.md) for why it exists and [`docs/dogfood.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/dogfood.md) for how this repo uses Graft on itself.
 
-> **Status: early development.** Works for **npm** (pnpm, npm, yarn, bun, upm), **Cargo**, **Go**, and **PyPI** (`patch` mechanism), plus git **forks** (package mode and repo mode). See [Roadmap](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/development.md#roadmap).
+> **Status: early development.** Works for **npm** (pnpm, npm, yarn, bun, upm), **Cargo**, **Go**, and **PyPI** (`patch` mechanism), git **forks** (package mode and repo mode), and **clean-room ports / upstream watches** (`watch` mechanism). See [Roadmap](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/development.md#roadmap).
 
 ## Quick start
 
@@ -77,7 +77,7 @@ to upstream software keep working, and keep being re-verified, when upstream rel
    and passing with it.
 ````
 
-When `graft sync` reports `needs-agent`, hand the agent this (the [GitHub Action](https://github.com/brandonroberts/graft/tree/01b0734bf629e5786d4d571d8c1979b18951ea01/packages/action) does this automatically with `agent-command`):
+When `graft sync` reports `needs-agent`, hand the agent this (the [GitHub Action](https://github.com/brandonroberts/graft/tree/5174f07495857f8b02211a3aa66585811ad7bfd9/packages/action) does this automatically with `agent-command`):
 
 ````text
 `graft sync` reports that a graft needs an agent. Read .grafts/.report/sync.md, then follow the
@@ -90,11 +90,11 @@ verified it.
 
 ## How it works
 
-![Graft sync workflow: static checks, install, record, and the agent path](https://raw.githubusercontent.com/brandonroberts/graft/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/workflow.png)
+![Graft sync workflow: static checks, install, record, and the agent path](https://raw.githubusercontent.com/brandonroberts/graft/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/workflow.png)
 
-<sub>Source: [`docs/workflow.html`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/workflow.html), rendered at 2× with Playwright.</sub>
+<sub>Source: [`docs/workflow.html`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/workflow.html), rendered at 2× with Playwright.</sub>
 
-Each modification lives in `.grafts/<id>/graft.md` alongside its `variants/` (full format in [`docs/spec.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/spec.md)):
+Each modification lives in `.grafts/<id>/graft.md` alongside its `variants/` (full format in [`docs/spec.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/spec.md)):
 
 ```markdown
 ---
@@ -124,11 +124,12 @@ status: applied
 
 | Mechanism / Ecosystem | How Graft applies it | Details |
 |---|---|---|
-| `patch` — **npm** | Native `pnpm` / `npm ≥ 12` / `bun` / `yarn 2+`, vendored `.tgz` (`upm` / `vendor`), built-in `graft` (`postinstall`), or `patch-package` | [Patch appliers & silent failures](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/mechanisms.md#patch-any-package-manager) |
-| `patch` — **Cargo** | Vendored crate under `.grafts/.vendor/` + `[patch.crates-io]` (atomic lockstep sibling updates) | [Cargo, Go & PyPI](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
-| `patch` — **Go** | Vendored module under `.grafts/.vendor/` + version-qualified `replace` in `go.mod` / `go.work` | [Cargo, Go & PyPI](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
-| `patch` — **PyPI** | Repacked wheel under `.grafts/.vendor/` + `[tool.uv.sources]` (uv) or `requirements.txt` (pip) | [Cargo, Go & PyPI](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
-| `fork` (package & repo mode) | Rebased fork commits packed as a tarball (npm), or verified in place for product forks (`install: none`, e.g. [`examples/angular-tr`](https://github.com/brandonroberts/graft/tree/01b0734bf629e5786d4d571d8c1979b18951ea01/examples/angular-tr)) | [Fork mechanism & repo mode](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/mechanisms.md#fork-modification-kept-as-commits-on-a-fork) |
+| `patch` — **npm** | Native `pnpm` / `npm ≥ 12` / `bun` / `yarn 2+`, vendored `.tgz` (`upm` / `vendor`), built-in `graft` (`postinstall`), or `patch-package` | [Patch appliers & silent failures](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/mechanisms.md#patch-any-package-manager) |
+| `patch` — **Cargo** | Vendored crate under `.grafts/.vendor/` + `[patch.crates-io]` (atomic lockstep sibling updates) | [Cargo, Go & PyPI](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
+| `patch` — **Go** | Vendored module under `.grafts/.vendor/` + version-qualified `replace` in `go.mod` / `go.work` | [Cargo, Go & PyPI](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
+| `patch` — **PyPI** | Repacked wheel under `.grafts/.vendor/` + `[tool.uv.sources]` (uv) or `requirements.txt` (pip) | [Cargo, Go & PyPI](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/mechanisms.md#other-ecosystems-cargo-go-pypi) |
+| `fork` (package & repo mode) | Rebased fork commits packed as a tarball (npm), or verified in place for product forks (`install: none`, e.g. [`examples/angular-tr`](https://github.com/brandonroberts/graft/tree/5174f07495857f8b02211a3aa66585811ad7bfd9/examples/angular-tr)) | [Fork mechanism & repo mode](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/mechanisms.md#fork-modification-kept-as-commits-on-a-fork) |
+| `watch` (git & tarball mode) | Tracks upstream commits & scoped diffs into clean-room reimplementations or behavioral ports (standalone, variantless, skips untouched releases) | [Watch mechanism](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/mechanisms.md#watch-tracking-upstream-into-a-clean-room-reimplementation) |
 
 All mechanisms support companion-package sibling upgrades, custom `upgrade` commands (with `needsAgentIf` hand-off), and installed-copy verification in `graft check`.
 
@@ -148,7 +149,7 @@ graft replay <id> [--range R]                  # static checks across published 
 graft mark <id> --status upstreamed [--delete] # retire a graft (and optionally delete + unwire it)
 ```
 
-Every command accepts `--json` and `--root` (exit codes: `0` ok, `1` needs attention, `2` tooling error). The CLI runs on Node (22.22+ / 24.15+ / 26+) or Bun (1.4+ via `bunx --bun github:brandonroberts/graft#latest` or `bun run --bun graft`; `--bun` overrides the `#!/usr/bin/env node` shebang). Agents use the same CLI plus `show`, `preview`, `variant add`, and `mark`, guided by the [`graft-sync` skill](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/skills/graft-sync/SKILL.md) (installable into a repo with `graft init --agent` or `npx skills add brandonroberts/graft`). See [`docs/agents.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/agents.md) for the Claude Code plugin marketplace, a copy-paste `AGENTS.md` / `CLAUDE.md` snippet, agent commands, and writing Invariants.
+Every command accepts `--json` and `--root` (exit codes: `0` ok, `1` needs attention, `2` tooling error). The CLI runs on Node (22.22+ / 24.15+ / 26+) or Bun (1.4+ via `bunx --bun github:brandonroberts/graft#latest` or `bun run --bun graft`; `--bun` overrides the `#!/usr/bin/env node` shebang). Agents use the same CLI plus `show`, `preview`, `variant add`, and `mark`, guided by the [`graft-sync` skill](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/skills/graft-sync/SKILL.md) (installable into a repo with `graft init --agent` or `npx skills add brandonroberts/graft`). See [`docs/agents.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/agents.md) for the Claude Code plugin marketplace, a copy-paste `AGENTS.md` / `CLAUDE.md` snippet, agent commands, and writing Invariants.
 
 ## GitHub Action
 
@@ -158,7 +159,7 @@ Run `graft check` in ordinary CI right after installing (no action needed):
 - run: pnpm dlx github:brandonroberts/graft#latest check   # or: npx graft check / npx -y --allow-git=all github:brandonroberts/graft#latest check / bunx --bun github:brandonroberts/graft#latest check
 ```
 
-Use [`packages/action`](https://github.com/brandonroberts/graft/tree/01b0734bf629e5786d4d571d8c1979b18951ea01/packages/action) to poll for newer upstream versions, run `graft sync`, open PRs, and hand failures to any `agent-command`:
+Use [`packages/action`](https://github.com/brandonroberts/graft/tree/5174f07495857f8b02211a3aa66585811ad7bfd9/packages/action) to poll for newer upstream versions, run `graft sync`, open PRs, and hand failures to any `agent-command`:
 
 ```yaml
 - uses: brandonroberts/graft/packages/action@latest   # or pin to a UTC timestamp tag (e.g. @20261203T204500Z) or commit SHA
@@ -171,17 +172,17 @@ Use [`packages/action`](https://github.com/brandonroberts/graft/tree/01b0734bf62
 
 | Doc | Contents |
 |---|---|
-| [`docs/mechanisms.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/mechanisms.md) | `patch` appliers, silent failures, siblings, `upgrade` commands, Cargo/Go/PyPI, `fork` & repo mode |
-| [`docs/agents.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/agents.md) | Concepts glossary, writing Invariants, agent CLI commands, `graft-sync` skill setup |
-| [`docs/spec.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/spec.md) | Normative `graft.md` format, diagnostics, hooks, and ecosystem contract (draft v1) |
-| [`docs/why-graft.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/why-graft.md) | Why Graft vs. handing every upgrade directly to an agent |
-| [`docs/dogfood.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/dogfood.md) | How Graft maintains its own CJS → ESM grafts |
-| [`docs/ecosystems.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/ecosystems.md) | Design notes and findings for Cargo, Go, and PyPI |
-| [`docs/development.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/development.md) | Packages, writing a mechanism adapter, local setup, releasing, roadmap |
-| [`docs/handoff.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/docs/handoff.md) | Current project state, design decisions, and open work |
-| [`packages/action`](https://github.com/brandonroberts/graft/tree/01b0734bf629e5786d4d571d8c1979b18951ea01/packages/action) | GitHub Action inputs, outputs, tokens, and agent hand-off |
-| [`packages/kody`](https://github.com/brandonroberts/graft/tree/01b0734bf629e5786d4d571d8c1979b18951ea01/packages/kody) | Kody package (`@brandontroberts/sync-fork`) for syncing forked Kody community packages |
-| [`CONTRIBUTING.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/CONTRIBUTING.md) · [`SECURITY.md`](https://github.com/brandonroberts/graft/blob/01b0734bf629e5786d4d571d8c1979b18951ea01/SECURITY.md) | Contributing guidelines and security reporting |
+| [`docs/mechanisms.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/mechanisms.md) | `patch` appliers, silent failures, siblings, `upgrade` commands, Cargo/Go/PyPI, `fork` & repo mode |
+| [`docs/agents.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/agents.md) | Concepts glossary, writing Invariants, agent CLI commands, `graft-sync` skill setup |
+| [`docs/spec.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/spec.md) | Normative `graft.md` format, diagnostics, hooks, and ecosystem contract (draft v1) |
+| [`docs/why-graft.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/why-graft.md) | Why Graft vs. handing every upgrade directly to an agent |
+| [`docs/dogfood.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/dogfood.md) | How Graft maintains its own CJS → ESM grafts |
+| [`docs/ecosystems.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/ecosystems.md) | Design notes and findings for Cargo, Go, and PyPI |
+| [`docs/development.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/development.md) | Packages, writing a mechanism adapter, local setup, releasing, roadmap |
+| [`docs/handoff.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/docs/handoff.md) | Current project state, design decisions, and open work |
+| [`packages/action`](https://github.com/brandonroberts/graft/tree/5174f07495857f8b02211a3aa66585811ad7bfd9/packages/action) | GitHub Action inputs, outputs, tokens, and agent hand-off |
+| [`packages/kody`](https://github.com/brandonroberts/graft/tree/5174f07495857f8b02211a3aa66585811ad7bfd9/packages/kody) | Kody package (`@brandontroberts/sync-fork`) for syncing forked Kody community packages |
+| [`CONTRIBUTING.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/CONTRIBUTING.md) · [`SECURITY.md`](https://github.com/brandonroberts/graft/blob/5174f07495857f8b02211a3aa66585811ad7bfd9/SECURITY.md) | Contributing guidelines and security reporting |
 
 ## License
 

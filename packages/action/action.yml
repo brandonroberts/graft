@@ -42,10 +42,11 @@ inputs:
   on-unchanged:
     description: >
       What to do when existing variants already fit the newer upstream version unchanged (no anchor
-      misses, no regenerated variant, not likely upstreamed). "skip" (default): skip the upgrade
-      without running install/upgrade commands or opening a PR; only act when a graft needs a new or
-      regenerated variant, or looks upstreamed (standalone repo-mode forks still open PRs). "pr":
-      install the upgrade and open a PR bumping verified even when variants are unchanged.
+      misses, no regenerated variant, not likely upstreamed), or when zero watched upstream files
+      changed for a `watch` graft. "skip" (default): skip the upgrade without running
+      install/upgrade commands or opening a PR; only act when a graft needs a new or regenerated
+      variant, watched files changed, or looks upstreamed (repo-mode forks still open PRs). "pr":
+      install the upgrade and open a PR bumping verified even when unchanged.
     default: skip
   install-command:
     description: >

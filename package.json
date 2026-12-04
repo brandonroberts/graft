@@ -1,6 +1,6 @@
 {
   "name": "@graftsync/cli",
-  "version": "0.0.0-20261204T155628Z",
+  "version": "0.0.0-20261204T222823Z",
   "description": "The graft CLI: keep local patches, overrides, and forks of upstream packages (npm, Cargo, Go, PyPI) in sync across releases.",
   "type": "module",
   "license": "MIT",
@@ -45,7 +45,7 @@
     "README.md"
   ],
   "graftDist": {
-    "timestamp": "20261204T155628Z",
-    "sourceCommit": "01b0734bf629e5786d4d571d8c1979b18951ea01"
+    "timestamp": "20261204T222823Z",
+    "sourceCommit": "5174f07495857f8b02211a3aa66585811ad7bfd9"
   }
 }
