@@ -47,12 +47,43 @@ declare module 'kody:runtime' {
     status: string;
     published_commit?: string;
     approval_url?: string;
+    approval_bundle_url?: string;
+    merge_request_url?: string;
+    message?: string;
     error?: string;
+  }
+
+  export interface PackageSummary {
+    package_id: string;
+    name: string;
+    kody_id?: string;
+    slug?: string;
+    locked_at?: string | null;
+    source_listing_id?: string | null;
+    listing_current?: boolean | null;
+    listing_kody_id?: string | null;
+    listing_name?: string | null;
+    origin_commit?: string | null;
+    listing_pinned_commit?: string | null;
+    listing_published_at?: string | null;
+    listing_ahead?: boolean | null;
+  }
+
+  export interface PackageMergeRequestResult {
+    id: string;
+    packageId: string;
+    branch: string;
+    baseCommit: string;
+    headCommit: string;
+    title: string;
+    description: string;
+    status: 'open' | 'merged' | 'rejected' | 'closed';
   }
 
   export interface PackageGitRemoteResult {
     package_id: string;
     kody_id: string;
+    slug?: string;
     remote: string;
     git_extra_header?: string;
     scope: 'read' | 'write';
@@ -63,9 +94,16 @@ declare module 'kody:runtime' {
     command?: {
       run(input: CommandRunInput): Promise<CommandRunResult>;
     };
-    packageGet(input: { package_id: string }): Promise<{ package_id: string; name: string; kody_id: string; slug?: string }>;
+    packageGet(input: { package_id: string }): Promise<PackageSummary>;
+    packageList(input?: Record<string, never>): Promise<{ packages: PackageSummary[] }>;
     packageGetGitRemote(input: { package_id?: string; name?: string; scope?: 'read' | 'write' }): Promise<PackageGitRemoteResult>;
-    packagePublishExternalPush(input: { kody_id?: string; package_id?: string }): Promise<ExternalPublishResult>;
+    packageMergeRequestOpen(input: {
+      package_id: string;
+      branch: string;
+      title: string;
+      description?: string;
+    }): Promise<PackageMergeRequestResult>;
+    packagePublishExternalPush(input: { name?: string; package_id?: string }): Promise<ExternalPublishResult>;
   };
 
   export function packageStorage(): PackageStorageBucket;

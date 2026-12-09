@@ -1,4 +1,5 @@
 import semver from 'semver';
+import { isProtectedBranchPushError, maybeOpenMergeRequest, recordPublishResult } from './merge-request.ts';
 import { defaultPolicy, getForkPolicy, saveSyncRun } from './storage.ts';
 import type {
   CommandRunner,
@@ -6,6 +7,7 @@ import type {
   ExternalPublisher,
   ForkPolicy,
   GraftSyncJsonReport,
+  MergeRequestOpener,
   StorageBucket,
   SyncEventEmitter,
   SyncRunRecord,
@@ -20,6 +22,7 @@ export interface SyncDependencies {
   command: CommandRunner;
   storage?: StorageBucket;
   publisher?: ExternalPublisher;
+  mergeRequestOpener?: MergeRequestOpener;
   emitter?: SyncEventEmitter;
   /** Resolve a package UUID to its scoped `@owner/leaf` name when `event.fork.kody_id` is a bare leaf. */
   resolvePackageName?: (packageId: string) => Promise<string | undefined>;
@@ -511,32 +514,68 @@ export async function syncForkFromUpstreamEvent(event: CommunityForkUpstreamUpda
         }
       }
 
-      const targetBranch = policy.mode === 'branch' ? `graft/sync-${shortSha}` : defaultBranch;
-      const pushArgs =
-        policy.mode === 'branch'
-          ? ['-C', repoDir, 'push', '--force-with-lease', 'origin', `HEAD:refs/heads/${targetBranch}`]
-          : ['-C', repoDir, 'push', 'origin', `HEAD:refs/heads/${targetBranch}`];
-      await execOrThrow(deps.command, `git push ${targetBranch}`, {
-        file: 'git',
-        args: pushArgs,
-        timeoutMs: 60_000,
-      });
+      const syncBranch = `graft/sync-${shortSha}`;
+      let pushedToDefault = false;
+      let targetBranch = syncBranch;
+
+      if (policy.mode === 'branch') {
+        await execOrThrow(deps.command, `git push ${syncBranch}`, {
+          file: 'git',
+          args: ['-C', repoDir, 'push', '--force-with-lease', 'origin', `HEAD:refs/heads/${syncBranch}`],
+          timeoutMs: 60_000,
+        });
+      } else if (event.fork.locked) {
+        await execOrThrow(deps.command, `git push ${syncBranch}`, {
+          file: 'git',
+          args: ['-C', repoDir, 'push', '--force-with-lease', 'origin', `HEAD:refs/heads/${syncBranch}`],
+          timeoutMs: 60_000,
+        });
+        record.warnings.push(`default branch "${defaultBranch}" is protected; pushed ${syncBranch} instead`);
+      } else {
+        try {
+          await execOrThrow(deps.command, `git push ${defaultBranch}`, {
+            file: 'git',
+            args: ['-C', repoDir, 'push', 'origin', `HEAD:refs/heads/${defaultBranch}`],
+            timeoutMs: 60_000,
+          });
+          targetBranch = defaultBranch;
+          pushedToDefault = true;
+        } catch (pushErr) {
+          if (!isProtectedBranchPushError(pushErr)) throw pushErr;
+          await execOrThrow(deps.command, `git push ${syncBranch}`, {
+            file: 'git',
+            args: ['-C', repoDir, 'push', '--force-with-lease', 'origin', `HEAD:refs/heads/${syncBranch}`],
+            timeoutMs: 60_000,
+          });
+          record.warnings.push(`default branch "${defaultBranch}" is protected; pushed ${syncBranch} instead`);
+        }
+      }
 
       record.outcome = 'green';
       record.branch = targetBranch;
       record.commit = commitSha;
 
-      if (policy.mode === 'publish') {
+      if (!pushedToDefault && policy.openMergeRequest !== false) {
+        await maybeOpenMergeRequest({
+          opener: deps.mergeRequestOpener,
+          packageId: event.fork.package_id || undefined,
+          branch: targetBranch,
+          forkKodyId,
+          upstreamKodyId,
+          shortSha,
+          reportMd: record.reportMd,
+          kodyOrigin: policy.kodyOrigin,
+          record,
+        });
+      }
+
+      if (pushedToDefault && policy.mode === 'publish') {
         if (!deps.publisher) {
           record.warnings.push('policy mode is "publish" but no publisher was provided; commit was pushed without publishing');
         } else {
-          const pubInput = event.fork.package_id ? { package_id: event.fork.package_id } : { kody_id: forkKodyId };
+          const pubInput = event.fork.package_id ? { package_id: event.fork.package_id } : { name: forkKodyId };
           const pub = await deps.publisher.publish(pubInput);
-          record.publishStatus = pub.status;
-          if (pub.approval_url) record.approvalUrl = pub.approval_url;
-          if (pub.status !== 'published' && pub.status !== 'already_published' && pub.status !== 'dispatched') {
-            record.warnings.push(`publish returned status "${pub.status}"${pub.error ? `: ${pub.error}` : ''}`);
-          }
+          recordPublishResult(pub, record);
         }
       }
       return finalize();

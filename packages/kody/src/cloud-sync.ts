@@ -2,13 +2,15 @@
 import semver from 'semver';
 import { evaluateRepoModeGraftInCloud, loadRepoModeGraftFromTree } from './cloud-graft.ts';
 import { createGitHttpClient, parseExtraHeader, type FetchLike } from './git-http.ts';
-import { buildTreeFromFlatMap, GitObjectStore, walkCommitTree } from './git-objects.ts';
+import { buildTreeFromFlatMap, decodeUtf8, GitObjectStore, walkCommitTree } from './git-objects.ts';
+import { isProtectedBranchPushError, maybeOpenMergeRequest, recordPublishResult } from './merge-request.ts';
 import { defaultPolicy, getForkPolicy, saveSyncRun } from './storage.ts';
 import type {
   CommunityForkUpstreamUpdatedEvent,
   ExternalPublisher,
   ForkPolicy,
   GitRemoteProvider,
+  MergeRequestOpener,
   StorageBucket,
   SyncEventEmitter,
   SyncRunRecord,
@@ -23,6 +25,7 @@ export interface CloudSyncDependencies {
   gitRemote: GitRemoteProvider;
   storage?: StorageBucket;
   publisher?: ExternalPublisher;
+  mergeRequestOpener?: MergeRequestOpener;
   emitter?: SyncEventEmitter;
   /** Resolve a package UUID to its scoped `@owner/leaf` name when `event.fork.kody_id` is a bare leaf. */
   resolvePackageName?: (packageId: string) => Promise<string | undefined>;
@@ -50,6 +53,23 @@ function resolveUpstreamUrl(graftUpstream: string, upstreamKodyId: string, kodyO
   throw new Error(`Cannot fetch non-HTTP upstream "${graftUpstream}" in Kody Cloud; use an https:// upstream URL in graft.md`);
 }
 
+function readUpstreamPackageVersion(store: GitObjectStore, commitSpec: string, subdir?: string): string | undefined {
+  const commitOid = store.resolveCommitPrefix(commitSpec);
+  if (!commitOid) return undefined;
+  const files = walkCommitTree(store, commitOid);
+  const pkgPath = subdir ? `${subdir.replace(/^\/+|\/+$/g, '')}/package.json` : 'package.json';
+  const entry = files.get(pkgPath);
+  if (!entry) return undefined;
+  const blob = store.get(entry.oid);
+  if (!blob || blob.type !== 'blob') return undefined;
+  try {
+    const parsed = JSON.parse(decodeUtf8(blob.data)) as { version?: unknown };
+    return typeof parsed.version === 'string' ? (semver.valid(parsed.version) ?? undefined) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Run a deterministic repo-mode Graft sync natively in Kody Cloud (`workerd`) over Git Smart HTTP v1.
  * Requires no Execution Context, no local filesystem, and no host commands.
@@ -69,8 +89,8 @@ export async function syncForkInCloud(event: CommunityForkUpstreamUpdatedEvent, 
   if (!COMMIT_SHA_RE.test(toCommit)) throw new Error(`Invalid upstream pinned_commit: "${toCommit}"`);
 
   const shortSha = toCommit.slice(0, 12);
-  const baseVer = semver.valid(event.current.package_version ?? '') ?? '0.0.0';
-  const targetVersion = `${baseVer}+${toCommit}`;
+  let baseVer = semver.valid(event.current.package_version ?? '') ?? '0.0.0';
+  let targetVersion = `${baseVer}+${toCommit}`;
 
   const policy = deps.policy ?? (deps.storage ? await getForkPolicy(deps.storage, forkKodyId) : undefined) ?? defaultPolicy(forkKodyId);
 
@@ -133,7 +153,7 @@ export async function syncForkInCloud(event: CommunityForkUpstreamUpdatedEvent, 
     }
 
     const forkFiles = walkCommitTree(store, forkCommit);
-    const graft = loadRepoModeGraftFromTree(store, forkFiles, targetVersion);
+    let graft = loadRepoModeGraftFromTree(store, forkFiles, targetVersion);
     if (!graft) {
       record.outcome = 'skipped-no-graft';
       record.reasons.push('fork does not contain .grafts/; skipping');
@@ -146,6 +166,17 @@ export async function syncForkInCloud(event: CommunityForkUpstreamUpdatedEvent, 
       headers: deps.upstreamHeaders,
       extraWants: [toCommit],
     });
+
+    // `follow.published` omits `package_version`; read upstream's `package.json#version` when available.
+    if (!event.current.package_version) {
+      const detectedVer = readUpstreamPackageVersion(store, toCommit, graft.forkConfig.dir);
+      if (detectedVer && detectedVer !== baseVer) {
+        baseVer = detectedVer;
+        targetVersion = `${baseVer}+${toCommit}`;
+        record.targetVersion = targetVersion;
+        graft = loadRepoModeGraftFromTree(store, forkFiles, targetVersion) ?? graft;
+      }
+    }
 
     const evalRes = await evaluateRepoModeGraftInCloud({
       store,
@@ -176,30 +207,73 @@ export async function syncForkInCloud(event: CommunityForkUpstreamUpdatedEvent, 
         message: `chore(graft): sync ${upstreamKodyId} to ${shortSha}`,
       });
 
-      const targetBranch = policy.mode === 'branch' ? `graft/sync-${shortSha}` : defaultBranch;
-      await gitHttp.pushRef(remoteInfo.remote, store, {
-        ref: `refs/heads/${targetBranch}`,
-        ...(policy.mode === 'branch' ? {} : { oldOid: forkCommit }),
-        newOid: commitOid,
-        remoteHaveOids: forkFetch.fetchedOids,
-        headers: forkHeaders,
-      });
+      const syncBranch = `graft/sync-${shortSha}`;
+      let pushedToDefault = false;
+      let targetBranch = syncBranch;
+
+      if (policy.mode === 'branch') {
+        await gitHttp.pushRef(remoteInfo.remote, store, {
+          ref: `refs/heads/${syncBranch}`,
+          newOid: commitOid,
+          remoteHaveOids: forkFetch.fetchedOids,
+          headers: forkHeaders,
+        });
+      } else if (event.fork.locked) {
+        await gitHttp.pushRef(remoteInfo.remote, store, {
+          ref: `refs/heads/${syncBranch}`,
+          newOid: commitOid,
+          remoteHaveOids: forkFetch.fetchedOids,
+          headers: forkHeaders,
+        });
+        record.warnings.push(`default branch "${defaultBranch}" is protected; pushed ${syncBranch} instead`);
+      } else {
+        try {
+          await gitHttp.pushRef(remoteInfo.remote, store, {
+            ref: `refs/heads/${defaultBranch}`,
+            oldOid: forkCommit,
+            newOid: commitOid,
+            remoteHaveOids: forkFetch.fetchedOids,
+            headers: forkHeaders,
+          });
+          targetBranch = defaultBranch;
+          pushedToDefault = true;
+        } catch (pushErr) {
+          if (!isProtectedBranchPushError(pushErr)) throw pushErr;
+          await gitHttp.pushRef(remoteInfo.remote, store, {
+            ref: `refs/heads/${syncBranch}`,
+            newOid: commitOid,
+            remoteHaveOids: forkFetch.fetchedOids,
+            headers: forkHeaders,
+          });
+          record.warnings.push(`default branch "${defaultBranch}" is protected; pushed ${syncBranch} instead`);
+        }
+      }
 
       record.outcome = 'green';
       record.branch = targetBranch;
       record.commit = commitOid;
 
-      if (policy.mode === 'publish') {
+      if (!pushedToDefault && policy.openMergeRequest !== false) {
+        await maybeOpenMergeRequest({
+          opener: deps.mergeRequestOpener,
+          packageId: event.fork.package_id || undefined,
+          branch: targetBranch,
+          forkKodyId,
+          upstreamKodyId,
+          shortSha,
+          reportMd: record.reportMd,
+          kodyOrigin: policy.kodyOrigin,
+          record,
+        });
+      }
+
+      if (pushedToDefault && policy.mode === 'publish') {
         if (!deps.publisher) {
           record.warnings.push('policy mode is "publish" but no publisher was provided; commit was pushed without publishing');
         } else {
-          const pubInput = event.fork.package_id ? { package_id: event.fork.package_id } : { kody_id: forkKodyId };
+          const pubInput = event.fork.package_id ? { package_id: event.fork.package_id } : { name: forkKodyId };
           const pub = await deps.publisher.publish(pubInput);
-          record.publishStatus = pub.status;
-          if (pub.approval_url) record.approvalUrl = pub.approval_url;
-          if (pub.status !== 'published' && pub.status !== 'already_published' && pub.status !== 'dispatched') {
-            record.warnings.push(`publish returned status "${pub.status}"${pub.error ? `: ${pub.error}` : ''}`);
-          }
+          recordPublishResult(pub, record);
         }
       }
       return finalize();

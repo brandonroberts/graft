@@ -1,6 +1,6 @@
 {
   "name": "@brandontroberts/sync-fork",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Kody package: keep forked Kody community packages in sync with upstream using Graft.",
@@ -21,13 +21,15 @@
     "description": "Automatically sync forked Kody community packages with upstream in Kody Cloud using Graft's repo-mode fork mechanism.",
     "capabilities": [
       "packageGet",
+      "packageList",
       "packageGetGitRemote",
+      "packageMergeRequestOpen",
       "packagePublishExternalPush"
     ],
     "subscriptions": {
-      "community.fork.upstream_updated": {
+      "follow.published": {
         "handler": "./src/on-upstream-updated.ts",
-        "description": "Run Graft repo-mode fork sync in Kody Cloud (or delegate to your Execution Context when testCommand/agentCommand is configured) when an upstream community listing republishes."
+        "description": "Run Graft repo-mode fork sync in Kody Cloud (or delegate to your Execution Context when testCommand/agentCommand is configured) when a followed upstream package publishes a new commit."
       }
     },
     "emits": {
@@ -80,6 +82,12 @@
               "type": "string"
             },
             "approvalUrl": {
+              "type": "string"
+            },
+            "mergeRequestId": {
+              "type": "string"
+            },
+            "mergeRequestUrl": {
               "type": "string"
             }
           },

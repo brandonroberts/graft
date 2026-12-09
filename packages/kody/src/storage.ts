@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS fork_policies (
   workspace_root TEXT,
   kody_origin TEXT,
   push_agent_branch INTEGER NOT NULL DEFAULT 1,
+  open_merge_request INTEGER NOT NULL DEFAULT 1,
   allow_zero_conflict_package_json INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL
 );
@@ -34,6 +35,8 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   agent_ran INTEGER NOT NULL DEFAULT 0,
   publish_status TEXT,
   approval_url TEXT,
+  merge_request_id TEXT,
+  merge_request_url TEXT,
   warnings_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -53,6 +56,7 @@ interface PolicyRow {
   workspace_root: string | null;
   kody_origin: string | null;
   push_agent_branch: number;
+  open_merge_request?: number | null;
   allow_zero_conflict_package_json: number;
   updated_at: string;
 }
@@ -75,6 +79,8 @@ interface RunRow {
   agent_ran: number;
   publish_status: string | null;
   approval_url: string | null;
+  merge_request_id?: string | null;
+  merge_request_url?: string | null;
   warnings_json: string;
   created_at: string;
 }
@@ -103,6 +109,7 @@ function rowToPolicy(row: PolicyRow): ForkPolicy {
     ...(row.workspace_root ? { workspaceRoot: row.workspace_root } : {}),
     ...(row.kody_origin ? { kodyOrigin: row.kody_origin } : {}),
     pushAgentBranch: row.push_agent_branch !== 0,
+    openMergeRequest: row.open_merge_request !== 0,
     allowZeroConflictPackageJson: row.allow_zero_conflict_package_json === 1,
     updatedAt: row.updated_at,
   };
@@ -127,6 +134,8 @@ function rowToRun(row: RunRow): SyncRunRecord {
     ...(row.agent_ran === 1 ? { agentRan: true } : {}),
     ...(row.publish_status ? { publishStatus: row.publish_status } : {}),
     ...(row.approval_url ? { approvalUrl: row.approval_url } : {}),
+    ...(row.merge_request_id ? { mergeRequestId: row.merge_request_id } : {}),
+    ...(row.merge_request_url ? { mergeRequestUrl: row.merge_request_url } : {}),
     warnings: parseJsonArray(row.warnings_json),
     createdAt: row.created_at,
   };
@@ -135,13 +144,25 @@ function rowToRun(row: RunRow): SyncRunRecord {
 /** Ensure the package SQLite tables exist (and migrate older buckets additively) before reading or writing. */
 export async function ensureSchema(bucket: StorageBucket): Promise<void> {
   await bucket.sql(SCHEMA_SQL);
-  const cols = await bucket.sql<{ name: string }>('PRAGMA table_info(fork_policies)');
-  const names = new Set(cols.rows.map((r) => r.name));
-  if (!names.has('execution')) {
+  const policyCols = await bucket.sql<{ name: string }>('PRAGMA table_info(fork_policies)');
+  const policyNames = new Set(policyCols.rows.map((r) => r.name));
+  if (!policyNames.has('execution')) {
     await bucket.sql('ALTER TABLE fork_policies ADD COLUMN execution TEXT');
   }
-  if (!names.has('execution_context')) {
+  if (!policyNames.has('execution_context')) {
     await bucket.sql('ALTER TABLE fork_policies ADD COLUMN execution_context TEXT');
+  }
+  if (!policyNames.has('open_merge_request')) {
+    await bucket.sql('ALTER TABLE fork_policies ADD COLUMN open_merge_request INTEGER NOT NULL DEFAULT 1');
+  }
+
+  const runCols = await bucket.sql<{ name: string }>('PRAGMA table_info(sync_runs)');
+  const runNames = new Set(runCols.rows.map((r) => r.name));
+  if (!runNames.has('merge_request_id')) {
+    await bucket.sql('ALTER TABLE sync_runs ADD COLUMN merge_request_id TEXT');
+  }
+  if (!runNames.has('merge_request_url')) {
+    await bucket.sql('ALTER TABLE sync_runs ADD COLUMN merge_request_url TEXT');
   }
 }
 
@@ -151,6 +172,7 @@ export function defaultPolicy(forkKodyId: string): ForkPolicy {
     forkKodyId,
     mode: 'branch',
     pushAgentBranch: true,
+    openMergeRequest: true,
     allowZeroConflictPackageJson: false,
     updatedAt: new Date(0).toISOString(),
   };
@@ -185,8 +207,8 @@ export async function upsertForkPolicy(
   await bucket.sql(
     `INSERT INTO fork_policies (
       fork_kody_id, mode, execution, execution_context, test_command, agent_command, graft_command_json,
-      workspace_root, kody_origin, push_agent_branch, allow_zero_conflict_package_json, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      workspace_root, kody_origin, push_agent_branch, open_merge_request, allow_zero_conflict_package_json, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(fork_kody_id) DO UPDATE SET
       mode = excluded.mode,
       execution = excluded.execution,
@@ -197,6 +219,7 @@ export async function upsertForkPolicy(
       workspace_root = excluded.workspace_root,
       kody_origin = excluded.kody_origin,
       push_agent_branch = excluded.push_agent_branch,
+      open_merge_request = excluded.open_merge_request,
       allow_zero_conflict_package_json = excluded.allow_zero_conflict_package_json,
       updated_at = excluded.updated_at`,
     [
@@ -210,6 +233,7 @@ export async function upsertForkPolicy(
       input.workspaceRoot ?? null,
       input.kodyOrigin ?? null,
       input.pushAgentBranch === false ? 0 : 1,
+      input.openMergeRequest === false ? 0 : 1,
       input.allowZeroConflictPackageJson === true ? 1 : 0,
       updatedAt,
     ],
@@ -225,6 +249,7 @@ export async function upsertForkPolicy(
     ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
     ...(input.kodyOrigin ? { kodyOrigin: input.kodyOrigin } : {}),
     pushAgentBranch: input.pushAgentBranch !== false,
+    openMergeRequest: input.openMergeRequest !== false,
     allowZeroConflictPackageJson: input.allowZeroConflictPackageJson === true,
     updatedAt,
   };
@@ -242,8 +267,8 @@ export async function saveSyncRun(bucket: StorageBucket, run: SyncRunRecord): Pr
     `INSERT OR REPLACE INTO sync_runs (
       id, event_id, fork_kody_id, upstream_kody_id, from_commit, to_commit, target_version,
       outcome, mode, branch, commit_sha, conflicts_json, reasons_json, report_md, agent_ran,
-      publish_status, approval_url, warnings_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      publish_status, approval_url, merge_request_id, merge_request_url, warnings_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       run.id,
       run.eventId,
@@ -262,6 +287,8 @@ export async function saveSyncRun(bucket: StorageBucket, run: SyncRunRecord): Pr
       run.agentRan === true ? 1 : 0,
       run.publishStatus ?? null,
       run.approvalUrl ?? null,
+      run.mergeRequestId ?? null,
+      run.mergeRequestUrl ?? null,
       JSON.stringify(run.warnings),
       run.createdAt,
     ],

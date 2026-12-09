@@ -24,6 +24,9 @@ export default async function syncOnContext(params?: Record<string, unknown>): P
     command: kody.command,
     storage,
     resolvePackageName: async (packageId) => (await kody.packageGet({ package_id: packageId })).name,
+    mergeRequestOpener: {
+      open: (input) => kody.packageMergeRequestOpen(input),
+    },
     publisher: {
       publish: (input) => kody.packagePublishExternalPush(input),
     },

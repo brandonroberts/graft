@@ -40,7 +40,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - name: Test packages/kody
-        run: npx vitest run packages/kody/test/kody-sync.test.ts
+        run: npx vitest run packages/kody/test/
       - name: Run Kody pre-publish checks
         working-directory: packages/kody
         run: npx -y @kodycodes/cli@latest dev check --offline

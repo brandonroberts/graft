@@ -1,4 +1,4 @@
-// Pure routing helper deciding between Kody Cloud sync and Execution Context delegation.
+// Pure routing helpers for `follow.published` fan-out, Kody Cloud sync, and Execution Context delegation.
 import { policyRequiresExecutionContext, syncForkInCloud, type CloudSyncDependencies } from './cloud-sync.ts';
 import { packageIdFromStorageId } from './completion-event.ts';
 import { defaultPolicy, getForkPolicy, saveSyncRun } from './storage.ts';
@@ -7,7 +7,10 @@ import type {
   CommandRunner,
   CommunityForkUpstreamUpdatedEvent,
   ExternalPublisher,
+  FollowPublishedEvent,
   GitRemoteProvider,
+  KodyPackageSummary,
+  MergeRequestOpener,
   StorageBucket,
   SyncEventEmitter,
   SyncRunRecord,
@@ -30,13 +33,24 @@ export interface ContextWorkflowInput {
 
 export type RoutedSyncResult = SyncRunRecord | { delegated: true; workflowId: string; forkKodyId: string; target: string };
 
+export interface FollowPublishedRouteResult {
+  event: 'follow.published';
+  target: string;
+  publishedCommit: string;
+  matchedForks: number;
+  skippedUpToDate: string[];
+  results: RoutedSyncResult[];
+}
+
 export interface RouteDependencies {
   storage: StorageBucket;
   storageId?: string;
   gitRemote?: GitRemoteProvider;
   command?: CommandRunner;
   publisher?: ExternalPublisher;
+  mergeRequestOpener?: MergeRequestOpener;
   emitter?: SyncEventEmitter;
+  listPackages?: () => Promise<{ packages: KodyPackageSummary[] }>;
   resolvePackageName?: (packageId: string) => Promise<string | undefined>;
   scheduleContextWorkflow?: (input: ContextWorkflowInput) => Promise<{ id: string; status?: string }>;
   fetch?: CloudSyncDependencies['fetch'];
@@ -44,8 +58,102 @@ export interface RouteDependencies {
   now?: () => Date;
 }
 
+/** Type guard distinguishing Kody's `follow.published` payload from legacy `community.fork.upstream_updated`. */
+export function isFollowPublishedEvent(payload: Record<string, unknown>): payload is Record<string, unknown> & FollowPublishedEvent {
+  return (
+    payload.event === 'follow.published' ||
+    (typeof payload.published_commit === 'string' && typeof payload.target === 'object' && payload.target !== null)
+  );
+}
+
 /**
- * Route an incoming `community.fork.upstream_updated` event:
+ * Fan out a `follow.published` event to every community fork in this org whose `listing_name`
+ * matches `event.target.name`.
+ *
+ * - Non-package targets or followed packages with no local fork return cleanly with `matchedForks: 0`.
+ * - Forks already up to date at `published_commit` (`listing_ahead === false` or `origin_commit === published_commit`)
+ *   are skipped on live events, but always exercised on `synthetic: true` smoke tests.
+ * - Each matching fork is routed through `routeUpstreamUpdatedEvent` (Kody Cloud by default, or
+ *   `./sync-on-context` when the fork's policy configures `testCommand` / `agentCommand`).
+ */
+export async function routeFollowPublishedEvent(event: FollowPublishedEvent, deps: RouteDependencies): Promise<FollowPublishedRouteResult> {
+  const targetName = event.target?.name ?? '';
+  const publishedCommit = event.published_commit ?? '';
+  if (event.target?.kind !== 'package' || !targetName) {
+    return {
+      event: 'follow.published',
+      target: targetName,
+      publishedCommit,
+      matchedForks: 0,
+      skippedUpToDate: [],
+      results: [],
+    };
+  }
+  if (!deps.listPackages) {
+    throw new Error('follow.published handler requires packageList capability to match forks in this org');
+  }
+
+  const { packages } = await deps.listPackages();
+  const targetLower = targetName.toLowerCase();
+  const commitLower = publishedCommit.toLowerCase();
+
+  const matched = packages.filter((pkg) => pkg.listing_name?.toLowerCase() === targetLower);
+  const skippedUpToDate: string[] = [];
+  const results: RoutedSyncResult[] = [];
+
+  for (const pkg of matched) {
+    const alreadyCurrent =
+      !event.synthetic && (pkg.listing_ahead === false || (Boolean(pkg.origin_commit) && pkg.origin_commit!.toLowerCase() === commitLower));
+    if (alreadyCurrent) {
+      skippedUpToDate.push(pkg.name);
+      continue;
+    }
+
+    const forkEvent: CommunityForkUpstreamUpdatedEvent = {
+      event: 'community.fork.upstream_updated',
+      event_id: event.event_id,
+      listing: {
+        id: targetName,
+        name: targetName,
+        kody_id: pkg.listing_kody_id ?? targetName,
+        public_url: `https://kody.codes/${targetName}`,
+      },
+      publisher: { username: targetName.split('/')[0]?.replace(/^@/, '') ?? null },
+      fork: {
+        id: pkg.package_id,
+        package_id: pkg.package_id,
+        kody_id: pkg.name,
+        origin_commit: pkg.origin_commit ?? event.previous_commit ?? '',
+        forked_at: event.published_at,
+        ...(pkg.locked_at ? { locked: true } : {}),
+      },
+      previous: {
+        pinned_commit: event.previous_commit ?? pkg.origin_commit ?? '',
+        package_version: null,
+      },
+      current: {
+        pinned_commit: publishedCommit,
+        package_version: null,
+      },
+      published_at: event.published_at,
+      ...(event.synthetic ? { synthetic: true } : {}),
+    };
+
+    results.push(await routeUpstreamUpdatedEvent(forkEvent, deps));
+  }
+
+  return {
+    event: 'follow.published',
+    target: targetName,
+    publishedCommit,
+    matchedForks: matched.length,
+    skippedUpToDate,
+    results,
+  };
+}
+
+/**
+ * Route a per-fork upstream update event:
  * - Default (`cloud` policy, no `testCommand`/`agentCommand`): run natively in Kody Cloud (`syncForkInCloud`).
  * - Host policy (`testCommand`, `agentCommand`, or `execution: 'context'`):
  *   - If already running on an Execution Context (`deps.command` present and no cloud delegation requested),
@@ -71,6 +179,7 @@ export async function routeUpstreamUpdatedEvent(
       gitRemote: deps.gitRemote,
       storage: deps.storage,
       publisher: deps.publisher,
+      mergeRequestOpener: deps.mergeRequestOpener,
       emitter: deps.emitter,
       resolvePackageName: deps.resolvePackageName,
       policy,
@@ -85,6 +194,7 @@ export async function routeUpstreamUpdatedEvent(
       command: deps.command,
       storage: deps.storage,
       publisher: deps.publisher,
+      mergeRequestOpener: deps.mergeRequestOpener,
       emitter: deps.emitter,
       resolvePackageName: deps.resolvePackageName,
       policy,

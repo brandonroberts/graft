@@ -24,6 +24,8 @@ export function buildCompletionEvent(record: SyncRunRecord): CompletionEventInpu
       ...(record.agentRan ? { agentRan: true } : {}),
       ...(record.publishStatus ? { publishStatus: record.publishStatus } : {}),
       ...(record.approvalUrl ? { approvalUrl: record.approvalUrl } : {}),
+      ...(record.mergeRequestId ? { mergeRequestId: record.mergeRequestId } : {}),
+      ...(record.mergeRequestUrl ? { mergeRequestUrl: record.mergeRequestUrl } : {}),
     },
   };
 }

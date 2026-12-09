@@ -279,15 +279,19 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
     expect(gitIn(fx.forkBare, 'show', 'refs/heads/main:src/util.ts')).toBe('export const VERSION = 1;\n');
   });
 
-  it('pushes to main and calls publisher in publish mode, surfacing locked approval_url and failing closed on test failure', async () => {
+  it('pushes to main and calls publisher in publish mode, surfacing approval_required URL and failing closed on test failure', async () => {
     const fx = await setupKodyFork();
     const next = await fx.commitUpstream({ 'src/util.ts': 'export const VERSION = 2;\n' }, 'upstream v2');
     const storage = createSqliteBucket();
-    const publishCalls: Array<{ kody_id?: string; package_id?: string }> = [];
+    const publishCalls: Array<{ name?: string; package_id?: string }> = [];
     const publisher: ExternalPublisher = {
       async publish(input) {
         publishCalls.push(input);
-        return { status: 'locked', approval_url: 'https://kody.codes/@brandontroberts/my-tool/approve?commit=abc' };
+        return {
+          status: 'approval_required',
+          approval_url: 'https://kody.codes/@brandontroberts/my-tool/approve-capabilities',
+          message: 'Credential needs changed',
+        };
       },
     };
 
@@ -328,8 +332,9 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
     });
     expect(ok.outcome, JSON.stringify(ok)).toBe('green');
     expect(ok.branch).toBe('main');
-    expect(ok.publishStatus).toBe('locked');
-    expect(ok.approvalUrl).toBe('https://kody.codes/@brandontroberts/my-tool/approve?commit=abc');
+    expect(ok.publishStatus).toBe('approval_required');
+    expect(ok.approvalUrl).toBe('https://kody.codes/@brandontroberts/my-tool/approve-capabilities');
+    expect(ok.warnings[0]).toContain('Credential needs changed');
     expect(publishCalls).toEqual([{ package_id: 'pkg-1' }]);
     expect(gitIn(fx.forkBare, 'show', 'refs/heads/main:src/util.ts')).toBe('export const VERSION = 2;\n');
   });
@@ -615,6 +620,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
       'src/git-objects.ts',
       'src/git-http.ts',
       'src/merge3.ts',
+      'src/merge-request.ts',
       'src/cloud-graft.ts',
       'src/cloud-sync.ts',
       'src/route.ts',
@@ -630,23 +636,30 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
     }
   });
 
-  it('declares cloud-default subscription, packageGetGitRemote capability, and ./sync-on-context export', async () => {
+  it('declares follow.published subscription (no deprecated upstream_updated), packageList + packageMergeRequestOpen capabilities, and ./sync-on-context export', async () => {
     const pkg = JSON.parse(await readFile(path.resolve(HERE, '..', 'package.json'), 'utf8')) as {
       exports?: Record<string, string>;
       kody?: {
         capabilities?: string[];
         subscriptions?: Record<string, { handler?: string; execution?: unknown }>;
+        emits?: Record<string, { payloadSchema?: { properties?: Record<string, unknown> } }>;
       };
     };
-    expect(pkg.kody?.capabilities).toEqual(expect.arrayContaining(['packageGet', 'packageGetGitRemote', 'packagePublishExternalPush']));
+    expect(pkg.kody?.capabilities).toEqual(
+      expect.arrayContaining(['packageGet', 'packageList', 'packageGetGitRemote', 'packageMergeRequestOpen', 'packagePublishExternalPush']),
+    );
     expect(pkg.exports?.['./sync-on-context']).toBe('./src/sync-on-context.ts');
-    const sub = pkg.kody?.subscriptions?.['community.fork.upstream_updated'];
+    expect(pkg.kody?.subscriptions?.['community.fork.upstream_updated']).toBeUndefined();
+    const sub = pkg.kody?.subscriptions?.['follow.published'];
     expect(sub?.handler).toBe('./src/on-upstream-updated.ts');
     // No `requires: ["fs"]` on the default subscription so Kody Cloud runs it directly by default.
     expect(sub?.execution).toBeUndefined();
+    const emitProps = pkg.kody?.emits?.['@brandontroberts/sync-fork.completed']?.payloadSchema?.properties;
+    expect(emitProps).toHaveProperty('mergeRequestId');
+    expect(emitProps).toHaveProperty('mergeRequestUrl');
   });
 
-  it('resolves bare-leaf fork.kody_id via resolvePackageName and treats dispatched publish as clean', async () => {
+  it('resolves bare-leaf fork.kody_id via resolvePackageName, uses name fallback on publish, and treats dispatched publish as clean', async () => {
     const fx = await setupKodyFork();
     const next = await fx.commitUpstream({ 'src/util.ts': 'export const VERSION = 2;\n' }, 'upstream v2');
     const storage = createSqliteBucket();
@@ -675,7 +688,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
 
     // With resolvePackageName (backed by kody.packageGet in production), it resolves @owner/leaf,
     // loads the saved policy, uses listing.name for upstreamKodyId, and treats dispatched as clean.
-    const publishCalls: Array<{ kody_id?: string; package_id?: string }> = [];
+    const publishCalls: Array<{ name?: string; package_id?: string }> = [];
     const run = await syncForkFromUpstreamEvent(bareLeafEvent, {
       command: createHostRunner(),
       storage,
@@ -708,6 +721,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
       'git-http.ts',
       'git-objects.ts',
       'merge3.ts',
+      'merge-request.ts',
       'completion-event.ts',
       'emit-sync-completed.ts',
       'storage.ts',
@@ -726,7 +740,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
     }
   });
 
-  it('dispatches completion events directly on cloud and falls back to cloud workflow on Execution Context', async () => {
+  it('dispatches completion events directly on cloud (including mergeRequestId/Url) and falls back to cloud workflow on Execution Context', async () => {
     const sample: SyncRunRecord = {
       id: 'run-42',
       eventId: 'evt-42',
@@ -738,6 +752,8 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
       outcome: 'green',
       mode: 'branch',
       branch: 'graft/sync-bbbbbbb22222',
+      mergeRequestId: 'mr-99',
+      mergeRequestUrl: 'https://kody.codes/@brandontroberts/github?merge_request=mr-99',
       conflicts: [],
       reasons: [],
       warnings: [],
@@ -746,7 +762,10 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
 
     expect(packageIdFromStorageId('package:b92bc7a2-3fad-4acd-8b3a-0f4a1ab82e04')).toBe('b92bc7a2-3fad-4acd-8b3a-0f4a1ab82e04');
     expect(packageIdFromStorageId(undefined)).toBeUndefined();
-    expect(buildCompletionEvent(sample).topic).toBe('@brandontroberts/sync-fork.completed');
+    const built = buildCompletionEvent(sample);
+    expect(built.topic).toBe('@brandontroberts/sync-fork.completed');
+    expect(built.payload.mergeRequestId).toBe('mr-99');
+    expect(built.payload.mergeRequestUrl).toBe('https://kody.codes/@brandontroberts/github?merge_request=mr-99');
 
     // Cloud path: events.dispatch succeeds directly without scheduling a workflow.
     const dispatched: unknown[] = [];

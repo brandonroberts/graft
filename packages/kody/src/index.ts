@@ -2,17 +2,35 @@ import { kody, packageStorage } from 'kody:runtime';
 import { policyRequiresExecutionContext, syncForkInCloud } from './cloud-sync.ts';
 import { defaultPolicy, deleteForkPolicy, getForkPolicy, getSyncRun, listForkPolicies, listSyncRuns, upsertForkPolicy } from './storage.ts';
 import { syncForkFromUpstreamEvent } from './sync.ts';
-import type { CommunityForkUpstreamUpdatedEvent, ForkPolicy, SyncExecutionTarget, SyncPushMode, SyncRunRecord } from './types.ts';
+import type {
+  CommunityForkUpstreamUpdatedEvent,
+  ForkPolicy,
+  MergeRequestOpener,
+  SyncExecutionTarget,
+  SyncPushMode,
+  SyncRunRecord,
+} from './types.ts';
 
-export type { CommunityForkUpstreamUpdatedEvent, ForkPolicy, SyncExecutionTarget, SyncPushMode, SyncRunRecord } from './types.ts';
+export type {
+  CommunityForkUpstreamUpdatedEvent,
+  FollowPublishedEvent,
+  ForkPolicy,
+  KodyPackageSummary,
+  MergeRequestOpener,
+  SyncExecutionTarget,
+  SyncPushMode,
+  SyncRunRecord,
+} from './types.ts';
 
 /**
  * Configure how Graft syncs a specific forked Kody package.
  *
- * Defaults to `mode: "branch"` running natively in Kody Cloud (`execution: "cloud"`).
- * Set `mode: "push"` to push to the default branch, or `mode: "publish"` to also call
- * `packagePublishExternalPush` after pushing. Setting `testCommand`, `agentCommand`, or
- * `execution: "context"` routes syncs for this fork to an Execution Context via `./sync-on-context`.
+ * Defaults to `mode: "branch"` running natively in Kody Cloud (`execution: "cloud"`) and opening
+ * a Kody Merge Request via `packageMergeRequestOpen` (`openMergeRequest: true`). Set `mode: "push"`
+ * to push to the default branch, or `mode: "publish"` to also call `packagePublishExternalPush`
+ * after pushing (forks with a protected default branch automatically fall back to a topic branch
+ * + Merge Request). Setting `testCommand`, `agentCommand`, or `execution: "context"` routes syncs
+ * for this fork to an Execution Context via `./sync-on-context`.
  */
 export async function setPolicy(input: {
   forkKodyId: string;
@@ -25,6 +43,7 @@ export async function setPolicy(input: {
   workspaceRoot?: string;
   kodyOrigin?: string;
   pushAgentBranch?: boolean;
+  openMergeRequest?: boolean;
   allowZeroConflictPackageJson?: boolean;
 }): Promise<ForkPolicy> {
   return upsertForkPolicy(packageStorage(), {
@@ -38,6 +57,7 @@ export async function setPolicy(input: {
     ...(input.workspaceRoot !== undefined ? { workspaceRoot: input.workspaceRoot } : {}),
     ...(input.kodyOrigin !== undefined ? { kodyOrigin: input.kodyOrigin } : {}),
     ...(input.pushAgentBranch !== undefined ? { pushAgentBranch: input.pushAgentBranch } : {}),
+    ...(input.openMergeRequest !== undefined ? { openMergeRequest: input.openMergeRequest } : {}),
     ...(input.allowZeroConflictPackageJson !== undefined ? { allowZeroConflictPackageJson: input.allowZeroConflictPackageJson } : {}),
   });
 }
@@ -81,9 +101,21 @@ export async function syncFork(input: {
   fromCommit?: string;
   packageVersion?: string | null;
   packageId?: string;
+  locked?: boolean;
   execution?: SyncExecutionTarget;
 }): Promise<SyncRunRecord> {
   const now = new Date().toISOString();
+  let packageId = input.packageId ?? '';
+  let locked = input.locked;
+  if (!packageId || locked === undefined) {
+    try {
+      const info = await kody.packageGet({ package_id: packageId || input.forkKodyId });
+      if (!packageId && info.package_id) packageId = info.package_id;
+      if (locked === undefined && info.locked_at) locked = true;
+    } catch {
+      // Best-effort metadata lookup; manual sync still proceeds with caller-supplied values.
+    }
+  }
   const syntheticEvent: CommunityForkUpstreamUpdatedEvent = {
     event: 'community.fork.upstream_updated',
     event_id: `manual-${Date.now()}`,
@@ -95,11 +127,12 @@ export async function syncFork(input: {
     },
     publisher: { username: input.upstreamKodyId.split('/')[0]?.replace(/^@/, '') ?? null },
     fork: {
-      id: 'manual',
-      package_id: input.packageId ?? '',
+      id: packageId || 'manual',
+      package_id: packageId,
       kody_id: input.forkKodyId,
       origin_commit: input.fromCommit ?? '',
       forked_at: now,
+      ...(locked ? { locked: true } : {}),
     },
     previous: { pinned_commit: input.fromCommit ?? '', package_version: null },
     current: { pinned_commit: input.toCommit, package_version: input.packageVersion ?? null },
@@ -108,6 +141,9 @@ export async function syncFork(input: {
   const storage = packageStorage();
   const policy = (await getForkPolicy(storage, input.forkKodyId)) ?? defaultPolicy(input.forkKodyId);
   const useContext = input.execution === 'context' || (input.execution !== 'cloud' && policyRequiresExecutionContext(policy));
+  const mergeRequestOpener: MergeRequestOpener = {
+    open: (mrInput) => kody.packageMergeRequestOpen(mrInput),
+  };
   if (useContext) {
     if (typeof kody.command?.run !== 'function') {
       throw new Error(
@@ -117,7 +153,8 @@ export async function syncFork(input: {
     return syncForkFromUpstreamEvent(syntheticEvent, {
       command: kody.command,
       storage,
-      resolvePackageName: async (packageId) => (await kody.packageGet({ package_id: packageId })).name,
+      resolvePackageName: async (pkgId) => (await kody.packageGet({ package_id: pkgId })).name,
+      mergeRequestOpener,
       publisher: {
         publish: (pubInput) => kody.packagePublishExternalPush(pubInput),
       },
@@ -128,7 +165,8 @@ export async function syncFork(input: {
       getGitRemote: (remoteInput) => kody.packageGetGitRemote(remoteInput),
     },
     storage,
-    resolvePackageName: async (packageId) => (await kody.packageGet({ package_id: packageId })).name,
+    resolvePackageName: async (pkgId) => (await kody.packageGet({ package_id: pkgId })).name,
+    mergeRequestOpener,
     publisher: {
       publish: (pubInput) => kody.packagePublishExternalPush(pubInput),
     },

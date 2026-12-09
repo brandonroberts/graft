@@ -7,9 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { syncForkInCloud } from '../src/cloud-sync.ts';
-import { routeUpstreamUpdatedEvent, type ContextWorkflowInput } from '../src/route.ts';
-import { ensureSchema, getForkPolicy, getSyncRun, upsertForkPolicy } from '../src/storage.ts';
-import type { CommunityForkUpstreamUpdatedEvent, StorageBucket, SyncRunRecord } from '../src/types.ts';
+import { isFollowPublishedEvent, routeFollowPublishedEvent, routeUpstreamUpdatedEvent, type ContextWorkflowInput } from '../src/route.ts';
+import { ensureSchema, getForkPolicy, getSyncRun, saveSyncRun, upsertForkPolicy } from '../src/storage.ts';
+import type { CommunityForkUpstreamUpdatedEvent, FollowPublishedEvent, StorageBucket, SyncRunRecord } from '../src/types.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GRAFT_BIN = path.resolve(HERE, '../../cli/dist/bin.js');
@@ -392,13 +392,13 @@ describe('packages/kody workerd-native cloud sync (real Git Smart HTTP v1)', () 
     expect(updatedGraftMd).toContain('status: applied');
   });
 
-  it('pushes to default branch and calls packagePublishExternalPush in publish mode (handling locked approval URL)', async () => {
+  it('pushes to default branch and calls packagePublishExternalPush in publish mode (handling approval_required, protected merge_request_url, and name fallback)', async () => {
     const fx = await setupCloudFixture();
     const next = await fx.commitUpstream({ 'src/util.ts': 'export const VERSION = 2;\n' }, 'upstream v2');
     const storage = createSqliteBucket();
     await upsertForkPolicy(storage, { forkKodyId: '@brandontroberts/my-tool', mode: 'publish' });
 
-    const publishCalls: Array<{ kody_id?: string; package_id?: string }> = [];
+    const publishCalls: Array<{ name?: string; package_id?: string }> = [];
     const record = await syncForkInCloud(fx.makeEvent(next), {
       gitRemote: {
         getGitRemote: async () => ({
@@ -410,18 +410,49 @@ describe('packages/kody workerd-native cloud sync (real Git Smart HTTP v1)', () 
       publisher: {
         async publish(input) {
           publishCalls.push(input);
-          return { status: 'locked', approval_url: 'https://kody.codes/@brandontroberts/my-tool/approve?commit=abc' };
+          return {
+            status: 'protected',
+            merge_request_url: 'https://kody.codes/@brandontroberts/my-tool?merge_request=mr-1',
+            message: 'Default branch is protected',
+          };
         },
       },
     });
 
     expect(record.outcome, JSON.stringify(record)).toBe('green');
     expect(record.branch).toBe('main');
-    expect(record.publishStatus).toBe('locked');
-    expect(record.approvalUrl).toBe('https://kody.codes/@brandontroberts/my-tool/approve?commit=abc');
+    expect(record.publishStatus).toBe('protected');
+    expect(record.mergeRequestUrl).toBe('https://kody.codes/@brandontroberts/my-tool?merge_request=mr-1');
+    expect(record.warnings[0]).toContain('Default branch is protected');
     expect(publishCalls).toEqual([{ package_id: 'pkg-1' }]);
     expect(() => gitIn(fx.forkBare, 'fsck', '--full', '--strict')).not.toThrow();
     expect(gitIn(fx.forkBare, 'show', 'refs/heads/main:src/util.ts')).toContain('VERSION = 2');
+
+    // When package_id is omitted, publisher receives scoped `name` (never deprecated `kody_id`).
+    const next2 = await fx.commitUpstream({ 'src/util.ts': 'export const VERSION = 3;\n' }, 'upstream v3');
+    const noPkgIdEvent = fx.makeEvent(next2);
+    noPkgIdEvent.fork.package_id = '';
+    const record2 = await syncForkInCloud(noPkgIdEvent, {
+      gitRemote: {
+        getGitRemote: async () => ({
+          remote: `${fx.server.baseUrl}/fork.git`,
+          git_extra_header: `Authorization: Bearer ${fx.forkToken}`,
+        }),
+      },
+      storage,
+      publisher: {
+        async publish(input) {
+          publishCalls.push(input);
+          return {
+            status: 'approval_required',
+            approval_url: 'https://kody.codes/@brandontroberts/my-tool/approve-capabilities',
+          };
+        },
+      },
+    });
+    expect(record2.outcome, JSON.stringify(record2)).toBe('green');
+    expect(record2.approvalUrl).toBe('https://kody.codes/@brandontroberts/my-tool/approve-capabilities');
+    expect(publishCalls[1]).toEqual({ name: '@brandontroberts/my-tool' });
   });
 
   it('materializes conflict markers on graft/agent-<sha> with scoped diff reportMd on needs-agent', async () => {
@@ -716,13 +747,369 @@ describe('packages/kody workerd-native cloud sync (real Git Smart HTTP v1)', () 
       execution: 'context',
       executionContext: 'mac-mini',
       testCommand: 'npm test',
+      openMergeRequest: false,
     });
     expect(updated.execution).toBe('context');
     expect(updated.executionContext).toBe('mac-mini');
+    expect(updated.openMergeRequest).toBe(false);
     expect(await getForkPolicy(storage, '@brandontroberts/legacy')).toMatchObject({
       mode: 'publish',
       execution: 'context',
       executionContext: 'mac-mini',
+      openMergeRequest: false,
     });
+
+    // Legacy sync_runs table without merge_request_id / merge_request_url migrates additively.
+    const legacyRunsStorage = createSqliteBucket();
+    await legacyRunsStorage.sql(`
+      CREATE TABLE sync_runs (
+        id TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL,
+        fork_kody_id TEXT NOT NULL,
+        upstream_kody_id TEXT NOT NULL,
+        from_commit TEXT NOT NULL,
+        to_commit TEXT NOT NULL,
+        target_version TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        branch TEXT,
+        commit_sha TEXT,
+        conflicts_json TEXT NOT NULL,
+        reasons_json TEXT NOT NULL,
+        report_md TEXT,
+        agent_ran INTEGER NOT NULL DEFAULT 0,
+        publish_status TEXT,
+        approval_url TEXT,
+        warnings_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    await saveSyncRun(legacyRunsStorage, {
+      id: 'run-mr-1',
+      eventId: 'evt-1',
+      forkKodyId: '@brandontroberts/legacy',
+      upstreamKodyId: '@origin/legacy',
+      fromCommit: 'aaaa1111',
+      toCommit: 'bbbb2222',
+      targetVersion: '0.0.0+bbbb2222',
+      outcome: 'green',
+      mode: 'branch',
+      branch: 'graft/sync-bbbb2222',
+      mergeRequestId: 'mr-7',
+      mergeRequestUrl: 'https://kody.codes/@brandontroberts/legacy?merge_request=mr-7',
+      conflicts: [],
+      reasons: [],
+      warnings: [],
+      createdAt: '2026-12-09T00:00:00.000Z',
+    });
+    expect(await getSyncRun(legacyRunsStorage, 'run-mr-1')).toMatchObject({
+      mergeRequestId: 'mr-7',
+      mergeRequestUrl: 'https://kody.codes/@brandontroberts/legacy?merge_request=mr-7',
+    });
+  });
+
+  it('fans out follow.published via packageList, detects upstream package.json#version, opens a Kody Merge Request, and handles up-to-date vs synthetic smoke tests', async () => {
+    const fx = await setupCloudFixture({ initialVersion: '1.0.0' });
+    const next = await fx.commitUpstream(
+      {
+        'package.json': `${JSON.stringify({ name: '@origin/my-tool', description: 'Upstream helper tool', version: '1.2.0', type: 'module', exports: { '.': './src/index.ts' } }, null, 2)}\n`,
+        'src/util.ts': 'export const VERSION = 2;\n',
+      },
+      'upstream v1.2.0',
+    );
+    const storage = createSqliteBucket();
+    await upsertForkPolicy(storage, {
+      forkKodyId: '@brandontroberts/my-tool',
+      mode: 'branch',
+      allowZeroConflictPackageJson: true,
+    });
+
+    const followEvent: FollowPublishedEvent = {
+      event: 'follow.published',
+      event_id: 'follow-evt-1',
+      target: { kind: 'package', name: '@origin/my-tool' },
+      previous_commit: fx.originCommit,
+      published_commit: next,
+      published_at: '2026-12-09T12:00:00.000Z',
+    };
+    expect(isFollowPublishedEvent(followEvent as unknown as Record<string, unknown>)).toBe(true);
+
+    // 1. Followed package with no local fork -> matchedForks: 0, no git remote calls.
+    let remoteCalls = 0;
+    const noFork = await routeFollowPublishedEvent(followEvent, {
+      storage,
+      listPackages: async () => ({
+        packages: [{ package_id: 'pkg-other', name: '@brandontroberts/other', listing_name: '@origin/other' }],
+      }),
+      gitRemote: {
+        getGitRemote: async () => {
+          remoteCalls++;
+          return { remote: `${fx.server.baseUrl}/fork.git` };
+        },
+      },
+    });
+    expect(noFork).toMatchObject({ matchedForks: 0, skippedUpToDate: [], results: [] });
+    expect(remoteCalls).toBe(0);
+
+    // 2. Live event on an already-current fork (`listing_ahead: false`) -> skippedUpToDate.
+    const upToDate = await routeFollowPublishedEvent(followEvent, {
+      storage,
+      listPackages: async () => ({
+        packages: [
+          {
+            package_id: 'pkg-1',
+            name: '@brandontroberts/my-tool',
+            listing_name: '@origin/my-tool',
+            origin_commit: next,
+            listing_ahead: false,
+          },
+        ],
+      }),
+      gitRemote: {
+        getGitRemote: async () => {
+          remoteCalls++;
+          return { remote: `${fx.server.baseUrl}/fork.git` };
+        },
+      },
+    });
+    expect(upToDate.matchedForks).toBe(1);
+    expect(upToDate.skippedUpToDate).toEqual(['@brandontroberts/my-tool']);
+    expect(upToDate.results).toHaveLength(0);
+    expect(remoteCalls).toBe(0);
+
+    // 3. Outdated fork -> syncs in cloud, reads upstream `1.2.0` from package.json, and opens a Kody Merge Request.
+    const openedMrs: Array<{ package_id: string; branch: string; title: string; description?: string }> = [];
+    const fanned = await routeFollowPublishedEvent(followEvent, {
+      storage,
+      listPackages: async () => ({
+        packages: [
+          {
+            package_id: 'pkg-1',
+            name: '@brandontroberts/my-tool',
+            listing_name: '@origin/my-tool',
+            origin_commit: fx.originCommit,
+            listing_ahead: true,
+          },
+        ],
+      }),
+      gitRemote: {
+        getGitRemote: async () => ({
+          remote: `${fx.server.baseUrl}/fork.git`,
+          git_extra_header: `Authorization: Bearer ${fx.forkToken}`,
+        }),
+      },
+      mergeRequestOpener: {
+        async open(input) {
+          openedMrs.push(input);
+          return { id: 'mr-123', branch: input.branch, status: 'open' };
+        },
+      },
+    });
+    expect(fanned.matchedForks).toBe(1);
+    expect(fanned.results).toHaveLength(1);
+    const run = fanned.results[0] as SyncRunRecord;
+    expect(run.outcome, JSON.stringify(run)).toBe('green');
+    expect(run.targetVersion).toBe(`1.2.0+${next}`);
+    expect(run.branch).toBe(`graft/sync-${next.slice(0, 12)}`);
+    expect(run.mergeRequestId).toBe('mr-123');
+    expect(run.mergeRequestUrl).toBe('https://kody.codes/@brandontroberts/my-tool?merge_request=mr-123');
+    expect(openedMrs).toHaveLength(1);
+    expect(openedMrs[0]).toMatchObject({
+      package_id: 'pkg-1',
+      branch: `graft/sync-${next.slice(0, 12)}`,
+      title: `chore(graft): sync @origin/my-tool to ${next.slice(0, 12)}`,
+    });
+    expect((await getSyncRun(storage, run.id))?.mergeRequestUrl).toBe('https://kody.codes/@brandontroberts/my-tool?merge_request=mr-123');
+
+    // 4. Synthetic smoke test (`synthetic: true`) exercises an up-to-date fork at origin_commit instead of skipping.
+    const smoke = await routeFollowPublishedEvent(
+      { ...followEvent, published_commit: fx.originCommit, synthetic: true },
+      {
+        storage,
+        listPackages: async () => ({
+          packages: [
+            {
+              package_id: 'pkg-1',
+              name: '@brandontroberts/my-tool',
+              listing_name: '@origin/my-tool',
+              origin_commit: fx.originCommit,
+              listing_ahead: false,
+            },
+          ],
+        }),
+        gitRemote: {
+          getGitRemote: async () => ({
+            remote: `${fx.server.baseUrl}/fork.git`,
+            git_extra_header: `Authorization: Bearer ${fx.forkToken}`,
+          }),
+        },
+      },
+    );
+    expect(smoke.skippedUpToDate).toEqual([]);
+    expect((smoke.results[0] as SyncRunRecord).outcome).toBe('green');
+  });
+
+  it('falls back to topic branch + Merge Request when fork default branch is protected (locked_at set), and respects openMergeRequest: false', async () => {
+    const fx = await setupCloudFixture();
+    const next = await fx.commitUpstream({ 'src/util.ts': 'export const VERSION = 2;\n' }, 'upstream v2');
+    const storage = createSqliteBucket();
+    await upsertForkPolicy(storage, { forkKodyId: '@brandontroberts/my-tool', mode: 'publish' });
+
+    let publishCalled = false;
+    const openedMrs: Array<{ package_id: string; branch: string; title: string }> = [];
+    const followEvent: FollowPublishedEvent = {
+      event: 'follow.published',
+      event_id: 'follow-locked-1',
+      target: { kind: 'package', name: '@origin/my-tool' },
+      previous_commit: fx.originCommit,
+      published_commit: next,
+      published_at: '2026-12-09T12:00:00.000Z',
+    };
+
+    const res = await routeFollowPublishedEvent(followEvent, {
+      storage,
+      listPackages: async () => ({
+        packages: [
+          {
+            package_id: 'pkg-locked',
+            name: '@brandontroberts/my-tool',
+            listing_name: '@origin/my-tool',
+            origin_commit: fx.originCommit,
+            listing_ahead: true,
+            locked_at: '2026-12-01T00:00:00.000Z',
+          },
+        ],
+      }),
+      gitRemote: {
+        getGitRemote: async () => ({
+          remote: `${fx.server.baseUrl}/fork.git`,
+          git_extra_header: `Authorization: Bearer ${fx.forkToken}`,
+        }),
+      },
+      publisher: {
+        async publish() {
+          publishCalled = true;
+          return { status: 'published' };
+        },
+      },
+      mergeRequestOpener: {
+        async open(input) {
+          openedMrs.push(input);
+          return { id: 'mr-protected-1', branch: input.branch, status: 'open' };
+        },
+      },
+    });
+
+    const run = res.results[0] as SyncRunRecord;
+    expect(run.outcome, JSON.stringify(run)).toBe('green');
+    expect(run.branch).toBe(`graft/sync-${next.slice(0, 12)}`);
+    expect(run.mergeRequestId).toBe('mr-protected-1');
+    expect(run.mergeRequestUrl).toBe('https://kody.codes/@brandontroberts/my-tool?merge_request=mr-protected-1');
+    expect(run.warnings.some((w) => w.includes('protected'))).toBe(true);
+    expect(publishCalled).toBe(false);
+    expect(openedMrs).toHaveLength(1);
+    // Protected main remained untouched while the sync branch received the merge commit.
+    expect(gitIn(fx.forkBare, 'show', 'refs/heads/main:src/util.ts')).toBe('export const VERSION = 1;\n');
+    expect(gitIn(fx.forkBare, 'show', `refs/heads/${run.branch}:src/util.ts`)).toBe('export const VERSION = 2;\n');
+
+    // Opting out of MR creation skips packageMergeRequestOpen.
+    await upsertForkPolicy(storage, {
+      forkKodyId: '@brandontroberts/my-tool',
+      mode: 'branch',
+      openMergeRequest: false,
+    });
+    const noMrRun = await syncForkInCloud(fx.makeEvent(next), {
+      gitRemote: {
+        getGitRemote: async () => ({
+          remote: `${fx.server.baseUrl}/fork.git`,
+          git_extra_header: `Authorization: Bearer ${fx.forkToken}`,
+        }),
+      },
+      storage,
+      mergeRequestOpener: {
+        async open(input) {
+          openedMrs.push(input);
+          return { id: 'mr-should-not-open', branch: input.branch, status: 'open' };
+        },
+      },
+    });
+    expect(noMrRun.outcome).toBe('green');
+    expect(noMrRun.mergeRequestId).toBeUndefined();
+    expect(openedMrs).toHaveLength(1);
+  });
+
+  it('handles failure paths loudly: missing packageList throws, MR open error warns without failing green push, and protected push refusal falls back to branch + MR', async () => {
+    const fx = await setupCloudFixture();
+    const next = await fx.commitUpstream({ 'src/util.ts': 'export const VERSION = 2;\n' }, 'upstream v2');
+    const storage = createSqliteBucket();
+
+    const followEvent: FollowPublishedEvent = {
+      event: 'follow.published',
+      event_id: 'follow-err-1',
+      target: { kind: 'package', name: '@origin/my-tool' },
+      previous_commit: fx.originCommit,
+      published_commit: next,
+      published_at: '2026-12-09T12:00:00.000Z',
+    };
+    await expect(routeFollowPublishedEvent(followEvent, { storage })).rejects.toThrow(/packageList/);
+
+    // Non-package follow target (plain repo) returns 0 matched forks cleanly.
+    const repoFollow = await routeFollowPublishedEvent({ ...followEvent, target: { kind: 'repo', name: '@origin/my-repo' } }, { storage });
+    expect(repoFollow.matchedForks).toBe(0);
+
+    // MR open error warns without failing the green branch push.
+    const mrWarnRun = await syncForkInCloud(fx.makeEvent(next), {
+      gitRemote: {
+        getGitRemote: async () => ({
+          remote: `${fx.server.baseUrl}/fork.git`,
+          git_extra_header: `Authorization: Bearer ${fx.forkToken}`,
+        }),
+      },
+      storage,
+      mergeRequestOpener: {
+        async open() {
+          throw new Error('A merge request is already open for this branch.');
+        },
+      },
+    });
+    expect(mrWarnRun.outcome).toBe('green');
+    expect(mrWarnRun.mergeRequestId).toBeUndefined();
+    expect(mrWarnRun.warnings.some((w) => w.includes('already open'))).toBe(true);
+
+    // Runtime protected-branch push refusal (when `fork.locked` was not known upfront) falls back to topic branch + MR.
+    await upsertForkPolicy(storage, { forkKodyId: '@brandontroberts/my-tool', mode: 'push' });
+    const openedMrs: string[] = [];
+    const baseFetch = globalThis.fetch.bind(globalThis);
+    const refusingFetch: typeof fetch = async (url, init) => {
+      if (String(url).endsWith('/fork.git/git-receive-pack') && init?.body) {
+        const bytes = init.body instanceof Uint8Array ? init.body : new Uint8Array(init.body as ArrayBuffer);
+        const headText = new TextDecoder().decode(bytes.subarray(0, 200));
+        if (headText.includes('refs/heads/main')) {
+          return new Response('Default branch main is protected. Push a topic branch instead.', { status: 403 });
+        }
+      }
+      return baseFetch(url, init);
+    };
+    const fallbackRun = await syncForkInCloud(fx.makeEvent(next), {
+      gitRemote: {
+        getGitRemote: async () => ({
+          remote: `${fx.server.baseUrl}/fork.git`,
+          git_extra_header: `Authorization: Bearer ${fx.forkToken}`,
+        }),
+      },
+      storage,
+      fetch: refusingFetch,
+      mergeRequestOpener: {
+        async open(input) {
+          openedMrs.push(input.branch);
+          return { id: 'mr-fallback-1', branch: input.branch, status: 'open' };
+        },
+      },
+    });
+    expect(fallbackRun.outcome, JSON.stringify(fallbackRun)).toBe('green');
+    expect(fallbackRun.branch).toBe(`graft/sync-${next.slice(0, 12)}`);
+    expect(fallbackRun.mergeRequestId).toBe('mr-fallback-1');
+    expect(fallbackRun.warnings.some((w) => w.includes('protected'))).toBe(true);
+    expect(openedMrs).toEqual([`graft/sync-${next.slice(0, 12)}`]);
   });
 });

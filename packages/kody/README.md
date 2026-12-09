@@ -15,13 +15,16 @@ Set up Sync Fork (/@brandontroberts/sync-fork) in my Kody account so my forked
 Kody community packages stay in sync with upstream automatically in Kody Cloud.
 
 1. Fork `/@brandontroberts/sync-fork` into my org (`communityFork`), publish it,
-   and enable its `community.fork.upstream_updated` subscription (`enablementEnable`).
+   and enable its `follow.published` subscription (`enablementEnable`).
    No Execution Context is needed unless I later configure `testCommand` or `agentCommand`.
 2. List my forked community packages (`packageList`), diff each against its
    upstream listing, and ask me which ones to keep in sync and how (`branch`,
-   `push`, or `publish`, plus optional `allowZeroConflictPackageJson`, or
-   optional Execution Context `testCommand` / `agentCommand`).
+   `push`, or `publish`, plus optional `openMergeRequest`,
+   `allowZeroConflictPackageJson`, or optional Execution Context
+   `testCommand` / `agentCommand`).
 3. For each fork I pick:
+   - ensure my org has an active follow with `published` enabled on the upstream
+     listing (`followAdd` if missing or paused),
    - check any `leftover_origin_references` from `communityFork`, run the fork's
      tests first, and fix any remaining origin-scope references before baselining it,
    - scaffold `.grafts/upstream-sync/graft.md` via `graft add --mechanism fork --in-place`
@@ -30,21 +33,22 @@ Kody community packages stay in sync with upstream automatically in Kody Cloud.
      another user's `@scope/` in `graft.md`),
    - verify `graft sync` and the fork's tests pass, commit, push, publish, and save
      its policy via `setPolicy`.
-4. Smoke-test one onboarded fork via `packageSubscriptionDispatch` and confirm
-   `getRun()` shows `outcome: "green"`, `warnings: []`, and a populated `reportMd`,
-   running directly in Kody Cloud.
+4. Smoke-test one onboarded fork via `packageSubscriptionDispatch` (with a
+   `follow.published` payload targeting its upstream listing at `origin_commit`)
+   and confirm `getRun()` shows `outcome: "green"`, `warnings: []`, and a
+   populated `reportMd`, running directly in Kody Cloud.
 5. Summarize what was set up and how conflicts will be handled.
 ````
 
 ## How it works
 
 1. Each forked Kody package you want managed commits `.grafts/upstream-sync/graft.md` (with **Why**, **Invariants**, **Where to look**, **Anchors**, **History**) and `.grafts/upstream-sync/variants/fork.json` (`{ "ref": "@worktree", "base": "@verified" }`). Forks without `.grafts/` are safely skipped (`skipped-no-graft`).
-2. When an upstream listing republishes, Kody delivers `community.fork.upstream_updated` to `./src/on-upstream-updated.ts` **in Kody Cloud** by default (no local machine required).
+2. When a followed upstream package publishes a new commit, Kody delivers `follow.published` to `./src/on-upstream-updated.ts` **in Kody Cloud** by default (no local machine required). The handler calls `packageList` to match every community fork of `target.name` in your org (skipping forks already at `published_commit`, except on `synthetic: true` smoke tests).
 3. **Cloud path (default):**
-   - Resolves your fork's scoped name via `packageGet` and mints a short-lived scoped write remote via `packageGetGitRemote`.
+   - Resolves your fork's scoped name and mints a short-lived scoped write remote via `packageGetGitRemote`.
    - Fetches both your fork and the upstream public listing (`https://kody.codes/@<origin>/<leaf>.git`) in memory over Git Smart HTTP v1.
    - Evaluates Graft's repo-mode `fork` rules natively in `workerd` (fuzz-0 hunk anchors, boundary-line checks, binary/executable-mode changes, likely-upstreamed detection, and comment-preserving `GraftDocumentEditor` updates).
-   - **Green:** creates a two-parent merge commit (keeping upstream's `pinned_commit` in git history, using your Kody `git_author`), pushes according to policy (`branch` by default, or `push` / `publish`), stores `reportMd` in `packageStorage()`, and dispatches `@brandontroberts/sync-fork.completed` directly.
+   - **Green:** creates a two-parent merge commit (keeping upstream's `published_commit` in git history, using your Kody `git_author`), pushes according to policy (`branch` by default, or `push` / `publish`), opens a Kody Merge Request via `packageMergeRequestOpen` for topic branches (and automatically falls back to a topic branch + Merge Request when the fork's default branch is protected / `locked_at` is set), stores `reportMd` + `mergeRequestUrl` in `packageStorage()`, and dispatches `@brandontroberts/sync-fork.completed` directly.
    - **Conflicts (`needs-agent`):** performs a 3-way merge with conflict markers, updates `graft.md` to `status: conflicted`, pushes `graft/agent-<short-sha>`, saves `conflicts` + scoped diff (`reportMd`) in `packageStorage()`, and emits `@brandontroberts/sync-fork.completed`.
    - **Tooling errors:** fails loudly, records `outcome: "error"` in `packageStorage()`, and never pushes or publishes.
 4. **Optional Execution Context path (`testCommand`, `agentCommand`, or `execution: "context"`):**
@@ -69,7 +73,8 @@ kody context commands on
 
 | Field | Default | Meaning |
 |---|---|---|
-| `mode` | `'branch'` | `'branch'` pushes `graft/sync-<sha>`; `'push'` pushes to the default branch; `'publish'` pushes and calls `packagePublishExternalPush` (respecting `locked_at` approval URLs) |
+| `mode` | `'branch'` | `'branch'` pushes `graft/sync-<sha>` and opens a Kody Merge Request; `'push'` pushes to the default branch; `'publish'` pushes and calls `packagePublishExternalPush`. Forks with a protected default branch (`locked_at` set) automatically fall back to pushing `graft/sync-<sha>` + opening a Merge Request |
+| `openMergeRequest` | `true` | Open a Kody Merge Request via `packageMergeRequestOpen` after pushing a green `graft/sync-<sha>` branch |
 | `execution` | `'cloud'` | `'cloud'` runs natively in Kody Cloud (`workerd`); `'context'` delegates to an Execution Context via `./sync-on-context`. Automatically `'context'` when `testCommand` or `agentCommand` is set |
 | `executionContext` | unset | Optional named Execution Context for `./sync-on-context` delegation (defaults to `requires: ["fs"]`) |
 | `testCommand` | unset | Optional host shell command run on an Execution Context before pushing a green merge (e.g. `node --test test/*.test.ts`); failures abort the push and mark `needs-agent` |
@@ -93,15 +98,15 @@ changed before publishing.
 ## Exports
 
 - `setPolicy` / `getPolicy` / `listPolicies` / `deletePolicy` — manage per-fork sync policies in `packageStorage()`
-- `listRuns` / `getRun` — inspect recent sync runs, conflicts, `agentRan`, `approvalUrl`, and `.grafts/.report/sync.md` (`reportMd`)
+- `listRuns` / `getRun` — inspect recent sync runs, conflicts, `agentRan`, `approvalUrl`, `mergeRequestId`, `mergeRequestUrl`, and `.grafts/.report/sync.md` (`reportMd`)
 - `syncFork` — trigger a manual sync for a fork against a specific upstream commit SHA (runs in Kody Cloud by default)
-- `./on-upstream-updated` — Kody Cloud subscription handler for `community.fork.upstream_updated`
+- `./on-upstream-updated` — Kody Cloud subscription handler for `follow.published`
 - `./sync-on-context` — Execution Context workflow export scheduled automatically when a fork configures `testCommand`, `agentCommand`, or `execution: "context"`
 - `./emit-sync-completed` — Kody Cloud workflow export scheduled by Execution Context runs to dispatch `@brandontroberts/sync-fork.completed`
 
 ## Emitted events
 
-- `@brandontroberts/sync-fork.completed` — subscribe from any email/Discord/notifier package in your org to get alerts on green syncs, `needs-agent` conflicts, approval URLs, or errors. Dispatched directly in Kody Cloud (or via `./emit-sync-completed` after Execution Context runs).
+- `@brandontroberts/sync-fork.completed` — subscribe from any email/Discord/notifier package in your org to get alerts on green syncs, opened Merge Requests, `needs-agent` conflicts, approval URLs, or errors. Dispatched directly in Kody Cloud (or via `./emit-sync-completed` after Execution Context runs).
 
 ## Publishing from this repository
 
