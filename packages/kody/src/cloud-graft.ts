@@ -2,7 +2,7 @@
 // Operates strictly on an in-memory GitObjectStore — zero `node:*` imports, zero host commands.
 import { applyPatch, reversePatch, structuredPatch, type StructuredPatch, type StructuredPatchHunk } from 'diff';
 import semver from 'semver';
-import { GraftDocumentEditor, parseGraft, versionScheme, type ForkConfig, type ParsedGraft } from '@graftsync/spec';
+import { GraftDocumentEditor, parseGraft, versionScheme, type ForkConfig, type ParsedGraft } from './graft-spec.ts';
 import { decodeUtf8, GitObjectStore, isBinaryContent, walkCommitTree, type GitFileEntry } from './git-objects.ts';
 import { merge3 } from './merge3.ts';
 

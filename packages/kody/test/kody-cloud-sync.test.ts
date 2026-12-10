@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { syncForkInCloud } from '../src/cloud-sync.ts';
+import { GraftDocumentEditor, parseGraft } from '../src/graft-spec.ts';
 import { isFollowPublishedEvent, routeFollowPublishedEvent, routeUpstreamUpdatedEvent, type ContextWorkflowInput } from '../src/route.ts';
 import { ensureSchema, getForkPolicy, getSyncRun, saveSyncRun, upsertForkPolicy } from '../src/storage.ts';
 import type { CommunityForkUpstreamUpdatedEvent, FollowPublishedEvent, StorageBucket, SyncRunRecord } from '../src/types.ts';
@@ -1111,5 +1112,106 @@ describe('packages/kody workerd-native cloud sync (real Git Smart HTTP v1)', () 
     expect(fallbackRun.mergeRequestId).toBe('mr-fallback-1');
     expect(fallbackRun.warnings.some((w) => w.includes('protected'))).toBe(true);
     expect(openedMrs).toEqual([`graft/sync-${next.slice(0, 12)}`]);
+  });
+});
+
+describe('graft-spec (workerd-native parser & comment-preserving editor)', () => {
+  const BODY = '## Why\nw\n## Invariants\ni\n## Where to look\nl\n## Anchors\na\n## History\n- 2026-11-01: init\n';
+  const wrap = (fm: string, body = BODY) => `---\n${fm}\n---\n${body}`;
+
+  it('parses valid block and flow frontmatter and reports diagnostic errors on invalid input', () => {
+    const validFlow = wrap(`id: upstream-sync
+rootstock: { package: "@origin/pkg", verified: 0.0.0+aaaaaaa }
+mechanism: fork
+variants: [{ range: ">=0.0.0-0", module: ./variants/fork.json }]
+fork: { repo: ., upstream: https://kody.codes/@origin/pkg.git, track: main, install: none }`);
+    const ok = parseGraft(validFlow, { directoryName: 'upstream-sync' });
+    expect(ok.ok).toBe(true);
+    expect(ok.graft?.frontmatter.status).toBe('applied');
+    expect(ok.graft?.frontmatter.fork?.tag).toBe('v{version}');
+
+    // Missing frontmatter fails loudly.
+    expect(parseGraft('# no frontmatter').diagnostics.map((d) => d.code)).toContain('frontmatter/missing');
+
+    // Invalid YAML fails loudly.
+    expect(parseGraft(wrap('id: [unterminated')).diagnostics.map((d) => d.code)).toContain('frontmatter/yaml');
+
+    // Mismatched id, overlapping variants, duplicate module, missing sections, missing fork block.
+    const bad = wrap(
+      `id: wrong-id
+rootstock: { package: p, verified: 1.0.0 }
+mechanism: fork
+variants:
+  - range: ">=1.0.0"
+    module: ./v1.json
+  - range: ">=1.5.0"
+    module: ./v1.json`,
+      '## Why\nonly why\n',
+    );
+    const badRes = parseGraft(bad, { directoryName: 'upstream-sync' });
+    expect(badRes.ok).toBe(false);
+    const codes = badRes.diagnostics.map((d) => d.code);
+    expect(codes).toContain('frontmatter/id-mismatch');
+    expect(codes).toContain('variants/overlap');
+    expect(codes).toContain('variants/duplicate-module');
+    expect(codes).toContain('frontmatter/fork-missing');
+    expect(codes).toContain('body/missing-section');
+  });
+
+  it('preserves comments, inline comments, quote style, and block/flow layout when editing graft.md', () => {
+    // 1. Block mapping with comments and inline comments.
+    const blockDoc = wrap(`id: upstream-sync
+rootstock:
+  package: "@origin/pkg"
+  # keep block comment
+  verified: 0.0.0+aaaaaaa # inline verified comment
+mechanism: fork
+variants:
+  - range: ">=0.0.0-0"
+    module: ./variants/fork.json
+fork:
+  repo: .
+  upstream: https://kody.codes/@origin/pkg.git
+  install: none
+# keep status comment
+status: applied # inline status comment`);
+    const editedBlock = new GraftDocumentEditor(blockDoc)
+      .setVerified('0.1.0+bbbbbbb')
+      .setStatus('conflicted')
+      .appendHistory('conflicts on src/index.ts', '2026-12-10')
+      .toString();
+    expect(editedBlock).toContain('# keep block comment');
+    expect(editedBlock).toContain('verified: 0.1.0+bbbbbbb # inline verified comment');
+    expect(editedBlock).toContain('# keep status comment');
+    expect(editedBlock).toContain('status: conflicted # inline status comment');
+    expect(editedBlock).toContain('- 2026-12-10: conflicts on src/index.ts');
+    const reparsedBlock = parseGraft(editedBlock, { directoryName: 'upstream-sync' });
+    expect(reparsedBlock.ok).toBe(true);
+    expect(reparsedBlock.graft?.frontmatter.rootstock.verified).toBe('0.1.0+bbbbbbb');
+    expect(reparsedBlock.graft?.frontmatter.status).toBe('conflicted');
+
+    // 2. Flow mapping with quoted verified and omitted status (inserted cleanly).
+    const flowDoc = wrap(`id: upstream-sync
+# flow comment
+rootstock: { package: "@origin/pkg", verified: "0.0.0+aaaaaaa" }
+mechanism: fork
+variants: [{ range: ">=0.0.0-0", module: ./variants/fork.json }]
+fork: { repo: ., upstream: https://kody.codes/@origin/pkg.git, install: none }`);
+    const editedFlow = new GraftDocumentEditor(flowDoc)
+      .setVerified('0.2.0+ccccccc')
+      .setStatus('applied')
+      .appendHistory('synced cleanly', '2026-12-10')
+      .toString();
+    expect(editedFlow).toContain('# flow comment');
+    expect(editedFlow).toContain('verified: "0.2.0+ccccccc"');
+    expect(editedFlow).toContain('status: applied');
+    const reparsedFlow = parseGraft(editedFlow, { directoryName: 'upstream-sync' });
+    expect(reparsedFlow.ok).toBe(true);
+    expect(reparsedFlow.graft?.frontmatter.rootstock.verified).toBe('0.2.0+ccccccc');
+    expect(reparsedFlow.graft?.frontmatter.status).toBe('applied');
+
+    // 3. Failure paths throw loudly.
+    expect(() => new GraftDocumentEditor('not frontmatter')).toThrow(/no YAML frontmatter/);
+    expect(() => new GraftDocumentEditor(wrap('id: [bad'))).toThrow(/invalid frontmatter YAML/);
   });
 });

@@ -1,6 +1,6 @@
 import { kody, packageStorage } from 'kody:runtime';
 import { policyRequiresExecutionContext, syncForkInCloud } from './cloud-sync.ts';
-import { defaultPolicy, deleteForkPolicy, getForkPolicy, getSyncRun, listForkPolicies, listSyncRuns, upsertForkPolicy } from './storage.ts';
+import { defaultPolicy, deleteForkPolicy, getForkPolicy, listForkPolicies, upsertForkPolicy } from './storage.ts';
 import { syncForkFromUpstreamEvent } from './sync.ts';
 import type {
   CommunityForkUpstreamUpdatedEvent,
@@ -10,6 +10,8 @@ import type {
   SyncPushMode,
   SyncRunRecord,
 } from './types.ts';
+
+export { getRun, listRuns } from './runs.ts';
 
 export type {
   CommunityForkUpstreamUpdatedEvent,
@@ -75,16 +77,6 @@ export async function listPolicies(): Promise<ForkPolicy[]> {
 /** Remove the saved sync policy for one forked package (reverts it to the default `branch` cloud mode). */
 export async function deletePolicy(input: { forkKodyId: string }): Promise<{ deleted: boolean }> {
   return { deleted: await deleteForkPolicy(packageStorage(), input.forkKodyId) };
-}
-
-/** List recent Graft sync runs (optionally filtered to one fork). */
-export async function listRuns(input: { forkKodyId?: string; limit?: number } = {}): Promise<SyncRunRecord[]> {
-  return listSyncRuns(packageStorage(), input);
-}
-
-/** Fetch one Graft sync run record by id, including its `.grafts/.report/sync.md` markdown report. */
-export async function getRun(input: { id: string }): Promise<SyncRunRecord | undefined> {
-  return getSyncRun(packageStorage(), input.id);
 }
 
 /**

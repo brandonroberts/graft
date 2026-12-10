@@ -99,6 +99,7 @@ changed before publishing.
 
 - `setPolicy` / `getPolicy` / `listPolicies` / `deletePolicy` — manage per-fork sync policies in `packageStorage()`
 - `listRuns` / `getRun` — inspect recent sync runs, conflicts, `agentRan`, `approvalUrl`, `mergeRequestId`, `mergeRequestUrl`, and `.grafts/.report/sync.md` (`reportMd`)
+- `./runs` — lightweight entrypoint exporting only `listRuns` and `getRun` (plus run types) with zero sync-engine or third-party dependencies, recommended for downstream notifiers and dashboards
 - `syncFork` — trigger a manual sync for a fork against a specific upstream commit SHA (runs in Kody Cloud by default)
 - `./on-upstream-updated` — Kody Cloud subscription handler for `follow.published`
 - `./sync-on-context` — Execution Context workflow export scheduled automatically when a fork configures `testCommand`, `agentCommand`, or `execution: "context"`

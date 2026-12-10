@@ -709,15 +709,17 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
     expect(publishCalls).toEqual([{ package_id: 'pkg-uuid-1' }]);
   });
 
-  it('uses exact .ts relative import specifiers and zero node:* imports across src/', async () => {
+  it('uses exact .ts relative import specifiers, zero node:* imports, no yaml/spec CJS deps, and lightweight ./runs', async () => {
     const srcDir = path.resolve(HERE, '..', 'src');
     const srcFiles = [
       'index.ts',
+      'runs.ts',
       'on-upstream-updated.ts',
       'sync-on-context.ts',
       'route.ts',
       'cloud-sync.ts',
       'cloud-graft.ts',
+      'graft-spec.ts',
       'git-http.ts',
       'git-objects.ts',
       'merge3.ts',
@@ -738,6 +740,21 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         expect(existsSync(target), `${file} imports "${spec}" which does not exist at ${target}`).toBe(true);
       }
     }
+
+    // Regression guard: `@graftsync/spec` pulls `yaml@2.x` whose Node CJS build throws
+    // `Dynamic require of "process" is not supported` on load in Kody Cloud (`workerd`).
+    const pkgJson = JSON.parse(await readFile(path.resolve(HERE, '..', 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>;
+      exports?: Record<string, string>;
+    };
+    expect(pkgJson.dependencies?.['@graftsync/spec']).toBeUndefined();
+    expect(pkgJson.dependencies?.yaml).toBeUndefined();
+    expect(pkgJson.exports?.['./runs']).toBe('./src/runs.ts');
+
+    // `./runs` must stay lightweight (only `kody:runtime`, `./storage.ts`, and `./types.ts`).
+    const runsSrc = await readFile(path.join(srcDir, 'runs.ts'), 'utf8');
+    const runsSpecs = [...new Set([...runsSrc.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)].map((m) => m[1]))];
+    expect(runsSpecs.sort()).toEqual(['./storage.ts', './types.ts', 'kody:runtime']);
   });
 
   it('dispatches completion events directly on cloud (including mergeRequestId/Url) and falls back to cloud workflow on Execution Context', async () => {

@@ -12,10 +12,11 @@ Guidance for coding agents working with `@brandontroberts/sync-fork`.
 
 ## Rules
 
-- **No `node:*` imports in `src/`.** Kody bundles `src/` for `workerd`; cloud git/graft operations live in pure JS (`git-objects.ts`, `git-http.ts`, `merge3.ts`, `cloud-graft.ts`, `cloud-sync.ts`, `merge-request.ts`) and host operations go through `CommandRunner` (`kody.command.run`).
+- **No `node:*` imports or Node-only CJS dependencies in `src/`.** Kody bundles `src/` for `workerd`; cloud git/graft operations live in pure JS (`git-objects.ts`, `git-http.ts`, `merge3.ts`, `graft-spec.ts`, `cloud-graft.ts`, `cloud-sync.ts`, `merge-request.ts`) using workerd-safe pure-ESM dependencies (`js-yaml`, `diff`, `pako`, `semver`), and host operations go through `CommandRunner` (`kody.command.run`). Never depend on `@graftsync/spec` or `yaml@2.x` here — Kody bundles `yaml@2`'s Node CJS build, which throws `Dynamic require of "process" is not supported` on load in `workerd`.
+- **Keep `./runs` (`src/runs.ts`) lightweight.** Downstream consumers (like notifiers) import `getRun` and `listRuns` from `./runs`; keep it free of sync-engine and npm imports.
 - **Use `.ts` extensions on relative imports in `src/`.** Kody resolves relative module specifiers verbatim against workspace files (`./storage.ts`, never `./storage.js`).
 - **Only published npm dependencies in `package.json`.** Because `packages/kody` is published via `git subtree split`, never use `workspace:*` in `packages/kody/package.json`.
-- **Keep `src/cloud-sync.ts`, `src/cloud-graft.ts`, `src/git-http.ts`, `src/merge-request.ts`, `src/route.ts`, `src/sync.ts`, `src/storage.ts`, and `src/completion-event.ts` pure/injectable** so Vitest can test them directly against real `git` (including real `git upload-pack` / `git receive-pack` HTTP), real `graft`, and real SQLite without Kody cloud.
+- **Keep `src/cloud-sync.ts`, `src/cloud-graft.ts`, `src/graft-spec.ts`, `src/git-http.ts`, `src/merge-request.ts`, `src/route.ts`, `src/sync.ts`, `src/storage.ts`, and `src/completion-event.ts` pure/injectable** so Vitest can test them directly against real `git` (including real `git upload-pack` / `git receive-pack` HTTP), real `graft`, and real SQLite without Kody cloud.
 - **No cross-scope `kody:` strings** anywhere in source or docs (Kody's publish check scans docs too).
 - **Never claim behavior was verified unless `testCommand` or the project's tests ran and passed.** Graft checks fit, not behavior.
 - **Fail loudly.** Missing commits, git errors, failed tests, or unschedulable host-command policies must never silently push, publish, or skip checks.

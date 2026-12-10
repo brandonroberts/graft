@@ -1,19 +1,20 @@
 {
   "name": "@brandontroberts/sync-fork",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Kody package: keep forked Kody community packages in sync with upstream using Graft.",
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
+    "./runs": "./src/runs.ts",
     "./on-upstream-updated": "./src/on-upstream-updated.ts",
     "./sync-on-context": "./src/sync-on-context.ts",
     "./emit-sync-completed": "./src/emit-sync-completed.ts"
   },
   "dependencies": {
-    "@graftsync/spec": "^0.3.6",
     "diff": "^9.0.0",
+    "js-yaml": "^5.6.0",
     "pako": "^3.0.3",
     "semver": "^7.7.0"
   },
