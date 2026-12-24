@@ -87,12 +87,15 @@ runs:
     - name: Cache Blood packages
       uses: actions/cache@v6
       with:
-        path: .blood/pkgs
+        path: |
+          .blood/pkgs
+          ~/.cache/blood/pkgs
         key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
 
     - name: Fetch locked Blood packages
       shell: bash
       run: |
         if [ -f package.lock ]; then
-          "$HOME/.blood/bin/blood" pkg fetch --frozen
+          "$HOME/.blood/bin/blood" pkg fetch
+          git diff --exit-code package.lock
         fi
