@@ -1,5 +1,5 @@
 name: Setup Blood toolchain
-description: Install lld (Linux) and the pinned Blood compiler toolchain with SHA-256 verification and caching.
+description: Install lld (Linux) and the pinned Blood compiler toolchain with SHA-256 verification, caching, and frozen package fetch.
 inputs:
   version:
     description: Blood release version (without leading v)
@@ -20,7 +20,7 @@ runs:
 
     - name: Cache Blood toolchain
       id: blood-cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.blood/toolchains/v${{ inputs.version }}
@@ -85,7 +85,14 @@ runs:
         "$HOME/.blood/bin/blood" --version
 
     - name: Cache Blood packages
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: .blood/pkgs
         key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+
+    - name: Fetch locked Blood packages
+      shell: bash
+      run: |
+        if [ -f package.lock ]; then
+          "$HOME/.blood/bin/blood" pkg fetch --frozen
+        fi
