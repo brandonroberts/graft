@@ -1,13 +1,58 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { runCommand } from '@graftsync/core';
 // @ts-expect-error -- plain .mjs module without type declarations
 import { renderAgentPrompt, renderStandaloneAgentPrompt } from '../../packages/action/src/sync-action.mjs';
 import { CLI_BIN, graftCommandString, SKILL_PATH } from './runner.js';
 import type { AgentRunnerConfig, ConflictMetrics, EvalCase, EvalResult, EvalWorkspace, RuleViolation } from './types.js';
+
+interface CommandResult {
+  passed: boolean;
+  exitCode: number | null;
+  output: string;
+  timedOut: boolean;
+  durationMs: number;
+}
+
+function runCommand(
+  command: string,
+  options: { cwd: string; env?: Record<string, string | undefined>; timeoutMs?: number; onOutput?: (chunk: string) => void },
+): Promise<CommandResult> {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const child = spawn(command, {
+      cwd: options.cwd,
+      env: { ...process.env, ...options.env },
+      shell: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    let timedOut = false;
+    const timer = options.timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGTERM');
+        }, options.timeoutMs)
+      : undefined;
+    const push = (d: Buffer | string) => {
+      const s = String(d);
+      output += s;
+      options.onOutput?.(s);
+    };
+    child.stdout.on('data', push);
+    child.stderr.on('data', push);
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      resolve({ passed: false, exitCode: null, output: `${output}\n${err.message}`, timedOut, durationMs: Date.now() - startedAt });
+    });
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      resolve({ passed: !timedOut && code === 0, exitCode: code, output, timedOut, durationMs: Date.now() - startedAt });
+    });
+  });
+}
 
 interface SyncReportGraft {
   id: string;
@@ -47,7 +92,7 @@ function gitIn(cwd: string, ...args: string[]): string {
 
 function runGraftCli(cwd: string, args: string[]): { code: number; stdout: string; stderr: string } {
   try {
-    const stdout = execFileSync(process.execPath, [CLI_BIN, ...args, '--root', cwd], {
+    const stdout = execFileSync(CLI_BIN, [...args, '--root', cwd], {
       cwd,
       encoding: 'utf8',
       stdio: 'pipe',

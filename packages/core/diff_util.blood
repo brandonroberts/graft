@@ -1,0 +1,532 @@
+namespace graft.core;
+
+// Scoped upstream diffs, hashed-chunk rename detection, distinctive content ranking,
+// and normalized repository keys for sibling discovery.
+
+@derive(Eq, Show)
+pub struct AnchorRegion {
+    pub name: str
+    pub old_start: Option<u64> = .None
+    pub old_end: Option<u64> = .None
+    pub new_start: Option<u64> = .None
+    pub new_end: Option<u64> = .None
+    pub symbols: Vec<str>
+}
+
+priv fn spans_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a0 <= b1 && b0 <= a1
+}
+
+priv fn sub_sat(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Compute unified diff hunks between `old_text` and `new_text` using `graft.patchfile.unified_diff_text`.
+pub fn compute_diff_hunks(file: str, new_file: str, old_text: str, new_text: str, context: u64) -> Vec<DiffHunk> {
+    let raw = graft.patchfile.unified_diff_text("a/${file}", "b/${new_file}", old_text, new_text, context)
+    let parsed = graft.patchfile.parse_patch_file(raw)
+    let out: Vec<DiffHunk> = Vec.new()
+    if parsed.len() == 0u64 { return out }
+    for h in parsed[0u64].hunks {
+        out.push(DiffHunk {
+            old_start: h.old_start,
+            old_lines: h.old_lines,
+            new_start: h.new_start,
+            new_lines: h.new_lines,
+            lines: h.lines.clone(),
+            anchors: Vec.new(),
+        })
+    }
+    out
+}
+
+/// Diff one target file and keep only hunks near or mentioning the given anchor regions.
+pub fn scope_file_diff(
+    file: str,
+    new_file: Option<str>,
+    old_text: Option<str>,
+    new_text: Option<str>,
+    regions: [AnchorRegion],
+    window: u64,
+    context: u64,
+) -> ScopedFileDiff {
+    let renamed_opt: Option<str> = match new_file {
+        .Some(nf) => if nf != file { .Some(nf.clone()) } else { .None },
+        .None => .None,
+    }
+    let old_none = match old_text { .None => true, .Some(_) => false }
+    let new_none = match new_text { .None => true, .Some(_) => false }
+    if old_none && new_none {
+        return ScopedFileDiff {
+            file: file.clone(),
+            new_file: renamed_opt,
+            status: "removed",
+            total_hunks: 0u64,
+            hunks: Vec.new(),
+            narrowed: false,
+        }
+    }
+    let old_s = match old_text { .Some(s) => s, .None => "" }
+    let new_s = match new_text { .Some(s) => s, .None => "" }
+    let status = if old_none {
+        "added"
+    } else if new_none {
+        "removed"
+    } else if old_s == new_s {
+        "unchanged"
+    } else {
+        "modified"
+    }
+    if status == "unchanged" {
+        return ScopedFileDiff {
+            file: file.clone(),
+            new_file: renamed_opt,
+            status,
+            total_hunks: 0u64,
+            hunks: Vec.new(),
+            narrowed: true,
+        }
+    }
+    let target_name = match renamed_opt { .Some(nf) => nf.clone(), .None => file.clone() }
+    let hunks = compute_diff_hunks(file.clone(), target_name, old_s, new_s, context)
+    let total = hunks.len()
+
+    let located = false
+    for r in regions {
+        let has_old = match r.old_start { .Some(_) => true, .None => false }
+        let has_new = match r.new_start { .Some(_) => true, .None => false }
+        if has_old || has_new || r.symbols.len() > 0u64 {
+            located = true
+            break
+        }
+    }
+    if !located || status != "modified" {
+        return ScopedFileDiff {
+            file: file.clone(),
+            new_file: renamed_opt,
+            status,
+            total_hunks: total,
+            hunks,
+            narrowed: false,
+        }
+    }
+
+    let kept: Vec<DiffHunk> = Vec.new()
+    for h in hunks {
+        let old_end = h.old_start + sub_sat(h.old_lines, 1u64)
+        let new_end = h.new_start + sub_sat(h.new_lines, 1u64)
+        let changed_lines: Vec<str> = Vec.new()
+        for l in h.lines {
+            if l.len() > 0u64 && (l.byte(0u64) == '+' || l.byte(0u64) == '-') {
+                changed_lines.push(l.clone())
+            }
+        }
+        let changed_str = join_strs(changed_lines.view_of(), "\n")
+        let anchors: Vec<str> = Vec.new()
+        for r in regions {
+            let near_old = match r.old_start {
+                .Some(rs) => {
+                    let re = match r.old_end { .Some(v) => v, .None => rs }
+                    spans_overlap(h.old_start, old_end, sub_sat(rs, window), re + window)
+                }
+                .None => false,
+            }
+            let near_new = match r.new_start {
+                .Some(rs) => {
+                    let re = match r.new_end { .Some(v) => v, .None => rs }
+                    spans_overlap(h.new_start, new_end, sub_sat(rs, window), re + window)
+                }
+                .None => false,
+            }
+            let mentions = false
+            for sym in r.symbols {
+                if sym.len() > 0u64 && contains_str(changed_str.clone(), sym.clone()) {
+                    mentions = true
+                    break
+                }
+            }
+            if near_old || near_new || mentions {
+                anchors.push(r.name.clone())
+            }
+        }
+        if anchors.len() > 0u64 {
+            kept.push(DiffHunk {
+                old_start: h.old_start,
+                old_lines: h.old_lines,
+                new_start: h.new_start,
+                new_lines: h.new_lines,
+                lines: h.lines.clone(),
+                anchors,
+            })
+        }
+    }
+    ScopedFileDiff {
+        file: file.clone(),
+        new_file: renamed_opt,
+        status,
+        total_hunks: total,
+        hunks: kept,
+        narrowed: true,
+    }
+}
+
+/// Render scoped file diffs as a unified patch.
+pub fn render_patch(files: [ScopedFileDiff], from_label: str, to_label: str) -> str {
+    let out: Vec<str> = Vec.new()
+    for f in files {
+        let renamed = match f.new_file { .Some(nf) => nf != f.file, .None => false }
+        if f.status == "unchanged" && !renamed { continue }
+        let b_name = match f.new_file { .Some(nf) => nf.clone(), .None => f.file.clone() }
+        out.push("--- a/${f.file}\t(${from_label})")
+        out.push("+++ b/${b_name}\t(${to_label})")
+        if renamed {
+            out.push("# renamed: ${f.file} -> ${b_name}")
+        }
+        if f.status == "removed" && f.hunks.len() == 0u64 {
+            out.push("# target removed in ${to_label}")
+        }
+        if f.narrowed && f.hunks.len() < f.total_hunks {
+            out.push("# narrowed: showing ${f.hunks.len()} of ${f.total_hunks} hunks (those near anchors)")
+        }
+        for h in f.hunks {
+            let note = if h.anchors.len() > 0u64 { " anchors: ${join_strs(h.anchors.view_of(), ", ")}" } else { "" }
+            out.push("@@ -${h.old_start},${h.old_lines} +${h.new_start},${h.new_lines} @@${note}")
+            for l in h.lines {
+                out.push(l.clone())
+            }
+        }
+        match f.candidates {
+            .Some(cands) => {
+                if cands.len() > 0u64 {
+                    out.push("# candidate files in ${to_label} that contain the removed target's patched code (best match first):")
+                    for c in cands {
+                        out.push("#   ${c}")
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if out.len() == 0u64 { return "" }
+    "${join_strs(out.view_of(), "\n")}\n"
+}
+
+pub fn is_trivial_diff_hunk(file: str, h: DiffHunk) -> bool {
+    let ph = graft.patchfile.PatchHunk {
+        old_start: h.old_start,
+        old_lines: h.old_lines,
+        new_start: h.new_start,
+        new_lines: h.new_lines,
+        lines: h.lines.clone(),
+    }
+    graft.patchfile.is_trivial_version_hunk(file, ph)
+}
+
+// ---------------------------------------------------------------------------
+// Content-hashed bundler chunk rename detection
+// ---------------------------------------------------------------------------
+
+priv fn split_chunk_ext(base: str) -> Option<(str, str)> {
+    let exts = [".d.cts", ".d.mts", ".d.ts", ".cjs", ".mjs", ".cts", ".mts", ".tsx", ".jsx", ".js", ".ts", ".css"]
+    for ext in exts {
+        if ends_with_str(base.clone(), ext.clone()) && base.len() > ext.len() {
+            let stem = base[0u64..(base.len() - ext.len())].clone()
+            return .Some((stem, ext.clone()))
+        }
+    }
+    .None
+}
+
+priv fn looks_like_content_hash(s: str) -> bool {
+    if s.len() < 6u64 || s.len() > 32u64 { return false }
+    let has_digit = false
+    let has_lower = false
+    let has_upper = false
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' { has_digit = true }
+        else if c >= 'a' && c <= 'z' { has_lower = true }
+        else if c >= 'A' && c <= 'Z' { has_upper = true }
+        else if c == '_' || c == '-' {}
+        else { return false }
+        i += 1u64
+    }
+    has_digit || (has_lower && has_upper)
+}
+
+priv fn split_chunk_hash(stem: str) -> Option<(str, u8, str)> {
+    let i = stem.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = stem.byte(i)
+        if c == '.' || c == '-' {
+            if i == 0u64 { return .None }
+            let prefix = stem[0u64..i].clone()
+            let hash = stem[(i + 1u64)..stem.len()].clone()
+            if looks_like_content_hash(hash.clone()) {
+                return .Some((prefix, c, hash))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn is_hashed_chunk_rename(old_file: str, new_file: str) -> bool {
+    if old_file == new_file { return false }
+    if path_dirname(old_file.clone()) != path_dirname(new_file.clone()) { return false }
+    let old_e = match split_chunk_ext(path_basename(old_file)) { .Some(v) => v, .None => return false }
+    let new_e = match split_chunk_ext(path_basename(new_file)) { .Some(v) => v, .None => return false }
+    if old_e.1 != new_e.1 { return false }
+    let old_p = match split_chunk_hash(old_e.0) { .Some(v) => v, .None => return false }
+    let new_p = match split_chunk_hash(new_e.0) { .Some(v) => v, .None => return false }
+    old_p.0 == new_p.0 && old_p.1 == new_p.1 && old_p.2 != new_p.2
+}
+
+// ---------------------------------------------------------------------------
+// Distinctive text & candidate file ranking
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DistinctiveText {
+    pub lines: Vec<str>
+    pub identifiers: Vec<str>
+}
+
+priv fn is_js_keyword(id: str) -> bool {
+    let kws = [
+        "this", "that", "from", "with", "true", "false", "null", "undefined", "const", "function",
+        "return", "export", "import", "default", "async", "await", "else", "case", "break", "continue",
+        "throw", "catch", "finally", "typeof", "instanceof", "void", "delete", "while", "switch",
+        "class", "extends", "super", "static", "yield", "require", "module", "exports", "Object",
+        "Array", "String", "Number", "Boolean", "Promise", "prototype", "length", "push", "call",
+        "apply", "bind", "then", "value",
+    ]
+    for kw in kws {
+        if id == kw { return true }
+    }
+    false
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+pub fn distinctive_text(raw_lines: [str]) -> DistinctiveText {
+    let kept_lines: Vec<str> = Vec.new()
+    let idents: Vec<str> = Vec.new()
+    for raw in raw_lines {
+        let line = trim_ws(raw.clone())
+        let has_id3 = false
+        let i = 0u64
+        while i < line.len() {
+            if is_ident_start(line.byte(i)) {
+                let start = i
+                i += 1u64
+                while i < line.len() && is_ident_cont(line.byte(i)) { i += 1u64 }
+                let len = i - start
+                if len >= 3u64 { has_id3 = true }
+                if len >= 4u64 {
+                    let id = line[start..i].clone()
+                    if !is_js_keyword(id.clone()) && !vec_contains_str(idents.view_of(), id.clone()) {
+                        idents.push(id)
+                    }
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        if line.len() >= 8u64 && has_id3 && !vec_contains_str(kept_lines.view_of(), line.clone()) {
+            kept_lines.push(line)
+        }
+    }
+    // Sort kept_lines by length descending
+    let i = 1u64
+    while i < kept_lines.len() {
+        let key = kept_lines[i].clone()
+        let j = i
+        while j > 0u64 && kept_lines[j - 1u64].len() < key.len() {
+            kept_lines[j] = kept_lines[j - 1u64].clone()
+            j -= 1u64
+        }
+        kept_lines[j] = key
+        i += 1u64
+    }
+    DistinctiveText { lines: kept_lines, identifiers: idents }
+}
+
+priv fn is_candidate_ext(name: str, extra_ext: str) -> bool {
+    if ends_with_str(name.clone(), ".js") || ends_with_str(name.clone(), ".cjs") || ends_with_str(name.clone(), ".mjs") {
+        return true
+    }
+    if extra_ext.len() > 0u64 && ends_with_str(name, extra_ext) {
+        return true
+    }
+    false
+}
+
+@derive(Eq, Show)
+priv struct RankedFile {
+    file: str
+    lines: u64
+    ids: u64
+}
+
+pub fn rank_files_by_content(
+    dir: str,
+    wanted_lines: [str],
+    wanted_ids: [str],
+    extra_ext: str,
+    limit: u64,
+) -> Vec<str> needs { std.sys.Fs } {
+    if wanted_lines.len() == 0u64 && wanted_ids.len() == 0u64 {
+        return Vec.new()
+    }
+    let skip: Vec<str> = Vec.new()
+    skip.push("node_modules")
+    let all = walk_files_rel(dir.clone(), skip.view_of(), true)
+    let scored: Vec<RankedFile> = Vec.new()
+    for rel in all {
+        if !is_candidate_ext(rel.clone(), extra_ext.clone()) { continue }
+        let text = match read_text_opt(path_join(dir.clone(), rel.clone())) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if text.len() == 0u64 { continue }
+        let l_hits = 0u64
+        for wl in wanted_lines {
+            if wl.len() > 0u64 && contains_str(text.clone(), wl.clone()) {
+                l_hits += 1u64
+            }
+        }
+        let id_hits = 0u64
+        for wi in wanted_ids {
+            if wi.len() >= 4u64 && contains_str(text.clone(), wi.clone()) {
+                id_hits += 1u64
+            }
+        }
+        if l_hits > 0u64 || id_hits > 0u64 {
+            scored.push(RankedFile { file: rel.clone(), lines: l_hits, ids: id_hits })
+        }
+    }
+    // Sort by lines desc, ids desc, file asc
+    let i = 1u64
+    while i < scored.len() {
+        let key = scored[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = scored[j - 1u64].clone()
+            let swap = if prev.lines != key.lines {
+                prev.lines < key.lines
+            } else if prev.ids != key.ids {
+                prev.ids < key.ids
+            } else {
+                cmp_str(prev.file, key.file.clone()) > 0i64
+            }
+            if !swap { break }
+            scored[j] = prev
+            j -= 1u64
+        }
+        scored[j] = key
+        i += 1u64
+    }
+    let out: Vec<str> = Vec.new()
+    let max_n = if scored.len() < limit { scored.len() } else { limit }
+    let k = 0u64
+    while k < max_n {
+        out.push(scored[k].file.clone())
+        k += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Normalized repository key (shared across npm, Cargo, PyPI sibling detection)
+// ---------------------------------------------------------------------------
+
+/// Reduce a repository URL (`git+https://github.com/o/r.git`, `git@github.com:o/r`,
+/// `github:o/r`, `o/r`) to canonical lowercase `host/owner/repo`.
+pub fn repository_key(raw_opt: Option<str>) -> Option<str> {
+    let raw = match raw_opt {
+        .Some(s) => trim_ws(s),
+        .None => return .None,
+    }
+    if raw.len() == 0u64 { return .None }
+    let url = raw
+    if starts_with_str(url.clone(), "git+") {
+        url = url[4u64..url.len()].clone()
+    }
+    while ends_with_str(url.clone(), "/") {
+        url = url[0u64..(url.len() - 1u64)].clone()
+    }
+    if ends_with_str(url.clone(), ".git") {
+        url = url[0u64..(url.len() - 4u64)].clone()
+    }
+    while ends_with_str(url.clone(), "/") {
+        url = url[0u64..(url.len() - 1u64)].clone()
+    }
+    // Check shorthand `github:o/r`, `gitlab:o/r`, `bitbucket:o/r`, or `o/r`
+    if !contains_str(url.clone(), "://") && !contains_str(url.clone(), "@") {
+        let host = "github.com"
+        let rest = url.clone()
+        if starts_with_str(rest.clone(), "github:") {
+            host = "github.com"
+            rest = rest[7u64..rest.len()].clone()
+        } else if starts_with_str(rest.clone(), "gitlab:") {
+            host = "gitlab.com"
+            rest = rest[7u64..rest.len()].clone()
+        } else if starts_with_str(rest.clone(), "bitbucket:") {
+            host = "bitbucket.org"
+            rest = rest[10u64..rest.len()].clone()
+        }
+        let segs = split_by_byte(rest.clone(), '/')
+        if segs.len() == 2u64 && segs[0u64].len() > 0u64 && segs[1u64].len() > 0u64 && !contains_str(segs[0u64].clone(), ":") {
+            return .Some(to_lower_ascii("${host}/${segs[0u64]}/${segs[1u64]}"))
+        }
+    }
+    // Strip scheme `xxx://`
+    match index_of_str(url.clone(), "://", 0u64) {
+        .Some(pos) => { url = url[(pos + 3u64)..url.len()].clone() }
+        .None => {}
+    }
+    // Strip user@ prefix before first /
+    let slash_pos = match index_of_str(url.clone(), "/", 0u64) { .Some(p) => p, .None => url.len() }
+    match index_of_str(url.clone(), "@", 0u64) {
+        .Some(at) => {
+            if at < slash_pos {
+                url = url[(at + 1u64)..url.len()].clone()
+            }
+        }
+        .None => {}
+    }
+    // Convert SCP `host:owner/repo` -> `host/owner/repo` when colon is not followed by digit
+    let slash2 = match index_of_str(url.clone(), "/", 0u64) { .Some(p) => p, .None => url.len() }
+    match index_of_str(url.clone(), ":", 0u64) {
+        .Some(colon) => {
+            if colon < slash2 && colon + 1u64 < url.len() {
+                let next_c = url.byte(colon + 1u64)
+                if !(next_c >= '0' && next_c <= '9') {
+                    url = "${url[0u64..colon]}/${url[(colon + 1u64)..url.len()]}"
+                }
+            }
+        }
+        .None => {}
+    }
+    let lower = to_lower_ascii(url)
+    let parts = split_by_byte(lower.clone(), '/')
+    if parts.len() >= 4u64 {
+        let h = parts[0u64].clone()
+        if h == "github.com" || h == "gitlab.com" || h == "bitbucket.org" || h == "codeberg.org" {
+            let sub = parts[3u64].clone()
+            if sub == "tree" || sub == "blob" || sub == "src" {
+                return .Some("${parts[0u64]}/${parts[1u64]}/${parts[2u64]}")
+            }
+        }
+    }
+    .Some(lower)
+}

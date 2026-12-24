@@ -1,0 +1,1304 @@
+// Native Blood CLI for Graft (`graft`).
+// Implements all 14 subcommands with strict flag/positional validation, `--json` parity,
+// and deterministic exit codes: 0 (ok), 1 (needs agent / attention), 2 (tooling / usage error).
+namespace graft.cli;
+
+pub const EXIT_OK: u8 = 0u8;
+pub const EXIT_ATTENTION: u8 = 1u8;
+pub const EXIT_TOOLING: u8 = 2u8;
+
+// --- Stdio helpers -------------------------------------------------------------------------------
+
+priv fn out_write(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    let _ = try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => {} }
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    out_write("${s}\n")
+}
+
+priv fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn print_pretty_json(raw: str) needs { std.sys.Stdio } {
+    let pretty = try { graft.core.format_json_value(graft.core.parse_json_value(raw.clone())?, "  ") } catch { _ => raw }
+    out_write(pretty)
+}
+
+// --- Argument parser with strict option & positional validation ----------------------------------
+
+@derive(Eq, Show)
+priv struct OptSpec {
+    name: str
+    is_bool: bool
+    short: str // "" or single char
+}
+
+@derive(Eq, Show)
+priv struct ParsedArgs {
+    positionals: Vec<str>
+    str_opts: Map<str, str>
+    bool_opts: Map<str, bool>
+    help: bool
+    version_flag: bool
+}
+
+priv fn collect_argv() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(a)
+                i += 1u64
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn opt_spec_find_long(specs: [OptSpec], name: str) -> Option<OptSpec> {
+    for s in specs {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn opt_spec_find_short(specs: [OptSpec], ch: str) -> Option<OptSpec> {
+    for s in specs {
+        if s.short.len() > 0u64 && s.short == ch { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn parse_cmd_args(
+    tokens: [str],
+    specs: [OptSpec],
+    max_positionals: u64,
+) -> ParsedArgs fails { graft.core.GraftError } {
+    let positionals: Vec<str> = Vec.new()
+    let str_opts: Map<str, str> = Map.new()
+    let bool_opts: Map<str, bool> = Map.new()
+    let help = false
+    let version_flag = false
+    let after_dd = false
+    let i = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        i += 1u64
+        if after_dd {
+            positionals.push(tok)
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            continue
+        }
+        if graft.core.starts_with_str(tok.clone(), "--") {
+            let body = tok[2u64..tok.len()].clone()
+            let name = body.clone()
+            let eq_val: Option<str> = .None
+            match graft.core.index_of_str(body.clone(), "=", 0u64) {
+                .Some(eq) => {
+                    name = body[0u64..eq].clone()
+                    eq_val = .Some(body[(eq + 1u64)..body.len()].clone())
+                }
+                .None => {}
+            }
+            if name == "help" {
+                help = true
+                continue
+            }
+            if name == "version" {
+                match opt_spec_find_long(specs, "version") {
+                    .Some(sp) => {
+                        if !sp.is_bool {
+                            let val = match eq_val {
+                                .Some(v) => v,
+                                .None => {
+                                    if i >= tokens.len() {
+                                        fail graft.core.graft_error("cli/usage", "option \"--version\" requires a value (pass --help for usage)")
+                                    }
+                                    let v = tokens[i].clone()
+                                    i += 1u64
+                                    v
+                                }
+                            }
+                            let k = "version"
+                            str_opts.insert(move k, move val)
+                            continue
+                        }
+                    }
+                    .None => {}
+                }
+                version_flag = true
+                continue
+            }
+            if graft.core.starts_with_str(name.clone(), "no-") {
+                let pos_name = name[3u64..name.len()].clone()
+                match opt_spec_find_long(specs, pos_name.clone()) {
+                    .Some(sp) => {
+                        if sp.is_bool {
+                            let k = pos_name
+                            bool_opts.insert(move k, false)
+                            continue
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            match opt_spec_find_long(specs, name.clone()) {
+                .Some(sp) => {
+                    if sp.is_bool {
+                        let bval = match eq_val {
+                            .Some(v) => v != "false" && v != "0",
+                            .None => true,
+                        }
+                        let k = sp.name
+                        bool_opts.insert(move k, bval)
+                    } else {
+                        let val = match eq_val {
+                            .Some(v) => v,
+                            .None => {
+                                if i >= tokens.len() {
+                                    fail graft.core.graft_error("cli/usage", "option \"--${name}\" requires a value (pass --help for usage)")
+                                }
+                                let v = tokens[i].clone()
+                                i += 1u64
+                                v
+                            }
+                        }
+                        let k = sp.name
+                        str_opts.insert(move k, move val)
+                    }
+                }
+                .None => {
+                    fail graft.core.graft_error("cli/usage", "unknown option \"--${name}\" (pass --help for usage)")
+                }
+            }
+            continue
+        }
+        if graft.core.starts_with_str(tok.clone(), "-") && tok.len() > 1u64 {
+            let body = tok[1u64..tok.len()].clone()
+            let eq_val: Option<str> = .None
+            let flags = body.clone()
+            match graft.core.index_of_str(body.clone(), "=", 0u64) {
+                .Some(eq) => {
+                    flags = body[0u64..eq].clone()
+                    eq_val = .Some(body[(eq + 1u64)..body.len()].clone())
+                }
+                .None => {}
+            }
+            let j = 0u64
+            while j < flags.len() {
+                let ch = flags[j..(j + 1u64)].clone()
+                if ch == "h" {
+                    help = true
+                    j += 1u64
+                    continue
+                }
+                match opt_spec_find_short(specs, ch.clone()) {
+                    .Some(sp) => {
+                        if sp.is_bool {
+                            let k = sp.name
+                            bool_opts.insert(move k, true)
+                            j += 1u64
+                        } else {
+                            let val = match eq_val {
+                                .Some(v) => v,
+                                .None => {
+                                    if j + 1u64 < flags.len() {
+                                        flags[(j + 1u64)..flags.len()].clone()
+                                    } else {
+                                        if i >= tokens.len() {
+                                            fail graft.core.graft_error("cli/usage", "option \"-${ch}\" requires a value (pass --help for usage)")
+                                        }
+                                        let v = tokens[i].clone()
+                                        i += 1u64
+                                        v
+                                    }
+                                }
+                            }
+                            let k = sp.name
+                            str_opts.insert(move k, move val)
+                            break
+                        }
+                    }
+                    .None => {
+                        fail graft.core.graft_error("cli/usage", "unknown option \"-${ch}\" (pass --help for usage)")
+                    }
+                }
+            }
+            continue
+        }
+        positionals.push(tok)
+    }
+
+    if !help && !version_flag && positionals.len() > max_positionals {
+        let extras: Vec<str> = Vec.new()
+        let k = max_positionals
+        while k < positionals.len() {
+            extras.push("\"${positionals[k]}\"")
+            k += 1u64
+        }
+        let plural = if extras.len() > 1u64 { "s" } else { "" }
+        fail graft.core.graft_error(
+            "cli/usage",
+            "unexpected argument${plural}: ${graft.core.join_strs(extras.view_of(), ", ")} (pass --help for usage)",
+        )
+    }
+    ParsedArgs { positionals, str_opts, bool_opts, help, version_flag }
+}
+
+priv fn common_specs() -> Vec<OptSpec> {
+    let s: Vec<OptSpec> = Vec.new()
+    s.push(OptSpec { name: "root", is_bool: false, short: "" })
+    s.push(OptSpec { name: "json", is_bool: true, short: "" })
+    s
+}
+
+priv fn get_bool(p: ParsedArgs, name: str, default_val: bool) -> bool {
+    match p.bool_opts.lookup_str(name) {
+        .Some(b) => b,
+        .None => default_val,
+    }
+}
+
+priv fn get_str(p: ParsedArgs, name: str) -> Option<str> {
+    p.str_opts.lookup_str(name)
+}
+
+priv fn get_str_or(p: ParsedArgs, name: str, default_val: str) -> str {
+    match p.str_opts.lookup_str(name) {
+        .Some(v) => v,
+        .None => default_val.clone(),
+    }
+}
+
+priv fn open_project(root_opt: Option<str>) -> graft.core.Project needs { std.sys.Fs } fails { graft.core.GraftError } {
+    let resolved = match root_opt {
+        .Some(r) => graft.core.resolve_abs(r),
+        .None => {
+            let cwd = graft.core.get_cwd()
+            match graft.core.find_root(cwd.clone()) {
+                .Some(found) => found,
+                .None => cwd,
+            }
+        }
+    }
+    graft.core.project_open(resolved)?
+}
+
+priv fn pkg_label(pkg: str, eco_opt: Option<str>) -> str {
+    match eco_opt {
+        .Some(e) => if e.len() == 0u64 || e == "npm" { pkg.clone() } else { "${e}:${pkg}" },
+        .None => pkg.clone(),
+    }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str(s.clone())
+    let n = width - s.len()
+    let i = 0u64
+    while i < n {
+        out.push_byte(' ')
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn print_anchors(report: graft.core.AnchorReport) needs { std.sys.Stdio } {
+    let var_label = match report.variant { .Some(v) => v.module.clone(), .None => "(no variant)" }
+    out_line("${report.graft}: ${report.package}@${report.version} → ${var_label}")
+    for a in report.anchors {
+        let mark = if a.matched { "✓" } else { "✗" }
+        let where_s = match a.location { .Some(loc) => ":${loc.line}", .None => "" }
+        let desc_s = match a.description { .Some(d) => " — ${d}", .None => "" }
+        let err_s = match a.error { .Some(e) => " (${e})", .None => "" }
+        out_line("  ${mark} ${a.name} ${a.file}${where_s}${desc_s}${err_s}")
+    }
+    for e in report.errors { out_line("  ✗ ${e}") }
+    match report.upstreamed {
+        .Some(up) => {
+            out_line("  ⇡ likely upstreamed: ${report.package}@${report.version} already contains this graft's change; confirm and set status: upstreamed")
+            for ev in up.evidence { out_line("    ${ev}") }
+        }
+        .None => {}
+    }
+    match report.warnings {
+        .Some(ws) => { for w in ws { out_line("  ! ${w}") } }
+        .None => {}
+    }
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in graft.core.split_str(raw, ",") {
+        let t = graft.core.trim_str(part)
+        if t.len() > 0u64 { out.push(t) }
+    }
+    out
+}
+
+priv fn read_bundled_skill() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { graft.core.GraftError } {
+    let cands: Vec<str> = Vec.new()
+    match std.sys.Env.var("GRAFT_SKILL_PATH") {
+        .Some(p) => { if p.len() > 0u64 { cands.push(p) } }
+        .None => {}
+    }
+    let self_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { _ => .None }
+    match self_opt {
+        .Some(sp) => {
+            let self_dir = graft.core.path_dirname(sp)
+            cands.push(graft.core.path_join(self_dir.clone(), "SKILL.md"))
+            let parent = graft.core.path_dirname(self_dir)
+            cands.push(graft.core.path_join(parent.clone(), "SKILL.md"))
+            cands.push(graft.core.path_join(graft.core.path_join(graft.core.path_join(parent, "packages"), "skill"), "SKILL.md"))
+        }
+        .None => {}
+    }
+    let cwd = graft.core.get_cwd()
+    cands.push(graft.core.path_join(graft.core.path_join(graft.core.path_join(cwd, "packages"), "skill"), "SKILL.md"))
+    for p in cands {
+        match graft.core.read_text_opt(p.clone()) {
+            .Some(t) => return t,
+            .None => {}
+        }
+    }
+    fail graft.core.graft_error("skill/not-found", "bundled graft-sync SKILL.md not found alongside the graft binary")
+}
+
+// --- JSON response wrapper structs ---------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct InitOutput {
+    created: Vec<str>
+    @std.Json(omit_empty: true)
+    agent: Option<graft.core.SetupAgentResult> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AddOutput {
+    created: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ShowOutput {
+    id: str
+    file: str
+    dir: str
+    frontmatter: graft.spec.GraftFrontmatter
+    sections: Map<str, Option<str>>
+    variants: Vec<graft.core.ResolvedVariant>
+    installed: Option<str>
+    @std.Json(rename: "selectedForInstalled")
+    selected_for_installed: Option<str>
+    diagnostics: Vec<graft.spec.Diagnostic>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct VariantAddOutput {
+    variants: Vec<graft.spec.VariantRef>
+    narrowed: Vec<graft.core.NarrowedVariant>
+    @std.Json(omit_empty: true)
+    anchors: Option<graft.core.AnchorReport> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MarkOutput {
+    id: str
+    status: str
+    verified: str
+}
+
+// --- Usage text ----------------------------------------------------------------------------------
+
+priv fn print_main_help() needs { std.sys.Stdio } {
+    out_line("graft ${graft.core.core_version()} — Keep local modifications to upstream packages in sync")
+    out_line("")
+    out_line("Usage: graft <command> [options]")
+    out_line("")
+    out_line("Commands:")
+    out_line("  init          Create .grafts/ (and a starter graft with --package; agent setup with --agent)")
+    out_line("  add           Scaffold graft.md and a variant stub")
+    out_line("  capture       Turn your edit of the installed package into the graft's variant")
+    out_line("  show          A graft's intent, variants and the variant selected for the installed version")
+    out_line("  apply         Point the package manager at each graft's selected variant, reinstall, and re-check")
+    out_line("  preview       Apply a graft's selected variant to pristine upstream into an output folder")
+    out_line("  status        List grafts, rootstock versions, status, and anchor health")
+    out_line("  check         Check anchors against the installed or a specified upstream version")
+    out_line("  diff          Print the scoped upstream diff for a graft")
+    out_line("  sync          Re-verify grafts against an upstream version (deterministic first pass)")
+    out_line("  variant add   Register a variant file for a version range")
+    out_line("  mark          Set a graft's status/verified version, append History, or --delete a retired graft")
+    out_line("  outdated      Find newer upstream versions to sync against")
+    out_line("  replay        Replay a graft's static checks across published upstream versions")
+    out_line("")
+    out_line("Global options: --root <dir>, --json, --help, --version")
+}
+
+// --- Subcommand implementations ------------------------------------------------------------------
+
+priv fn default_graft_id(pkg: str) -> str {
+    let s = if graft.core.starts_with_str(pkg.clone(), "@") { pkg[1u64..pkg.len()].clone() } else { pkg.clone() }
+    let out = std.bytes.Bytes.new()
+    let prev_dash = false
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            out.push_byte(c)
+            prev_dash = false
+        } else if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    "${out.into_str_lossy()}-graft"
+}
+
+priv fn cmd_init(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "agent", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "skills-dir", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "package", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "ecosystem", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "id", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "mechanism", is_bool: false, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 0u64)?
+    if p.help {
+        out_line("Usage: graft init [--root <dir>] [--json] [--agent] [--skills-dir <dirs>] [--package <pkg>] [--ecosystem <eco>] [--id <id>] [--mechanism <mech>]")
+        return EXIT_OK
+    }
+    let cwd = graft.core.get_cwd()
+    let root = match get_str(p.clone(), "root") { .Some(r) => graft.core.resolve_abs(r), .None => cwd.clone() }
+    let use_agent = get_bool(p.clone(), "agent", false)
+    let skills_dirs: Vec<str> = match get_str(p.clone(), "skills-dir") { .Some(s) => split_csv(s), .None => Vec.new() }
+    let agent_res: Option<graft.core.SetupAgentResult> = if use_agent {
+        let skill_txt = read_bundled_skill()?
+        .Some(graft.core.setup_agent(root.clone(), skill_txt, skills_dirs.view_of())?)
+    } else {
+        .None
+    }
+    let created = graft.core.init_project(root.clone())?
+    let pkg_opt = get_str(p.clone(), "package")
+    match pkg_opt.clone() {
+        .Some(pkg) => {
+            let project = open_project(.Some(root))?
+            let id = match get_str(p.clone(), "id") { .Some(i) => i, .None => default_graft_id(pkg.clone()) }
+            let eco = get_str_or(p.clone(), "ecosystem", "npm")
+            let mech = get_str_or(p.clone(), "mechanism", "patch")
+            let added = graft.core.add_graft(project, graft.core.AddGraftInput {
+                id,
+                package: pkg,
+                ecosystem: eco,
+                version: .None,
+                mechanism: mech,
+                targets: .None,
+                options: Map.new(),
+            })?
+            for f in added { created.push(f.clone()) }
+        }
+        .None => {}
+    }
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(InitOutput { created, agent: agent_res }))
+    } else {
+        for f in created { out_line("created ${graft.core.path_relative(cwd.clone(), f.clone())}") }
+        match agent_res {
+            .Some(ag) => {
+                for d in ag.skills_dirs {
+                    if d.reason != "requested" { out_line("skills    ${d.dir} (${d.reason})") }
+                }
+                for f in ag.files {
+                    let what = if f.action == "unchanged" { "up to date" } else { f.action.clone() }
+                    out_line("${pad_right(what, 10u64)} ${graft.core.path_relative(cwd.clone(), f.file.clone())}")
+                }
+                for n in ag.notes { out_line("note: ${n}") }
+            }
+            .None => {}
+        }
+        match pkg_opt { .None => out_line("next: graft add <id> --package <upstream>"), .Some(_) => {} }
+    }
+    EXIT_OK
+}
+
+priv fn cmd_add(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "package", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "ecosystem", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "version", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "mechanism", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "target", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "in-place", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "repo-mode", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "fork-repo", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "upstream", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "tag", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "track", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "dir", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "include", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "exclude", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "local-target", is_bool: false, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft add <id> --package <pkg> [--ecosystem <eco>] [--version <v>] [--mechanism <mech>] [--target <files>] [mechanism options]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let id = p.positionals[0u64].clone()
+    let pkg = match get_str(p.clone(), "package") {
+        .Some(v) => v,
+        .None => fail graft.core.graft_error("cli/usage", "missing required option --package (pass --help for usage)"),
+    }
+    let eco = get_str_or(p.clone(), "ecosystem", "npm")
+    let mech = get_str_or(p.clone(), "mechanism", "patch")
+    let targets: Option<Vec<str>> = match get_str(p.clone(), "target") {
+        .Some(s) => {
+            let xs = split_csv(s)
+            if xs.len() > 0u64 { .Some(xs) } else { .None }
+        }
+        .None => .None,
+    }
+
+    let opts: Map<str, str> = Map.new()
+    let used_invalid: Vec<str> = Vec.new()
+    let allowed_mechs: Vec<str> = Vec.new()
+
+    if get_bool(p.clone(), "in-place", false) {
+        let k = "inPlace"; let v = "true"; opts.insert(move k, move v)
+        if mech != "fork" { used_invalid.push("--in-place"); if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism fork") { allowed_mechs.push("--mechanism fork") } }
+    }
+    if get_bool(p.clone(), "repo-mode", false) {
+        let k = "repoMode"; let v = "true"; opts.insert(move k, move v)
+        if mech != "fork" { used_invalid.push("--repo-mode"); if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism fork") { allowed_mechs.push("--mechanism fork") } }
+    }
+    match get_str(p.clone(), "fork-repo") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "repo"; opts.insert(move k, move v)
+                if mech != "fork" { used_invalid.push("--fork-repo"); if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism fork") { allowed_mechs.push("--mechanism fork") } }
+            }
+        }
+        .None => {}
+    }
+    match get_str(p.clone(), "upstream") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "upstream"; opts.insert(move k, move v)
+                if mech != "fork" && mech != "watch" {
+                    used_invalid.push("--upstream")
+                    if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism fork") { allowed_mechs.push("--mechanism fork") }
+                    if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism watch") { allowed_mechs.push("--mechanism watch") }
+                }
+            }
+        }
+        .None => {}
+    }
+    match get_str(p.clone(), "tag") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "tag"; opts.insert(move k, move v)
+                if mech != "fork" && mech != "watch" {
+                    used_invalid.push("--tag")
+                    if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism fork") { allowed_mechs.push("--mechanism fork") }
+                    if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism watch") { allowed_mechs.push("--mechanism watch") }
+                }
+            }
+        }
+        .None => {}
+    }
+    match get_str(p.clone(), "track") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "track"; opts.insert(move k, move v)
+                if mech != "fork" && mech != "watch" {
+                    used_invalid.push("--track")
+                    if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism fork") { allowed_mechs.push("--mechanism fork") }
+                    if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism watch") { allowed_mechs.push("--mechanism watch") }
+                }
+            }
+        }
+        .None => {}
+    }
+    match get_str(p.clone(), "dir") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "dir"; opts.insert(move k, move v)
+                if mech != "watch" { used_invalid.push("--dir"); if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism watch") { allowed_mechs.push("--mechanism watch") } }
+            }
+        }
+        .None => {}
+    }
+    match get_str(p.clone(), "include") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "include"; opts.insert(move k, move v)
+                if mech != "watch" { used_invalid.push("--include"); if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism watch") { allowed_mechs.push("--mechanism watch") } }
+            }
+        }
+        .None => {}
+    }
+    match get_str(p.clone(), "exclude") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "exclude"; opts.insert(move k, move v)
+                if mech != "watch" { used_invalid.push("--exclude"); if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism watch") { allowed_mechs.push("--mechanism watch") } }
+            }
+        }
+        .None => {}
+    }
+    match get_str(p.clone(), "local-target") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let k = "localTargets"; opts.insert(move k, move v)
+                if mech != "watch" { used_invalid.push("--local-target"); if !graft.core.vec_contains_str(allowed_mechs.view_of(), "--mechanism watch") { allowed_mechs.push("--mechanism watch") } }
+            }
+        }
+        .None => {}
+    }
+
+    if used_invalid.len() > 0u64 {
+        let verb = if used_invalid.len() > 1u64 { "apply" } else { "applies" }
+        fail graft.core.graft_error("add/options", "${graft.core.join_strs(used_invalid.view_of(), ", ")} ${verb} only to ${graft.core.join_strs(allowed_mechs.view_of(), " or ")}")
+    }
+
+    let project = open_project(get_str(p.clone(), "root"))?
+    let files = graft.core.add_graft(project, graft.core.AddGraftInput {
+        id,
+        package: pkg,
+        ecosystem: eco,
+        version: get_str(p.clone(), "version"),
+        mechanism: mech,
+        targets,
+        options: opts,
+    })?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(AddOutput { created: files }))
+    } else {
+        let cwd = graft.core.get_cwd()
+        for f in files { out_line("created ${graft.core.path_relative(cwd.clone(), f.clone())}") }
+    }
+    EXIT_OK
+}
+
+priv fn cmd_status(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    let p = parse_cmd_args(tokens, specs.view_of(), 0u64)?
+    if p.help {
+        out_line("Usage: graft status [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let result = graft.core.project_status(project)?
+    let unhealthy = result.invalid.len() > 0u64
+    if !unhealthy {
+        for g in result.grafts {
+            let has_err = match g.error { .Some(_) => true, .None => false }
+            let bad_anchors = match g.anchors { .Some(a) => !a.ok, .None => false }
+            if has_err || bad_anchors { unhealthy = true; break }
+        }
+    }
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(result.clone()))
+    } else {
+        if result.grafts.len() == 0u64 && result.invalid.len() == 0u64 {
+            out_line("no grafts (run `graft add`)")
+        }
+        for g in result.grafts {
+            let health = match g.error {
+                .Some(e) => "✗ ${e}",
+                .None => match g.anchors {
+                    .None => match g.installed { .Some(_) => "—", .None => "not installed" },
+                    .Some(a) => if a.ok {
+                        "✓ anchors ok"
+                    } else {
+                        match a.upstreamed { .Some(_) => "✗ anchors miss (likely upstreamed)", .None => "✗ anchors miss" }
+                    },
+                },
+            }
+            let inst_s = match g.installed { .Some(v) => v.clone(), .None => "—" }
+            out_line("${g.id}  ${pkg_label(g.package.clone(), g.ecosystem.clone())}  verified ${g.verified}  installed ${inst_s}  ${g.status}  ${health}")
+            match g.anchors {
+                .Some(a) => { if !a.ok { print_anchors(a.clone()) } }
+                .None => {}
+            }
+        }
+        for inv in result.invalid {
+            out_line("${inv.id}  ✗ invalid")
+            for e in inv.errors { out_line("  - ${e}") }
+        }
+    }
+    if result.invalid.len() > 0u64 { EXIT_TOOLING } else if unhealthy { EXIT_ATTENTION } else { EXIT_OK }
+}
+
+priv fn cmd_check(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "version", is_bool: false, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft check [id] [--version <v>] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let loaded = graft.core.project_load_all(project.clone())?
+    let id_opt: Option<str> = if p.positionals.len() > 0u64 { .Some(p.positionals[0u64].clone()) } else { .None }
+    let ids: Vec<str> = Vec.new()
+    match id_opt.clone() {
+        .Some(id) => {
+            let is_inv = false
+            for inv in loaded.invalid { if inv.id == id { is_inv = true; break } }
+            if !is_inv { ids.push(id) }
+        }
+        .None => {
+            for g in loaded.grafts {
+                if g.frontmatter.status == "applied" || g.frontmatter.status == "conflicted" {
+                    ids.push(g.id.clone())
+                }
+            }
+        }
+    }
+    let reports: Vec<graft.core.AnchorReport> = Vec.new()
+    for inv in loaded.invalid {
+        let keep = match id_opt { .Some(id) => inv.id == id, .None => true }
+        if !keep { continue }
+        let errs: Vec<str> = Vec.new()
+        for d in inv.diagnostics { if d.severity == "error" { errs.push("invalid graft.md: ${d.message}") } }
+        reports.push(graft.core.AnchorReport { graft: inv.id.clone(), package: "?", version: "?", variant: .None, anchors: Vec.new(), errors: errs, warnings: .None, ok: false, upstreamed: .None })
+    }
+    let ver_opt = get_str(p.clone(), "version")
+    for id in ids {
+        reports.push(graft.core.check_anchors(project.clone(), id.clone(), ver_opt.clone())?)
+    }
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(reports.clone()))
+    } else {
+        for r in reports { print_anchors(r.clone()) }
+    }
+    let all_ok = true
+    for r in reports { if !r.ok { all_ok = false; break } }
+    if all_ok { EXIT_OK } else { EXIT_ATTENTION }
+}
+
+priv fn cmd_apply(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "install", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "installed", is_bool: true, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft apply [id] [--no-install] [--installed] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let ids: Vec<str> = Vec.new()
+    if p.positionals.len() > 0u64 { ids.push(p.positionals[0u64].clone()) }
+    let as_json = get_bool(p.clone(), "json", false)
+    if get_bool(p.clone(), "installed", false) {
+        let res = graft.core.apply_installed(project.clone(), ids.view_of())?
+        if as_json {
+            print_pretty_json(std.json.encode(res.clone()))
+        } else {
+            for r in res.reports {
+                for c in r.copies {
+                    let where_s = if c.primary { "" } else { " (nested: ${graft.core.path_relative(project.root.clone(), c.dir.clone())})" }
+                    if c.action == "patched" || c.action == "already-patched" {
+                        let verb = if c.action == "patched" { "patched" } else { "already patched" }
+                        out_line("graft: ${verb} ${r.package}@${c.version} with ${r.graft}${where_s}")
+                    }
+                }
+                for w in r.warnings { out_line("graft: warning: ${w}") }
+                for e in r.errors { err_line("graft: error: ${e}") }
+            }
+            if !res.ok {
+                err_line("graft: one or more grafts could not be applied; failing the install so the package is never left silently unmodified")
+            }
+        }
+        return if res.ok { EXIT_OK } else { EXIT_ATTENTION }
+    }
+    let do_install = get_bool(p, "install", true)
+    let res = graft.core.apply_to_project(project, ids.view_of(), do_install)?
+    if as_json {
+        print_pretty_json(std.json.encode(res.clone()))
+    } else {
+        for c in res.configured { out_line("configured ${c.id}: ${c.package}@${c.version} → ${c.variant}") }
+        match res.install_command { .Some(cmd) => out_line("ran ${cmd}"), .None => {} }
+        for a in res.anchors { print_anchors(a.clone()) }
+        for e in res.errors { out_line("✗ ${e.id}: ${e.error}") }
+    }
+    if res.errors.len() > 0u64 { return EXIT_TOOLING }
+    let all_ok = true
+    for a in res.anchors { if !a.ok { all_ok = false; break } }
+    if all_ok { EXIT_OK } else { EXIT_ATTENTION }
+}
+
+priv fn cmd_diff(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    let p = parse_cmd_args(tokens, specs.view_of(), 3u64)?
+    if p.help {
+        out_line("Usage: graft diff <id> [from] [to] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let id = p.positionals[0u64].clone()
+    let from_opt: Option<str> = if p.positionals.len() > 1u64 { .Some(p.positionals[1u64].clone()) } else { .None }
+    let to_opt: Option<str> = if p.positionals.len() > 2u64 { .Some(p.positionals[2u64].clone()) } else { .None }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let result = graft.core.scope_diff(project, id, from_opt, to_opt)?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(result))
+    } else if result.patch.len() > 0u64 {
+        out_write(result.patch)
+    } else {
+        out_line("no changes in target files between ${result.from} and ${result.to}")
+    }
+    EXIT_OK
+}
+
+priv fn cmd_sync(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "version", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "package", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "ecosystem", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "id", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "install", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "probe-obsolete", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "dry-run", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "quiet", is_bool: true, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 0u64)?
+    if p.help {
+        out_line("Usage: graft sync [--version <v>] [--package <pkg>] [--ecosystem <eco>] [--id <ids>] [--install] [--probe-obsolete] [--dry-run] [--quiet] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let ids: Vec<str> = match get_str(p.clone(), "id") { .Some(s) => split_csv(s), .None => Vec.new() }
+    let report = graft.core.sync_project(project, graft.core.SyncOptions {
+        version: get_str(p.clone(), "version"),
+        package: get_str(p.clone(), "package"),
+        ecosystem: get_str(p.clone(), "ecosystem"),
+        ids,
+        install: get_bool(p.clone(), "install", false),
+        probe_obsolete: get_bool(p.clone(), "probe-obsolete", false),
+        dry_run: get_bool(p.clone(), "dry-run", false),
+        write_report: true,
+        quiet: get_bool(p.clone(), "quiet", false),
+    })?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(report.clone()))
+    } else {
+        let cwd = graft.core.get_cwd()
+        for g in report.grafts {
+            let tags = ""
+            match g.likely_upstreamed { .Some(b) => { if b { tags = "${tags} (likely upstreamed)" } }, .None => {} }
+            match g.likely_obsolete { .Some(b) => { if b { tags = "${tags} (likely obsolete)" } }, .None => {} }
+            if g.outcome == "green" {
+                match g.nearby_changes { .Some(_) => { tags = "${tags} (nearby upstream changes)" }, .None => {} }
+            }
+            let sym = if g.outcome == "green" { "✓" } else if g.outcome == "skipped" { "-" } else { "✗" }
+            let to_s = match g.to { .Some(v) => v.clone(), .None => "?" }
+            out_line("${sym} ${g.id}  ${g.from} → ${to_s}  ${g.outcome}${tags}")
+            match g.regenerated {
+                .Some(rg) => {
+                    let rb = match rg.rolled_back { .Some(b) => b, .None => false }
+                    let verb = if rb { "rolled back regenerated" } else { "regenerated" }
+                    out_line("    ${verb} variant ${rg.module} with `${rg.command}`")
+                }
+                .None => {}
+            }
+            match g.likely_obsolete {
+                .Some(b) => {
+                    if b {
+                        let pcmd = match g.probe { .Some(pr) => pr.command.clone(), .None => "probe" }
+                        out_line("    probe `${pcmd}` passed on pristine upstream; confirm and retire with `graft mark ${g.id} --status obsolete --history \"…\"`")
+                    }
+                }
+                .None => {}
+            }
+            if g.outcome == "green" {
+                match g.nearby_changes {
+                    .Some(nc) => {
+                        let dp_s = match nc.diff_path { .Some(dp) => " (${graft.core.path_relative(cwd.clone(), dp)})", .None => "" }
+                        out_line("    upstream changed ${nc.hunks} hunk(s) near anchors in ${graft.core.join_strs(nc.files.view_of(), ", ")}${dp_s}")
+                    }
+                    .None => {}
+                }
+            }
+            for r in g.reasons { out_line("    ${r}") }
+        }
+        match report.report_files {
+            .Some(rf) => out_line("report: ${graft.core.path_relative(cwd, rf.markdown)}"),
+            .None => {}
+        }
+    }
+    if report.exit_code == 2u64 { EXIT_TOOLING } else if report.exit_code == 1u64 { EXIT_ATTENTION } else { EXIT_OK }
+}
+
+priv fn cmd_outdated(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "tags", is_bool: false, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 0u64)?
+    if p.help {
+        out_line("Usage: graft outdated [--tags <tags>] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let tags: Vec<str> = match get_str(p.clone(), "tags") { .Some(s) => split_csv(s), .None => Vec.new() }
+    let entries = graft.core.outdated(project, tags.view_of())?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(entries))
+    } else {
+        for e in entries {
+            let cand_s = match e.candidate { .Some(c) => "→ ${c.version} (${c.tag})", .None => "up to date" }
+            out_line("${pkg_label(e.package.clone(), e.ecosystem.clone())}  verified ${e.verified}  ${cand_s}  [${graft.core.join_strs(e.grafts.view_of(), ", ")}]")
+        }
+    }
+    EXIT_OK
+}
+
+priv fn cmd_replay(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "range", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "prerelease", is_bool: true, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft replay <id> [--range <r>] [--prerelease] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let entries = graft.core.replay(project, p.positionals[0u64].clone(), get_str(p.clone(), "range"), get_bool(p.clone(), "prerelease", false))?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(entries))
+    } else {
+        let pass_count = 0u64
+        for e in entries {
+            if e.ok { pass_count += 1u64 }
+            let sym = if e.ok { "✓" } else { "✗" }
+            let v_s = match e.variant { .Some(v) => v.clone(), .None => "—" }
+            let tail = if e.ok { "" } else { e.summary.clone() }
+            out_line("${sym} ${pad_right(e.version.clone(), 12u64)} ${v_s}  ${tail}")
+        }
+        out_line("${pass_count}/${entries.len()} versions pass static checks")
+    }
+    EXIT_OK
+}
+
+priv fn cmd_show(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft show <id> [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let g = graft.core.project_get(project.clone(), p.positionals[0u64].clone(), false)?
+    let fm = g.frontmatter.clone()
+    let installed = graft.core.project_current_version(project, g.clone())?
+    let selected: Option<graft.core.ResolvedVariant> = match installed {
+        .Some(iv) => graft.core.project_select_variant(g.clone(), iv.clone()),
+        .None => .None,
+    }
+    let sections_map: Map<str, Option<str>> = Map.new()
+    let req_names = ["Why", "Invariants", "Where to look", "Anchors", "History"]
+    for name in req_names {
+        let val: Option<str> = match graft.spec.find_section(g.sections.view_of(), name.clone()) {
+            .Some(sec) => .Some(sec.content),
+            .None => .None,
+        }
+        let k = name.clone()
+        sections_map.insert(move k, move val)
+    }
+    let resolved_vars: Vec<graft.core.ResolvedVariant> = Vec.new()
+    for v in fm.variants {
+        resolved_vars.push(graft.core.project_resolve_variant(g.clone(), v.clone()))
+    }
+    let sel_mod: Option<str> = match selected { .Some(v) => .Some(v.module), .None => .None }
+    let out_val = ShowOutput {
+        id: g.id.clone(),
+        file: g.file.clone(),
+        dir: g.dir.clone(),
+        frontmatter: fm.clone(),
+        sections: sections_map,
+        variants: resolved_vars.clone(),
+        installed: installed.clone(),
+        selected_for_installed: sel_mod.clone(),
+        diagnostics: g.diagnostics.clone(),
+    }
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(out_val))
+    } else {
+        let inst_s = match installed { .Some(v) => v, .None => "—" }
+        let eco_opt: Option<str> = if fm.rootstock.ecosystem.len() > 0u64 { .Some(fm.rootstock.ecosystem.clone()) } else { .None }
+        out_line("${g.id}: ${pkg_label(fm.rootstock.package.clone(), eco_opt)} (verified ${fm.rootstock.verified}, installed ${inst_s}) · ${fm.mechanism} · ${fm.status}")
+        for v in resolved_vars {
+            let is_sel = match sel_mod { .Some(sm) => sm == v.module, .None => false }
+            let marker = if is_sel { "▶" } else { " " }
+            out_line("  ${marker} ${pad_right(v.range.clone(), 20u64)} ${v.module}")
+        }
+        for d in g.diagnostics { out_line("  ${d.severity}: ${d.message}") }
+        out_line("  intent: ${graft.core.path_relative(graft.core.get_cwd(), g.file)}")
+    }
+    EXIT_OK
+}
+
+priv fn cmd_preview(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "version", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "out", is_bool: false, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft preview <id> [--version <v>] [--out <dir>] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let id = p.positionals[0u64].clone()
+    let project = open_project(get_str(p.clone(), "root"))?
+    let out_dir = match get_str(p.clone(), "out") {
+        .Some(o) => graft.core.resolve_abs(o),
+        .None => graft.core.path_join(graft.core.path_join(project.report_dir.clone(), id.clone()), "applied"),
+    }
+    let result = graft.core.apply_graft(project, id, graft.core.ApplyOptions { version: get_str(p.clone(), "version"), out_dir: .Some(out_dir) })?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(result.clone()))
+    } else {
+        let cwd = graft.core.get_cwd()
+        let v_mod = match result.variant { .Some(v) => v.module.clone(), .None => "(no variant)" }
+        out_line("${result.graft}: ${v_mod} on ${result.version}")
+        for f in result.files {
+            let sym = match f.error { .Some(_) => "✗", .None => "✓" }
+            let out_s = match f.output_path { .Some(op) => " → ${graft.core.path_relative(cwd.clone(), op)}", .None => "" }
+            let err_s = match f.error { .Some(e) => " (${e})", .None => "" }
+            out_line("  ${sym} ${f.file}${out_s}${err_s}")
+        }
+        for e in result.errors { out_line("  ✗ ${e}") }
+    }
+    if result.ok { EXIT_OK } else { EXIT_ATTENTION }
+}
+
+priv fn cmd_variant(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { graft.core.GraftError } {
+    if tokens.len() == 0u64 || tokens[0u64] == "--help" || tokens[0u64] == "-h" {
+        out_line("Usage: graft variant add <id> --range <range> --module <path> [--verify-version <v>] [--no-narrow] [--note <text>] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if tokens[0u64] != "add" {
+        fail graft.core.graft_error("cli/usage", "unknown subcommand \"variant ${tokens[0u64]}\" (expected \"variant add\")")
+    }
+    let rest: Vec<str> = Vec.new()
+    let i = 1u64
+    while i < tokens.len() { rest.push(tokens[i].clone()); i += 1u64 }
+    let specs = common_specs()
+    specs.push(OptSpec { name: "range", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "module", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "verify-version", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "narrow", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "note", is_bool: false, short: "" })
+    let p = parse_cmd_args(rest.view_of(), specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft variant add <id> --range <range> --module <path> [--verify-version <v>] [--no-narrow] [--note <text>] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let range = match get_str(p.clone(), "range") {
+        .Some(r) => r,
+        .None => fail graft.core.graft_error("cli/usage", "missing required option --range (pass --help for usage)"),
+    }
+    let module_path = match get_str(p.clone(), "module") {
+        .Some(m) => m,
+        .None => fail graft.core.graft_error("cli/usage", "missing required option --module (pass --help for usage)"),
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let res = graft.core.record_variant(
+        project,
+        p.positionals[0u64].clone(),
+        graft.core.VariantInput { range: range.clone(), module: module_path.clone(), narrow: get_bool(p.clone(), "narrow", true) },
+        get_str(p.clone(), "verify-version"),
+        get_str(p.clone(), "note"),
+    )?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(VariantAddOutput { variants: res.graft.frontmatter.variants, narrowed: res.narrowed, anchors: res.anchors }))
+    } else {
+        out_line("recorded ${module_path} for \"${range}\"")
+        for n in res.narrowed { out_line("  narrowed ${n.module}: \"${n.from}\" → \"${n.to}\"") }
+        match res.anchors { .Some(a) => print_anchors(a), .None => {} }
+    }
+    EXIT_OK
+}
+
+priv fn cmd_capture(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "version", is_bool: false, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft capture <id> [--version <v>] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    let res = graft.core.capture_variant(project, p.positionals[0u64].clone(), get_str(p.clone(), "version"))?
+    if get_bool(p, "json", false) {
+        print_pretty_json(std.json.encode(res))
+    } else {
+        let fnames: Vec<str> = Vec.new()
+        for f in res.apply.files { fnames.push(f.file.clone()) }
+        if res.replaced_stub {
+            out_line("captured ${res.module} (${fnames.len()} file(s): ${graft.core.join_strs(fnames.view_of(), ", ")})")
+        } else {
+            let r_s = match res.range { .Some(r) => r, .None => "" }
+            out_line("captured ${res.module} as a new variant for \"${r_s}\" (${fnames.len()} file(s): ${graft.core.join_strs(fnames.view_of(), ", ")})")
+        }
+        out_line("next: graft apply (so installs apply it), then verify the Invariants with the project's tests")
+    }
+    EXIT_OK
+}
+
+priv fn cmd_mark(tokens: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { graft.core.GraftError } {
+    let specs = common_specs()
+    specs.push(OptSpec { name: "status", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "verified", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "history", is_bool: false, short: "" })
+    specs.push(OptSpec { name: "delete", is_bool: true, short: "" })
+    specs.push(OptSpec { name: "install", is_bool: true, short: "" })
+    let p = parse_cmd_args(tokens, specs.view_of(), 1u64)?
+    if p.help {
+        out_line("Usage: graft mark <id> [--status <applied|conflicted|upstreamed|obsolete>] [--verified <v>] [--history <text>] [--delete] [--no-install] [--root <dir>] [--json]")
+        return EXIT_OK
+    }
+    if p.positionals.len() == 0u64 {
+        fail graft.core.graft_error("cli/usage", "missing required argument <id> (pass --help for usage)")
+    }
+    let id = p.positionals[0u64].clone()
+    let status_opt = get_str(p.clone(), "status")
+    let verified_opt = get_str(p.clone(), "verified")
+    let history_opt = get_str(p.clone(), "history")
+    let as_json = get_bool(p.clone(), "json", false)
+
+    if get_bool(p.clone(), "delete", false) {
+        let has_vh = match verified_opt { .Some(_) => true, .None => false } || match history_opt { .Some(_) => true, .None => false }
+        if has_vh {
+            fail graft.core.graft_error("cli/usage", "--delete removes the graft directory, so --verified and --history cannot be used with it")
+        }
+        let project = open_project(get_str(p.clone(), "root"))?
+        let res = graft.core.delete_graft(project, id, status_opt, get_bool(p, "install", true))?
+        if as_json {
+            print_pretty_json(std.json.encode(res))
+        } else {
+            out_line("deleted ${res.id} (${res.status}): removed ${res.deleted}")
+            if res.files.len() > 0u64 { out_line("unwired: ${graft.core.join_strs(res.files.view_of(), ", ")}") }
+            match res.install_command {
+                .Some(cmd) => out_line("ran ${cmd}"),
+                .None => {
+                    if res.needs_reinstall {
+                        out_line("skipped reinstall (--no-install); reinstall to drop the graft from installed packages and lockfiles")
+                    }
+                }
+            }
+            for n in res.notes { out_line("note: ${n}") }
+        }
+        return EXIT_OK
+    }
+
+    let has_any = match status_opt { .Some(_) => true, .None => false }
+        || match verified_opt { .Some(_) => true, .None => false }
+        || match history_opt { .Some(_) => true, .None => false }
+    if !has_any {
+        fail graft.core.graft_error("cli/usage", "nothing to change: pass --status, --verified, --history and/or --delete")
+    }
+    let project = open_project(get_str(p.clone(), "root"))?
+    match verified_opt.clone() {
+        .Some(v) => {
+            let g_cur = graft.core.project_get(project.clone(), id.clone(), true)?
+            let _ = graft.core.resolve_version(project.clone(), g_cur, .Some(v))?
+        }
+        .None => {}
+    }
+    let g = graft.core.update_graft(project, id, graft.core.GraftUpdate {
+        status: status_opt,
+        verified: verified_opt,
+        history: history_opt,
+    })?
+    let out_val = MarkOutput { id: g.id.clone(), status: g.frontmatter.status.clone(), verified: g.frontmatter.rootstock.verified.clone() }
+    if as_json {
+        print_pretty_json(std.json.encode(out_val))
+    } else {
+        out_line("${out_val.id}: status ${out_val.status}, verified ${out_val.verified}")
+    }
+    EXIT_OK
+}
+
+// --- Entrypoint ----------------------------------------------------------------------------------
+
+pub fn run_cli(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if argv.len() == 0u64 {
+        print_main_help()
+        return EXIT_OK
+    }
+    let cmd = argv[0u64].clone()
+    if cmd == "--help" || cmd == "-h" {
+        print_main_help()
+        return EXIT_OK
+    }
+    if cmd == "--version" || cmd == "-V" {
+        let ver = match std.sys.Env.var("GRAFT_VERSION") {
+            .Some(v) => if v.len() > 0u64 { v } else { graft.core.core_version() },
+            .None => graft.core.core_version(),
+        }
+        out_line(ver)
+        return EXIT_OK
+    }
+    let rest: Vec<str> = Vec.new()
+    let i = 1u64
+    while i < argv.len() { rest.push(argv[i].clone()); i += 1u64 }
+
+    let res = try {
+        if cmd == "init" { return cmd_init(rest.view_of())? }
+        if cmd == "add" { return cmd_add(rest.view_of())? }
+        if cmd == "capture" { return cmd_capture(rest.view_of())? }
+        if cmd == "show" { return cmd_show(rest.view_of())? }
+        if cmd == "apply" { return cmd_apply(rest.view_of())? }
+        if cmd == "preview" { return cmd_preview(rest.view_of())? }
+        if cmd == "status" { return cmd_status(rest.view_of())? }
+        if cmd == "check" { return cmd_check(rest.view_of())? }
+        if cmd == "diff" { return cmd_diff(rest.view_of())? }
+        if cmd == "sync" { return cmd_sync(rest.view_of())? }
+        if cmd == "variant" { return cmd_variant(rest.view_of())? }
+        if cmd == "mark" { return cmd_mark(rest.view_of())? }
+        if cmd == "outdated" { return cmd_outdated(rest.view_of())? }
+        if cmd == "replay" { return cmd_replay(rest.view_of())? }
+        fail graft.core.graft_error("cli/usage", "unknown command \"${cmd}\" (pass --help for usage)")
+    } catch { e => {
+        err_line("graft: ${e.message}")
+        EXIT_TOOLING
+    } }
+    res
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let argv = collect_argv()
+    let code = run_cli(argv.view_of())
+    if code != 0u8 {
+        std.sys.Process.exit(code)
+    }
+}

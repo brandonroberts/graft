@@ -6,10 +6,11 @@
 // Reads the pristine published package (via Graft's upstream cache), converts every .js file
 // with convert.mjs, marks the package `"type": "module"`, and writes a git-style patch that
 // pnpm can apply through patchedDependencies.
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createTwoFilesPatch } from 'diff';
-import { NpmUpstreamSource } from '@graftsync/core';
+import pacote from 'pacote';
 import { convertFile, lazyEdges, requireEdges } from './convert.mjs';
 
 const [pkg, version, out] = process.argv.slice(2);
@@ -19,8 +20,11 @@ if (!pkg || !version || !out) {
 }
 
 const root = path.resolve(import.meta.dirname, '../..');
-const upstream = new NpmUpstreamSource({ root, cacheDir: path.join(root, '.grafts/.cache') });
-const dir = await upstream.resolve(pkg, version);
+const dir = path.join(root, '.grafts/.cache/npm', `${pkg.replaceAll('/', '+')}@${version}`);
+if (!existsSync(path.join(dir, 'package.json'))) {
+  await mkdir(dir, { recursive: true });
+  await pacote.extract(`${pkg}@${version}`, dir);
+}
 
 async function files(rel = '') {
   const out = [];

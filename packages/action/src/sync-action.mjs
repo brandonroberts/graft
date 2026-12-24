@@ -65,6 +65,8 @@ export function parseInputs(raw = {}) {
 /** Resolve the CLI command: explicit input, else the bundled CLI shipped alongside the action on `latest`, else `npx --no-install graft`. */
 export function resolveGraftCommand(options, deps = {}) {
   if (options.graftCommand) return options.graftCommand;
+  const nativeBin = deps.actionPath ? path.resolve(deps.actionPath, '../../dist/graft') : '';
+  if (nativeBin && existsSync(nativeBin)) return quote(nativeBin);
   const bundled = deps.actionPath ? path.resolve(deps.actionPath, '../../dist/bin.js') : '';
   if (bundled && existsSync(bundled)) return `node ${quote(bundled)}`;
   return 'npx --no-install graft';

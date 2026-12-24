@@ -1,0 +1,13 @@
+Workspace {
+    toolchain: "0.0.22"
+    members: [
+        "packages/spec"
+        "packages/patchfile"
+        "packages/wasm"
+        "packages/core"
+        "packages/cli"
+    ]
+    grants: [
+        Grant { via: ["git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

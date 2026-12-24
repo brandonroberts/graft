@@ -1,0 +1,480 @@
+namespace graft.core;
+
+pub const DEFAULT_UPGRADE_TIMEOUT_MINUTES: u64 = 30u64;
+
+/// Parsed `.grafts/config.json` backed by its raw JSON object so arbitrary nested ecosystem/mechanism
+/// keys remain accessible and validated strictly on use.
+@derive(Eq, Show)
+pub struct ProjectConfig {
+    pub raw: std.json.Value
+}
+
+pub fn empty_project_config() -> ProjectConfig {
+    ProjectConfig { raw: json_empty_object() }
+}
+
+pub fn load_project_config(root: str) -> ProjectConfig needs { std.sys.Fs } fails { GraftError } {
+    let cfg_path = path_join(path_join(root, ".grafts"), "config.json")
+    if !file_exists(cfg_path.clone()) {
+        return empty_project_config()
+    }
+    let text = read_text_or_err(cfg_path.clone())?
+    let val = try { parse_json_value(text)? } catch { e => {
+        fail graft_error("config/invalid", "invalid ${cfg_path}: ${e.message}")
+    } }
+    match val {
+        std.json.Value.Object { .. } => ProjectConfig { raw: val },
+        _ => fail graft_error("config/invalid", "invalid ${cfg_path}: top-level value must be a JSON object"),
+    }
+}
+
+pub fn config_ecosystem_obj(cfg: ProjectConfig, eco: str) -> Option<std.json.Value> {
+    let ecos = match json_obj_get(cfg.raw.clone(), "ecosystems") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    json_obj_get(ecos, eco)
+}
+
+pub fn config_mechanism_obj(cfg: ProjectConfig, mech: str) -> Option<std.json.Value> {
+    let mechs = match json_obj_get(cfg.raw.clone(), "mechanisms") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    json_obj_get(mechs, mech)
+}
+
+/// Resolve `ecosystems.npm.registryClient` (default `"npm"`). Fails loudly with `config/invalid`.
+pub fn npm_registry_client(cfg: ProjectConfig) -> str fails { GraftError } {
+    let npm_obj = match config_ecosystem_obj(cfg, "npm") {
+        .Some(v) => v,
+        .None => return "npm",
+    }
+    let raw = match json_obj_get(npm_obj, "registryClient") {
+        .Some(v) => v,
+        .None => return "npm",
+    }
+    match raw {
+        std.json.Value.Str { value } => {
+            if value == "npm" || value == "pnpm" || value == "bun" {
+                return value.clone()
+            }
+            fail graft_error("config/invalid", ".grafts/config.json: ecosystems.npm.registryClient must be one of npm, pnpm, bun (got \"${value}\")")
+        }
+        _ => fail graft_error("config/invalid", ".grafts/config.json: ecosystems.npm.registryClient must be one of npm, pnpm, bun"),
+    }
+}
+
+/// Merge top-level `upstream` and `ecosystems.npm.upstream` (`ecosystems.npm` wins).
+pub fn npm_upstream_specs(cfg: ProjectConfig) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    match json_obj_get(cfg.raw.clone(), "upstream") {
+        .Some(v) => {
+            match json_as_str_map(v) {
+                .Some(m) => {
+                    for pair in m.entries() {
+                        let k = pair.0.clone()
+                        let val = pair.1.clone()
+                        out.insert(move k, move val)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match config_ecosystem_obj(cfg, "npm") {
+        .Some(npm_obj) => {
+            match json_obj_get(npm_obj, "upstream") {
+                .Some(v) => {
+                    match json_as_str_map(v) {
+                        .Some(m) => {
+                            for pair in m.entries() {
+                                let k = pair.0.clone()
+                                let val = pair.1.clone()
+                                out.insert(move k, move val)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Merge `resolveFrom` and `ecosystems.npm.resolveFrom` (`ecosystems.npm` wins), resolved against `root`.
+pub fn npm_resolve_from(cfg: ProjectConfig, root: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    match json_obj_get(cfg.raw.clone(), "resolveFrom") {
+        .Some(v) => {
+            match json_as_str_map(v) {
+                .Some(m) => {
+                    for pair in m.entries() {
+                        let k = pair.0.clone()
+                        let val = path_resolve_from(root.clone(), pair.1.clone())
+                        out.insert(move k, move val)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match config_ecosystem_obj(cfg, "npm") {
+        .Some(npm_obj) => {
+            match json_obj_get(npm_obj, "resolveFrom") {
+                .Some(v) => {
+                    match json_as_str_map(v) {
+                        .Some(m) => {
+                            for pair in m.entries() {
+                                let k = pair.0.clone()
+                                let val = path_resolve_from(root.clone(), pair.1.clone())
+                                out.insert(move k, move val)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Read `mechanisms.patch.pinKeys` (default false); fails loudly with `config/invalid` on non-boolean.
+pub fn read_pin_keys(cfg: ProjectConfig) -> bool fails { GraftError } {
+    let patch_obj = match config_mechanism_obj(cfg, "patch") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let raw = match json_obj_get(patch_obj, "pinKeys") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    match raw {
+        std.json.Value.Bool { value } => value,
+        _ => fail graft_error("config/invalid", ".grafts/config.json: mechanisms.patch.pinKeys must be a boolean"),
+    }
+}
+
+/// Read configured patch applier for `ecosystem` (`mechanisms.patch.applier` string or per-ecosystem map).
+pub fn configured_patch_applier(cfg: ProjectConfig, ecosystem: str) -> Option<str> {
+    let patch_obj = match config_mechanism_obj(cfg, "patch") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let raw = match json_obj_get(patch_obj, "applier") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match raw {
+        std.json.Value.Str { value } => {
+            if ecosystem == "npm" { .Some(value.clone()) } else { .None }
+        }
+        std.json.Value.Object { .. } => {
+            match json_obj_get(raw, ecosystem) {
+                .Some(v) => json_as_str(v),
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn config_eco_str(cfg: ProjectConfig, eco: str, key: str) -> Option<str> {
+    let obj = match config_ecosystem_obj(cfg, eco) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match json_obj_get(obj, key) {
+        .Some(v) => json_as_str(v),
+        .None => .None,
+    }
+}
+
+/// Condition(s) checked after an upgrade command succeeds to detect unfinished work for an agent.
+@derive(Eq, Show)
+pub struct UpgradeNeedsAgentIf {
+    pub exists: Option<Vec<str>> = .None
+    pub output: Option<str> = .None
+    pub command: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct UpgradeSpec {
+    pub command: str
+    pub timeout_minutes: u64
+    pub needs_agent_if: Option<UpgradeNeedsAgentIf> = .None
+}
+
+priv fn parse_positive_minutes(v: std.json.Value, where_str: str) -> u64 fails { GraftError } {
+    match v {
+        std.json.Value.Number { value } => {
+            let s = "${value}"
+            match parse_u64_str(s.clone()) {
+                .Some(n) => {
+                    if n > 0u64 { return n }
+                }
+                .None => {
+                    // Handle simple decimal positive numbers (e.g. 0.5 -> round up to 1 minute)
+                    match index_of_str(s.clone(), ".", 0u64) {
+                        .Some(dot) => {
+                            let whole = parse_u64_str(s[0u64..dot].clone())
+                            match whole {
+                                .Some(w) => {
+                                    if w > 0u64 { return w }
+                                    return 1u64
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.timeoutMinutes must be a positive number of minutes")
+        }
+        _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.timeoutMinutes must be a positive number of minutes"),
+    }
+}
+
+priv fn parse_needs_agent_if(raw: std.json.Value, where_str: str, pkg: str, version: str) -> UpgradeNeedsAgentIf fails { GraftError } {
+    match raw {
+        std.json.Value.Object { .. } => {}
+        _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf must be an object with at least one of \"exists\", \"output\", or \"command\""),
+    }
+    let keys = json_obj_keys(raw.clone())
+    for k in keys {
+        if k != "exists" && k != "output" && k != "command" {
+            fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf has unknown key \"${k}\" (expected \"exists\", \"output\", or \"command\")")
+        }
+    }
+    let exists_opt: Option<Vec<str>> = .None
+    match json_obj_get(raw.clone(), "exists") {
+        .Some(ev) => {
+            let list: Vec<str> = Vec.new()
+            match ev {
+                std.json.Value.Str { value } => {
+                    if trim_ws(value.clone()).len() == 0u64 {
+                        fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.exists must be a non-empty glob string or array of glob strings")
+                    }
+                    list.push(value.clone())
+                }
+                std.json.Value.List { items } => {
+                    if items.len() == 0u64 {
+                        fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.exists must be a non-empty glob string or array of glob strings")
+                    }
+                    let i = 0u64
+                    while i < items.len() {
+                        match items[i] {
+                            std.json.Value.Str { value } => {
+                                if trim_ws(value.clone()).len() == 0u64 {
+                                    fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.exists must be a non-empty glob string or array of glob strings")
+                                }
+                                list.push(value.clone())
+                            }
+                            _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.exists must be a non-empty glob string or array of glob strings"),
+                        }
+                        i += 1u64
+                    }
+                }
+                _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.exists must be a non-empty glob string or array of glob strings"),
+            }
+            exists_opt = .Some(list)
+        }
+        .None => {}
+    }
+
+    let output_opt: Option<str> = .None
+    match json_obj_get(raw.clone(), "output") {
+        .Some(ov) => {
+            match ov {
+                std.json.Value.Str { value } => {
+                    if value.len() == 0u64 {
+                        fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.output must be a non-empty regular expression string")
+                    }
+                    // Validate regex pattern using pkg/regex
+                    let _ = try { regex.compile_pcre(value.clone())? } catch { e => {
+                        fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.output is not a valid regular expression: ${e}")
+                    } }
+                    output_opt = .Some(value.clone())
+                }
+                _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.output must be a non-empty regular expression string"),
+            }
+        }
+        .None => {}
+    }
+
+    let command_opt: Option<str> = .None
+    match json_obj_get(raw, "command") {
+        .Some(cv) => {
+            match cv {
+                std.json.Value.Str { value } => {
+                    if trim_ws(value.clone()).len() == 0u64 {
+                        fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.command must be a non-empty command string")
+                    }
+                    let filled = replace_all_str(replace_all_str(value.clone(), "{package}", pkg), "{version}", version)
+                    command_opt = .Some(filled)
+                }
+                _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf.command must be a non-empty command string"),
+            }
+        }
+        .None => {}
+    }
+
+    let has_any = match exists_opt { .Some(_) => true, .None => false }
+        || match output_opt { .Some(_) => true, .None => false }
+        || match command_opt { .Some(_) => true, .None => false }
+    if !has_any {
+        fail graft_error("config/invalid", ".grafts/config.json: ${where_str}.needsAgentIf must specify at least one of \"exists\", \"output\", or \"command\"")
+    }
+    UpgradeNeedsAgentIf { exists: exists_opt, output: output_opt, command: command_opt }
+}
+
+priv fn fill_upgrade(entry: std.json.Value, where_str: str, pkg: str, version: str) -> UpgradeSpec fails { GraftError } {
+    match entry {
+        std.json.Value.Str { value } => {
+            if !contains_str(value.clone(), "{version}") {
+                fail graft_error("config/invalid", ".grafts/config.json: ${where_str} must be a command containing {version}, or { \"command\": …, \"timeoutMinutes\": … }")
+            }
+            let cmd = replace_all_str(replace_all_str(value.clone(), "{package}", pkg), "{version}", version)
+            return UpgradeSpec { command: cmd, timeout_minutes: DEFAULT_UPGRADE_TIMEOUT_MINUTES, needs_agent_if: .None }
+        }
+        std.json.Value.Object { .. } => {
+            let tpl = match json_obj_get(entry.clone(), "command") {
+                .Some(std.json.Value.Str { value }) => value.clone(),
+                _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str} must be a command containing {version}, or { \"command\": …, \"timeoutMinutes\": … }"),
+            }
+            if !contains_str(tpl.clone(), "{version}") {
+                fail graft_error("config/invalid", ".grafts/config.json: ${where_str} must be a command containing {version}, or { \"command\": …, \"timeoutMinutes\": … }")
+            }
+            let timeout = match json_obj_get(entry.clone(), "timeoutMinutes") {
+                .Some(tv) => parse_positive_minutes(tv, where_str.clone())?,
+                .None => DEFAULT_UPGRADE_TIMEOUT_MINUTES,
+            }
+            let nai: Option<UpgradeNeedsAgentIf> = match json_obj_get(entry, "needsAgentIf") {
+                .Some(nv) => .Some(parse_needs_agent_if(nv, where_str, pkg.clone(), version.clone())?),
+                .None => .None,
+            }
+            let cmd = replace_all_str(replace_all_str(tpl, "{package}", pkg), "{version}", version)
+            return UpgradeSpec { command: cmd, timeout_minutes: timeout, needs_agent_if: nai }
+        }
+        _ => fail graft_error("config/invalid", ".grafts/config.json: ${where_str} must be a command containing {version}, or { \"command\": …, \"timeoutMinutes\": … }"),
+    }
+}
+
+/// Resolve the project's upgrade command for `pkg` in `ecosystem`.
+pub fn resolve_upgrade(cfg: ProjectConfig, ecosystem: str, pkg: str, version: str) -> Option<UpgradeSpec> fails { GraftError } {
+    match config_ecosystem_obj(cfg.clone(), ecosystem.clone()) {
+        .Some(eco_obj) => {
+            match json_obj_get(eco_obj, "upgrade") {
+                .Some(own) => {
+                    match own {
+                        std.json.Value.Object { .. } => {}
+                        _ => fail graft_error("config/invalid", ".grafts/config.json: ecosystems.${ecosystem}.upgrade must be an object of commands"),
+                    }
+                    match json_obj_get(own, pkg.clone()) {
+                        .Some(entry) => return .Some(fill_upgrade(entry, "ecosystems.${ecosystem}.upgrade[\"${pkg}\"]", pkg, version)?),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match json_obj_get(cfg.raw, "upgrade") {
+        .Some(top) => {
+            let scoped_key = "${ecosystem}:${pkg}"
+            match json_obj_get(top.clone(), scoped_key.clone()) {
+                .Some(entry) => return .Some(fill_upgrade(entry, "upgrade[\"${scoped_key}\"]", pkg, version)?),
+                .None => {}
+            }
+            match json_obj_get(top, pkg.clone()) {
+                .Some(entry) => return .Some(fill_upgrade(entry, "upgrade[\"${pkg}\"]", pkg, version)?),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct NeedsAgentCheckResult {
+    pub matched: bool
+    pub reasons: Vec<str>
+}
+
+/// Evaluate `needsAgentIf` checks after an upgrade command succeeds.
+pub fn check_upgrade_needs_agent(
+    root: str,
+    check: UpgradeNeedsAgentIf,
+    raw_output: str,
+) -> NeedsAgentCheckResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let reasons: Vec<str> = Vec.new()
+    match check.exists {
+        .Some(patterns) => {
+            let matched_paths: Vec<str> = Vec.new()
+            for pat in patterns {
+                let hits = glob_files_under(root.clone(), pat.clone())
+                for h in hits {
+                    if matched_paths.len() < 5u64 {
+                        matched_paths.push("`${h}`")
+                    }
+                }
+            }
+            if matched_paths.len() > 0u64 {
+                reasons.push("found ${join_strs(matched_paths.view_of(), ", ")}")
+            }
+        }
+        .None => {}
+    }
+    match check.output {
+        .Some(pat) => {
+            let plain = strip_ansi(raw_output)
+            let matcher = try { regex.compile_pcre(pat.clone())? } catch { e => {
+                fail graft_error("config/invalid", "invalid needsAgentIf.output regex: ${e}")
+            } }
+            let pb = std.bytes.of_str(plain)
+            let ok = try { matcher.try_is_match(pb.view_of())? } catch { _ => false }
+            if ok {
+                reasons.push("output matched /${pat}/")
+            }
+        }
+        .None => {}
+    }
+    match check.command {
+        .Some(cmd) => {
+            let empty_env: Vec<(str, str)> = Vec.new()
+            let r = run_shell(cmd.clone(), root, empty_env.view_of(), 60_000u64, 20_000u64)
+            let bad_exec = r.timed_out || match r.exit_code {
+                .Some(c) => c == 126i64 || c == 127i64,
+                .None => true,
+            }
+            if bad_exec {
+                let why = if r.timed_out { "timed out" } else {
+                    match r.exit_code { .Some(c) => "exit ${c}", .None => "failed to start" }
+                }
+                fail graft_error("install/failed", "upgrade needsAgentIf command `${cmd}` failed to run (${why}):\n${r.output}")
+            }
+            if r.passed {
+                let note = last_nonempty_lines(r.output, 1u64)
+                let clipped = if note.len() > 200u64 { note[0u64..200u64].clone() } else { note }
+                if clipped.len() > 0u64 {
+                    reasons.push("check `${cmd}` matched (${clipped})")
+                } else {
+                    reasons.push("check `${cmd}` matched")
+                }
+            }
+        }
+        .None => {}
+    }
+    NeedsAgentCheckResult { matched: reasons.len() > 0u64, reasons }
+}

@@ -1,0 +1,1394 @@
+// Deterministic sync loop: Phase 1 static checks (+ generator regeneration & rollback + nearby
+// upstream change check), Phase 2 transactional install (+ siblings + custom upgrade +
+// needsAgentIf + snapshot rollback + checkInstalled), Phase 2.5 without-variant obsolescence
+// probe, Phase 3 record / materialize, and JSON + Markdown sync report generation.
+namespace graft.core;
+
+pub const GENERATOR_EXIT_UPSTREAMED: i64 = 3i64;
+
+@derive(Eq, Show)
+pub struct SyncOptions {
+    pub version: Option<str> = .None
+    pub package: Option<str> = .None
+    pub ecosystem: Option<str> = .None
+    pub ids: Vec<str> = []
+    pub install: bool = false
+    pub probe_obsolete: bool = false
+    pub dry_run: bool = false
+    pub write_report: bool = true
+    pub quiet: bool = false
+}
+
+@derive(Eq, Show)
+priv struct RegenRollback {
+    graft_id: str
+    graft_file: str
+    original_graft_md: str
+    out_path: str
+    kept_dir: str
+    module_ref: str
+    version: str
+}
+
+@derive(Eq, Show)
+priv struct StagedEntry {
+    graft: Graft
+    result: SyncGraftResult
+    rollback: Option<RegenRollback>
+}
+
+priv fn package_label(g: Graft) -> str {
+    let eco = graft_ecosystem(g.clone())
+    let pkg = g.frontmatter.rootstock.package.clone()
+    if eco == "npm" { pkg } else { "${eco}:${pkg}" }
+}
+
+priv fn base_sync_result(g: Graft, version: Option<str>) -> SyncGraftResult {
+    let fm = g.frontmatter.clone()
+    let eco_out: Option<str> = if fm.rootstock.ecosystem.len() > 0u64 { .Some(fm.rootstock.ecosystem.clone()) } else { .None }
+    SyncGraftResult {
+        id: g.id.clone(),
+        package: fm.rootstock.package,
+        ecosystem: eco_out,
+        mechanism: .Some(fm.mechanism),
+        from: fm.rootstock.verified,
+        to: version.clone(),
+        outcome: "green",
+        reasons: Vec.new(),
+        variant: .None,
+        anchors: .None,
+        apply: .None,
+        materialized: .None,
+        diff_path: .None,
+        commits: .None,
+        updated: .None,
+        likely_upstreamed: .None,
+        likely_obsolete: .None,
+        probe: .None,
+        nearby_changes: .None,
+        regenerated: .None,
+        agent_start: .None,
+        recorded_in_result: .None,
+    }
+}
+
+priv fn mark_needs_agent(project: Project, g: Graft, mut result: SyncGraftResult) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    result.outcome = "needs-agent"
+    let has_start = match result.agent_start { .Some(_) => true, .None => false }
+    if !has_start {
+        match result.to {
+            .Some(to_v) => {
+                let prep = try { adapter_prepare_agent(project.clone(), g.clone(), to_v.clone())? } catch { e => {
+                    result.reasons.push("no starting point for the agent: ${e.message}")
+                    .None
+                } }
+                match prep {
+                    .Some(as_info) => { result.agent_start = .Some(as_info) }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let to_ver = match result.to { .Some(v) => v.clone(), .None => return }
+    let verified = g.frontmatter.rootstock.verified.clone()
+    if verified == to_ver { return }
+    let diff_res = try {
+        let diff = adapter_scope_diff(project.clone(), g.clone(), verified, to_ver)?
+        let dir = path_join(project.report_dir.clone(), g.id.clone())
+        make_dir_all(dir.clone())?
+        let dp = path_join(dir.clone(), "diff.patch")
+        match diff.commits {
+            .Some(cs) => { if cs.len() > 0u64 { result.commits = .Some(cs.clone()) } }
+            .None => {}
+        }
+        let patch_body = if diff.patch.len() > 0u64 { diff.patch.clone() } else { "# no differences in target files\n" }
+        write_text_atomic(dp.clone(), patch_body)?
+        let raw_json = std.json.encode(diff)
+        let json_str = try { format_json_value(parse_json_value(raw_json.clone())?, "  ") } catch { _ => raw_json }
+        write_text_atomic(path_join(dir, "diff.json"), json_str)?
+        result.diff_path = .Some(dp)
+        true
+    } catch { e => {
+        result.reasons.push("scoped diff unavailable: ${e.message}")
+        false
+    } }
+    let _ = diff_res
+}
+
+priv fn static_check(
+    project: Project,
+    g: Graft,
+    version: str,
+    mark: bool,
+) -> SyncGraftResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    let variantless = is_variantless_mechanism(mech)
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let result = base_sync_result(g.clone(), .Some(version.clone()))
+
+    let has_variant = if variantless {
+        result.variant = .None
+        true
+    } else {
+        match project_select_variant(g.clone(), version.clone()) {
+            .Some(v) => {
+                result.variant = .Some(v)
+                true
+            }
+            .None => {
+                result.variant = .None
+                result.reasons.push("no variant covers ${pkg}@${version}")
+                false
+            }
+        }
+    }
+
+    let anchors_ok = false
+    if has_variant {
+        let rep = adapter_check_anchors(project.clone(), g.clone(), version.clone())?
+        anchors_ok = rep.ok
+        if !rep.ok {
+            result.reasons.push("anchors: ${summarize_misses(rep.clone(), 10u64)}")
+        }
+        match rep.upstreamed {
+            .Some(up) => {
+                result.likely_upstreamed = .Some(true)
+                let new_reasons: Vec<str> = Vec.new()
+                new_reasons.push("upstream ${pkg}@${version} already contains this graft's change; confirm and set status: upstreamed (${join_strs(up.evidence.view_of(), "; ")})")
+                for r in result.reasons { new_reasons.push(r.clone()) }
+                result.reasons = new_reasons
+            }
+            .None => {}
+        }
+        result.anchors = .Some(rep)
+    }
+
+    if has_variant && anchors_ok {
+        let out_dir = path_join(path_join(project.report_dir.clone(), g.id.clone()), "applied")
+        let app = adapter_apply(project.clone(), g.clone(), ApplyOptions { version: .Some(version.clone()), out_dir: .Some(out_dir) })?
+        if !app.ok {
+            let errs = app.errors.clone()
+            for f in app.files {
+                match f.error { .Some(fe) => errs.push("${f.file}: ${fe}"), .None => {} }
+            }
+            result.reasons.push("apply: ${join_strs(errs.view_of(), "; ")}")
+        }
+        result.apply = .Some(app)
+    }
+
+    if result.reasons.len() > 0u64 {
+        result.outcome = "needs-agent"
+        if mark {
+            mark_needs_agent(project, g, mut result)
+        }
+    }
+    result
+}
+
+priv fn execute_regen_rollback(project: Project, rb: RegenRollback, installed: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let _ = try { write_text_atomic(rb.graft_file.clone(), rb.original_graft_md.clone())? } catch { _ => {} }
+    let kept = path_join(rb.kept_dir.clone(), path_basename(rb.out_path.clone()))
+    let _ = try {
+        make_dir_all(rb.kept_dir.clone())?
+        copy_file_atomic(rb.out_path.clone(), kept.clone())?
+    } catch { _ => {} }
+    remove_tree_quiet(rb.out_path.clone())
+    let note = "regenerated variant ${rb.module_ref} rolled back: graft.md restored, variant moved to ${path_relative(project.root.clone(), kept)} for review"
+    if installed {
+        let repoint = try {
+            let restored = project_get(project.clone(), rb.graft_id.clone(), false)?
+            let _ = adapter_before_install(project, restored, rb.version)?
+            "; package-manager configuration re-pointed at the previous variant (the installed tree still has the regenerated one)"
+        } catch { e => {
+            "; could not re-point the package manager at a previous variant: ${e.message}"
+        } }
+        note = "${note}${repoint}"
+    }
+    note
+}
+
+priv fn insert_suffix_before_ext(name: str, suffix: str) -> str {
+    match last_index_of_byte(name.clone(), '.') {
+        .Some(dot) => "${name[0u64..dot]}${suffix}${name[dot..name.len()]}",
+        .None => "${name}${suffix}",
+    }
+}
+
+priv fn try_regenerate(
+    project: Project,
+    g: Graft,
+    version: str,
+    mut failed: SyncGraftResult,
+    options: SyncOptions,
+) -> Option<StagedEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let gen_cfg = match g.frontmatter.generator { .Some(c) => c, .None => return .None }
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let ext = variant_extension_for(g.frontmatter.mechanism.clone())
+    let name = "v${version}${ext}"
+    let kept_dir = path_join(path_join(project.report_dir.clone(), g.id.clone()), "regenerated")
+    let out = if options.dry_run {
+        path_join(kept_dir.clone(), name.clone())
+    } else {
+        path_join(path_join(g.dir.clone(), "variants"), name.clone())
+    }
+    if !options.dry_run {
+        let n = 2u64
+        while file_exists(out.clone()) {
+            out = path_join(path_join(g.dir.clone(), "variants"), insert_suffix_before_ext(name.clone(), "-${n}"))
+            n += 1u64
+        }
+    }
+    let rel_from_graft = path_relative(g.dir.clone(), out.clone())
+    let module_ref = if starts_with_str(rel_from_graft.clone(), "../") { rel_from_graft } else { "./${rel_from_graft}" }
+    let rel_from_root = path_relative(project.root.clone(), out.clone())
+    let command = replace_all_str(
+        replace_all_str(gen_cfg.command.clone(), "{version}", version.clone()),
+        "{out}",
+        shell_quote(rel_from_root),
+    )
+
+    make_dir_all(path_dirname(out.clone()))?
+    if options.dry_run { remove_tree_quiet(out.clone()) }
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("GRAFT_ID", g.id.clone()))
+    env.push(("GRAFT_DIR", g.dir.clone()))
+    env.push(("GRAFT_PACKAGE", pkg.clone()))
+    env.push(("GRAFT_UPSTREAM_VERSION", version.clone()))
+    env.push(("GRAFT_VARIANT_OUT", out.clone()))
+    env.push(("GRAFT_EXIT_UPSTREAMED", "${GENERATOR_EXIT_UPSTREAMED}"))
+    let tmo_ms = match gen_cfg.timeout { .Some(s) => s * 1000u64, .None => 600u64 * 1000u64 }
+    let run = run_shell(command.clone(), project.root.clone(), env.view_of(), tmo_ms, 0u64)
+
+    let is_upstreamed_code = match run.exit_code { .Some(c) => !run.timed_out && c == GENERATOR_EXIT_UPSTREAMED, .None => false }
+    if is_upstreamed_code {
+        if !options.dry_run { remove_tree_quiet(out) }
+        let said = error_summary(run.output)
+        let said_s = if said.len() > 0u64 { " (${said})" } else { "" }
+        failed.likely_upstreamed = .Some(true)
+        let new_reasons: Vec<str> = Vec.new()
+        new_reasons.push("upstream ${pkg}@${version} already does what this graft did, says its generator `${command}`${said_s}; confirm and set status: upstreamed")
+        for r in failed.reasons { new_reasons.push(r.clone()) }
+        failed.reasons = new_reasons
+        return .None
+    }
+    if !run.passed {
+        if !options.dry_run { remove_tree_quiet(out) }
+        let sum = error_summary(run.output)
+        let sum_s = if sum.len() > 0u64 { ": ${sum}" } else { "" }
+        let code_s = if run.timed_out { "timed out" } else { match run.exit_code { .Some(c) => "exit ${c}", .None => "exit null" } }
+        failed.reasons.push("generator `${command}` failed (${code_s})${sum_s}")
+        return .None
+    }
+    if !file_exists(out.clone()) {
+        failed.reasons.push("generator `${command}` exited 0 but did not write ${module_ref}")
+        return .None
+    }
+
+    let eco = graft_ecosystem(g.clone())
+    let range = graft.spec.scheme_from(eco, version.clone())
+    let original = read_text_or_err(g.file.clone())?
+    let candidate = g.clone()
+    let rb_opt: Option<RegenRollback> = .None
+    if options.dry_run {
+        let new_vars: Vec<graft.spec.VariantRef> = Vec.new()
+        new_vars.push(graft.spec.VariantRef { range, module: module_ref.clone() })
+        candidate.frontmatter.variants = new_vars
+    } else {
+        let reg_res = try {
+            let rv = record_variant(
+                project.clone(),
+                g.id.clone(),
+                VariantInput { range, module: module_ref.clone(), narrow: true },
+                .Some(version.clone()),
+                .Some("Regenerated by `${command}` for ${pkg}@${version}."),
+            )?
+            candidate = rv.graft
+            true
+        } catch { e => {
+            let _ = try { write_text_atomic(g.file.clone(), original.clone())? } catch { _ => {} }
+            let kept_note = ""
+            if file_exists(out.clone()) {
+                let kept_dst = path_join(kept_dir.clone(), path_basename(out.clone()))
+                let _ = try {
+                    make_dir_all(kept_dir.clone())?
+                    copy_file_atomic(out.clone(), kept_dst.clone())?
+                } catch { _ => {} }
+                kept_note = " (kept for review at ${path_relative(project.root.clone(), kept_dst)})"
+            }
+            remove_tree_quiet(out.clone())
+            failed.reasons.push("generator `${command}` wrote ${module_ref}, but it could not be registered: ${e.message}${kept_note}")
+            false
+        } }
+        if !reg_res { return .None }
+        rb_opt = .Some(RegenRollback {
+            graft_id: g.id.clone(),
+            graft_file: g.file.clone(),
+            original_graft_md: original.clone(),
+            out_path: out.clone(),
+            kept_dir: kept_dir.clone(),
+            module_ref: module_ref.clone(),
+            version: version.clone(),
+        })
+    }
+
+    let checked = try { static_check(project.clone(), candidate.clone(), version.clone(), false)? } catch { e => {
+        let err_r = failed.clone()
+        err_r.outcome = "error"
+        err_r.reasons = Vec.new()
+        err_r.reasons.push(e.message)
+        err_r
+    } }
+    if checked.outcome != "green" {
+        if !options.dry_run {
+            let _ = try { write_text_atomic(g.file.clone(), original)? } catch { _ => {} }
+            let kept_note = ""
+            if file_exists(out.clone()) {
+                let kept_dst = path_join(kept_dir.clone(), path_basename(out.clone()))
+                let _ = try {
+                    make_dir_all(kept_dir)?
+                    copy_file_atomic(out.clone(), kept_dst.clone())?
+                } catch { _ => {} }
+                kept_note = " (kept for review at ${path_relative(project.root.clone(), kept_dst)})"
+            }
+            remove_tree_quiet(out)
+            failed.reasons.push("generator `${command}` wrote ${module_ref}, but it still fails static checks: ${join_strs(checked.reasons.view_of(), "; ")}${kept_note}")
+        } else {
+            failed.reasons.push("generator `${command}` wrote ${module_ref}, but it still fails static checks: ${join_strs(checked.reasons.view_of(), "; ")}")
+        }
+        return .None
+    }
+    checked.regenerated = .Some(RegeneratedInfo { module: module_ref, command, rolled_back: .None })
+    .Some(StagedEntry { graft: candidate, result: checked, rollback: rb_opt })
+}
+
+priv fn check_nearby_changes(
+    project: Project,
+    g: Graft,
+    version: str,
+    mut result: SyncGraftResult,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let from = g.frontmatter.rootstock.verified.clone()
+    if from == version { return }
+    let diff = try { adapter_scope_diff(project.clone(), g.clone(), from.clone(), version.clone())? } catch { _ => return }
+    let sig: Vec<ScopedFileDiff> = Vec.new()
+    let total_hunks = 0u64
+    let sig_names: Vec<str> = Vec.new()
+    for f in diff.files {
+        let kept_hunks: Vec<DiffHunk> = Vec.new()
+        for h in f.hunks {
+            if !is_trivial_diff_hunk(f.file.clone(), h.clone()) {
+                kept_hunks.push(h.clone())
+            }
+        }
+        if kept_hunks.len() > 0u64 || f.status == "added" || f.status == "removed" {
+            total_hunks += kept_hunks.len()
+            let nf = match f.new_file { .Some(n) => n.clone(), .None => f.file.clone() }
+            sig_names.push(nf)
+            sig.push(ScopedFileDiff {
+                file: f.file.clone(),
+                new_file: f.new_file.clone(),
+                status: f.status.clone(),
+                total_hunks: f.total_hunks,
+                hunks: kept_hunks,
+                narrowed: f.narrowed,
+                candidates: f.candidates.clone(),
+            })
+        }
+    }
+    if sig.len() == 0u64 { return }
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let dir = path_join(project.report_dir.clone(), g.id.clone())
+    let _ = try {
+        make_dir_all(dir.clone())?
+        let dp = path_join(dir.clone(), "diff.patch")
+        let filtered_patch = render_patch(sig.view_of(), "${pkg}@${from}", "${pkg}@${version}")
+        let body = if filtered_patch.len() > 0u64 { filtered_patch.clone() } else { "# no differences in target files\n" }
+        write_text_atomic(dp.clone(), body)?
+        let out_diff = ScopedDiff {
+            graft: diff.graft,
+            package: diff.package,
+            from: diff.from,
+            to: diff.to,
+            files: sig,
+            commits: diff.commits,
+            patch: filtered_patch,
+        }
+        let raw_j = std.json.encode(out_diff)
+        let jtxt = try { format_json_value(parse_json_value(raw_j.clone())?, "  ") } catch { _ => raw_j }
+        write_text_atomic(path_join(dir, "diff.json"), jtxt)?
+        result.diff_path = .Some(dp.clone())
+        result.nearby_changes = .Some(NearbyChanges { files: sig_names, hunks: total_hunks, diff_path: .Some(dp) })
+    } catch { _ => {} }
+}
+
+priv fn summarize_probe_run(run: CommandResult) -> ProbeRunResult {
+    let sum: Option<str> = if !run.passed {
+        let s = error_summary(run.output)
+        if s.len() > 0u64 { .Some(s) } else { .None }
+    } else {
+        .None
+    }
+    ProbeRunResult { passed: run.passed, exit_code: run.exit_code, timed_out: run.timed_out, summary: sum }
+}
+
+priv fn run_probe(
+    project: Project,
+    g: Graft,
+    version: str,
+    mut result: SyncGraftResult,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let probe = match g.frontmatter.probe { .Some(p) => p, .None => return }
+    let mech = g.frontmatter.mechanism.clone()
+    if mech != "patch" {
+        fail graft_error("probe/unsupported", "graft \"${g.id}\": without-variant probe is not supported by the ${mech} mechanism")
+    }
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let tmo_ms = match probe.timeout { .Some(s) => s * 1000u64, .None => 600u64 * 1000u64 }
+    let env_with: Vec<(str, str)> = Vec.new()
+    env_with.push(("GRAFT_ID", g.id.clone()))
+    env_with.push(("GRAFT_DIR", g.dir.clone()))
+    env_with.push(("GRAFT_PACKAGE", pkg.clone()))
+    env_with.push(("GRAFT_UPSTREAM_VERSION", version.clone()))
+    env_with.push(("GRAFT_PROBE_MODE", "with-variant"))
+
+    let with_run = run_shell(probe.command.clone(), project.root.clone(), env_with.view_of(), tmo_ms, 0u64)
+    let with_sum = summarize_probe_run(with_run.clone())
+    if !with_run.passed {
+        result.probe = .Some(ProbeResult { command: probe.command.clone(), status: "failed", with_variant: with_sum.clone(), without_variant: .None })
+        let code_s = if with_run.timed_out { "timed out" } else { match with_run.exit_code { .Some(c) => "exit ${c}", .None => "exit null" } }
+        let sum_s = match with_sum.summary { .Some(s) => ": ${s}", .None => "" }
+        result.reasons.push("probe `${probe.command}` failed with variant applied (${code_s}${sum_s}); verify the Invariants before recording")
+        mark_needs_agent(project, g, mut result)
+        return
+    }
+
+    let env_without: Vec<(str, str)> = Vec.new()
+    env_without.push(("GRAFT_ID", g.id.clone()))
+    env_without.push(("GRAFT_DIR", g.dir.clone()))
+    env_without.push(("GRAFT_PACKAGE", pkg))
+    env_without.push(("GRAFT_UPSTREAM_VERSION", version.clone()))
+    env_without.push(("GRAFT_PROBE_MODE", "without-variant"))
+    let without_run = patch_run_with_pristine(project, g, version, probe.command.clone(), env_without.view_of(), tmo_ms)?
+    let without_sum = summarize_probe_run(without_run.clone())
+    if without_run.passed {
+        result.likely_obsolete = .Some(true)
+        result.probe = .Some(ProbeResult { command: probe.command, status: "likely-obsolete", with_variant: with_sum, without_variant: .Some(without_sum) })
+    } else {
+        result.probe = .Some(ProbeResult { command: probe.command, status: "needed", with_variant: with_sum, without_variant: .Some(without_sum) })
+    }
+}
+
+priv fn is_fatal_materialize_code(code: str) -> bool {
+    code == "fork/partial-clone"
+        || code == "fork/git"
+        || code == "fork/config"
+        || code == "fork/ecosystem"
+        || code == "fork/no-commit"
+        || code == "fork/no-base"
+        || code == "config/invalid"
+        || code == "upstream/fetch"
+}
+
+priv fn finish_sync_graft(
+    project: Project,
+    g: Graft,
+    mut result: SyncGraftResult,
+    options: SyncOptions,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let version = match result.to { .Some(v) => v.clone(), .None => return }
+    let pkg = g.frontmatter.rootstock.package.clone()
+    if is_standalone_graft(g.clone()) {
+        let ws_ok = try {
+            match adapter_workspace(project.clone(), g.clone(), version.clone())? {
+                .Some(ws) => {
+                    result.materialized = .Some(MaterializedInfo { description: ws.result_desc, fetch: ws.fetch })
+                    match ws.cleanup_dir {
+                        .Some(td) => {
+                            match ws.git_repo_dir {
+                                .Some(rd) => fork_dispose_checkout(rd, path_join(td.clone(), "src"), td),
+                                .None => remove_tree_quiet(td),
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            true
+        } catch { e => {
+            if is_fatal_materialize_code(e.code.clone()) { fail e }
+            result.reasons.push("could not materialize ${pkg}@${version} with the graft applied: ${e.message}")
+            mark_needs_agent(project.clone(), g.clone(), mut result)
+            false
+        } }
+        if !ws_ok { return }
+    }
+    if options.dry_run { return }
+    let update: Option<GraftUpdate> = if g.frontmatter.rootstock.verified != version || g.frontmatter.status != "applied" {
+        let hist = if g.frontmatter.rootstock.verified != version {
+            match result.regenerated {
+                .Some(rg) => "Verified against ${pkg}@${version} by `graft sync` with regenerated variant ${rg.module}.",
+                .None => match result.variant {
+                    .Some(vr) => "Verified against ${pkg}@${version} by `graft sync` (cheap path, variant ${vr.module} unchanged).",
+                    .None => "Verified against ${pkg}@${version} by `graft sync` (no tracked upstream changes).",
+                },
+            }
+        } else {
+            "Re-verified against ${pkg}@${version}; status set to applied."
+        }
+        .Some(GraftUpdate { status: .Some("applied"), verified: .Some(version.clone()), history: .Some(hist) })
+    } else {
+        .None
+    }
+    let in_result = adapter_records_in_result(project.clone(), g.clone(), version.clone())?
+    if !in_result {
+        match update {
+            .Some(u) => {
+                let _ = update_graft(project.clone(), g.id.clone(), u)?
+                result.updated = .Some(true)
+            }
+            .None => {}
+        }
+    }
+    if in_result { result.recorded_in_result = .Some(true) }
+    let after_g = if in_result { g } else { project_get(project.clone(), g.id.clone(), false)? }
+    let after_upd: Option<GraftUpdate> = if in_result { update } else { .None }
+    adapter_after_verified(project, after_g, version, after_upd)?
+}
+
+// --- Main sync entry point -----------------------------------------------------------------------
+
+pub fn sync_project(project: Project, options: SyncOptions) -> SyncReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let loaded = project_load_all(project.clone())?
+    let results: Vec<SyncGraftResult> = Vec.new()
+    for inv in loaded.invalid {
+        let reasons: Vec<str> = Vec.new()
+        for d in inv.diagnostics { if d.severity == "error" { reasons.push(d.message.clone()) } }
+        results.push(SyncGraftResult {
+            id: inv.id.clone(),
+            package: "?",
+            ecosystem: .None,
+            mechanism: .None,
+            from: "?",
+            to: .None,
+            outcome: "error",
+            reasons,
+            variant: .None,
+            anchors: .None,
+            apply: .None,
+            materialized: .None,
+            diff_path: .None,
+            commits: .None,
+            updated: .None,
+            likely_upstreamed: .None,
+            likely_obsolete: .None,
+            probe: .None,
+            nearby_changes: .None,
+            regenerated: .None,
+            agent_start: .None,
+            recorded_in_result: .None,
+        })
+    }
+
+    if options.ids.len() > 0u64 {
+        for req_id in options.ids {
+            let found = false
+            for g in loaded.grafts { if g.id == req_id { found = true; break } }
+            if !found {
+                for inv in loaded.invalid { if inv.id == req_id { found = true; break } }
+            }
+            if !found {
+                fail graft_error("graft/not-found", "no graft \"${req_id}\"")
+            }
+        }
+    }
+
+    let selected: Vec<Graft> = Vec.new()
+    for g in loaded.grafts {
+        if options.ids.len() > 0u64 && !vec_contains_str(options.ids.view_of(), g.id.clone()) { continue }
+        match options.package {
+            .Some(p) => { if g.frontmatter.rootstock.package != p { continue } }
+            .None => {}
+        }
+        match options.ecosystem {
+            .Some(e) => { if graft_ecosystem(g.clone()) != e { continue } }
+            .None => {}
+        }
+        let st = g.frontmatter.status.clone()
+        if st != "applied" && st != "conflicted" {
+            let skipped = base_sync_result(g.clone(), .None)
+            skipped.mechanism = .None
+            skipped.outcome = "skipped"
+            skipped.reasons.push("status is ${st}")
+            results.push(skipped)
+            continue
+        }
+        selected.push(g.clone())
+    }
+
+    match options.version {
+        .Some(_) => {
+            let pkgs: Vec<str> = Vec.new()
+            for g in selected {
+                let lbl = package_label(g.clone())
+                if !vec_contains_str(pkgs.view_of(), lbl.clone()) { pkgs.push(lbl) }
+            }
+            if pkgs.len() > 1u64 {
+                fail graft_error(
+                    "sync/ambiguous-version",
+                    "--version is ambiguous: selected grafts target ${join_strs(pkgs.view_of(), ", ")}; pass a package (and ecosystem) filter",
+                )
+            }
+        }
+        .None => {}
+    }
+
+    let group_order: Vec<str> = Vec.new()
+    let groups: Map<str, Vec<Graft>> = Map.new()
+    for g in selected {
+        let key = if is_standalone_graft(g.clone()) {
+            "standalone|${g.id}"
+        } else {
+            "${graft_ecosystem(g.clone())}|${g.frontmatter.rootstock.package}"
+        }
+        if !vec_contains_str(group_order.view_of(), key.clone()) { group_order.push(key.clone()) }
+        let list: Vec<Graft> = match groups.lookup_str(key.clone()) { .Some(xs) => xs, .None => Vec.new() }
+        list.push(g.clone())
+        groups.insert(move key, move list)
+    }
+
+    let targets: Vec<SyncTarget> = Vec.new()
+    for gkey in group_order {
+        let pkg_grafts = match groups.lookup_str(gkey.clone()) { .Some(xs) => xs, .None => continue }
+        if pkg_grafts.len() == 0u64 { continue }
+        let first = pkg_grafts[0u64].clone()
+        let pkg = first.frontmatter.rootstock.package.clone()
+        let eco = graft_ecosystem(first.clone())
+        let eco_out: Option<str> = if first.frontmatter.rootstock.ecosystem.len() > 0u64 { .Some(first.frontmatter.rootstock.ecosystem.clone()) } else { .None }
+        let standalone = is_standalone_graft(first.clone())
+        let installed_before: Option<str> = if standalone {
+            .None
+        } else {
+            project_installed_version(project.clone(), pkg.clone(), eco.clone(), .None, false)?
+        }
+        let requested: Option<str> = match options.version {
+            .Some(v) => .Some(normalize_ecosystem_version(eco.clone(), v.clone())),
+            .None => .None,
+        }
+        let version_opt: Option<str> = match requested {
+            .Some(v) => .Some(v),
+            .None => if standalone { .Some(first.frontmatter.rootstock.verified.clone()) } else { installed_before.clone() },
+        }
+        let version = match version_opt {
+            .Some(v) => v,
+            .None => {
+                for g in pkg_grafts {
+                    let r = base_sync_result(g.clone(), .None)
+                    r.mechanism = .None
+                    r.outcome = "error"
+                    r.reasons.push("${pkg} is not installed and no --version was given")
+                    results.push(r)
+                }
+                continue
+            }
+        }
+        if !graft.spec.scheme_valid(eco.clone(), version.clone()) {
+            for g in pkg_grafts {
+                let r = base_sync_result(g.clone(), .Some(version.clone()))
+                r.mechanism = .None
+                r.outcome = "error"
+                r.reasons.push("\"${version}\" is not a valid ${eco} version")
+                results.push(r)
+            }
+            continue
+        }
+
+        let target = SyncTarget {
+            package: pkg.clone(),
+            ecosystem: eco_out,
+            version: version.clone(),
+            installed_before: installed_before.clone(),
+            install_command: .None,
+            siblings: .None,
+            install_output: .None,
+            standalone: if standalone { .Some(true) } else { .None },
+        }
+
+        // Phase 1: static checks
+        let staged: Vec<StagedEntry> = Vec.new()
+        for g in pkg_grafts {
+            let has_gen = match g.frontmatter.generator { .Some(_) => true, .None => false }
+            let entry = try {
+                let res = static_check(project.clone(), g.clone(), version.clone(), !has_gen)?
+                if has_gen && res.outcome == "needs-agent" {
+                    match try_regenerate(project.clone(), g.clone(), version.clone(), mut res, options.clone())? {
+                        .Some(regen_entry) => regen_entry,
+                        .None => {
+                            mark_needs_agent(project.clone(), g.clone(), mut res)
+                            StagedEntry { graft: g.clone(), result: res, rollback: .None }
+                        }
+                    }
+                } else {
+                    StagedEntry { graft: g.clone(), result: res, rollback: .None }
+                }
+            } catch { e => {
+                let err_r = base_sync_result(g.clone(), .Some(version.clone()))
+                err_r.mechanism = .None
+                err_r.outcome = "error"
+                err_r.reasons.push(e.message)
+                StagedEntry { graft: g.clone(), result: err_r, rollback: .None }
+            } }
+            staged.push(entry)
+        }
+
+        let ready_count = 0u64
+        let i = 0u64
+        while i < staged.len() {
+            if staged[i].result.outcome == "green" {
+                ready_count += 1u64
+                if staged[i].graft.frontmatter.rootstock.verified != version {
+                    let sr = staged[i].result.clone()
+                    check_nearby_changes(project.clone(), staged[i].graft.clone(), version.clone(), mut sr)
+                    staged[i].result = sr
+                }
+            }
+            i += 1u64
+        }
+
+        // Phase 2: install target version if needed
+        let install_error: Option<str> = .None
+        let install_snap: Option<WorkspaceSnapshot> = .None
+        let ws_rolled_back = false
+        let installed_matches = match installed_before { .Some(ib) => ib == version, .None => false }
+        let any_regen = false
+        for s in staged {
+            if s.result.outcome == "green" {
+                match s.result.regenerated { .Some(_) => { any_regen = true }, .None => {} }
+            }
+        }
+
+        if !standalone && !installed_matches && ready_count > 0u64 {
+            if ready_count != staged.len() {
+                let k = 0u64
+                while k < staged.len() {
+                    if staged[k].result.outcome == "green" {
+                        staged[k].result.outcome = "skipped"
+                        staged[k].result.reasons.push("not recorded: ${pkg}@${version} was not installed because other grafts on ${pkg} need attention first")
+                    }
+                    k += 1u64
+                }
+            } else if !options.install && options.dry_run {
+                let ib_s = match installed_before { .Some(ib) => ib.clone(), .None => "none" }
+                let k = 0u64
+                while k < staged.len() {
+                    if staged[k].result.outcome == "green" {
+                        staged[k].result.reasons.push("static checks only: ${pkg}@${version} is not installed (installed: ${ib_s}); add --install to install it")
+                    }
+                    k += 1u64
+                }
+            } else if !options.install {
+                let ib_s = match installed_before { .Some(ib) => ib.clone(), .None => "none" }
+                install_error = .Some("${pkg}@${version} is not installed (installed: ${ib_s}); rerun with --install to install it and record the graft against it (or --dry-run for the static checks only)")
+            } else {
+                let _ = try {
+                    let upgrade_opt = resolve_upgrade(project.config.clone(), eco.clone(), pkg.clone(), version.clone())?
+                    let has_upgrade = match upgrade_opt { .Some(_) => true, .None => false }
+                    let siblings: Vec<str> = if has_upgrade { Vec.new() } else { ecosystem_find_siblings(project.clone(), eco.clone(), pkg.clone())? }
+                    if siblings.len() > 0u64 {
+                        target.siblings = .Some(siblings.clone())
+                        let unpub: Vec<str> = Vec.new()
+                        for s in siblings {
+                            let svp = upstream_versions(project.clone(), eco.clone(), s.clone())?
+                            if !vec_contains_str(svp.versions.view_of(), version.clone()) {
+                                unpub.push(s.clone())
+                            }
+                        }
+                        if unpub.len() > 0u64 {
+                            let is_are = if unpub.len() == 1u64 { "is" } else { "are" }
+                            let it_them = if unpub.len() == 1u64 { "it" } else { "them" }
+                            let ib_s = match installed_before { .Some(ib) => ib.clone(), .None => "none" }
+                            fail graft_error(
+                                "install/sibling-unpublished",
+                                "${join_strs(unpub.view_of(), ", ")} ${is_are} released with ${pkg} (same repository, installed at ${ib_s}) but not published at ${version}; upgrading ${pkg} alone would leave ${it_them} behind",
+                            )
+                        }
+                    }
+                    install_snap = .Some(snapshot_install_config(project.clone(), eco.clone()))
+                    let bare = false
+                    for s in staged {
+                        if s.result.outcome == "green" {
+                            let bi = adapter_before_install(project.clone(), s.graft.clone(), version.clone())?
+                            if bi.reinstall { bare = true }
+                        }
+                    }
+                    if has_upgrade && bare {
+                        fail graft_error(
+                            "config/upgrade-unsupported",
+                            ".grafts/config.json sets an upgrade command for ${pkg}, but its graft installs ${pkg} from a vendored build (fork package mode); remove the upgrade command",
+                        )
+                    }
+                    let upgrade_output = ""
+                    match upgrade_opt.clone() {
+                        .Some(upg) => {
+                            let upg_res = run_shell(upg.command.clone(), project.root.clone(), [], upg.timeout_minutes * 60_000u64, 64_000u64)
+                            upgrade_output = upg_res.output.clone()
+                            target.install_output = output_tail(upgrade_output.clone())
+                            if !upg_res.passed {
+                                let code_s = if upg_res.timed_out { "timed out" } else { match upg_res.exit_code { .Some(c) => "exit ${c}", .None => "exit null" } }
+                                let tail = last_nonempty_lines(upg_res.output, 20u64)
+                                fail graft_error("install/upgrade", "upgrade command `${upg.command}` failed (${code_s}):\n${tail}")
+                            }
+                            target.install_command = .Some(upg.command)
+                        }
+                        .None => {
+                            let cmds: Vec<str> = Vec.new()
+                            if bare && siblings.len() > 0u64 {
+                                let rest: Vec<str> = Vec.new()
+                                let si = 1u64
+                                while si < siblings.len() { rest.push(siblings[si].clone()); si += 1u64 }
+                                cmds.push(ecosystem_install(project.clone(), eco.clone(), siblings[0u64].clone(), version.clone(), rest.view_of())?)
+                            }
+                            if bare {
+                                cmds.push(ecosystem_reinstall(project.clone(), eco.clone())?)
+                            } else {
+                                cmds.push(ecosystem_install(project.clone(), eco.clone(), pkg.clone(), version.clone(), siblings.view_of())?)
+                            }
+                            target.install_command = .Some(join_strs(cmds.view_of(), " && "))
+                        }
+                    }
+                    let now = project_installed_version(project.clone(), pkg.clone(), eco.clone(), .None, false)?
+                    let sib_from: Option<str> = if eco == "npm" { npm_resolve_from(project.config.clone(), project.root.clone()).lookup_str(pkg.clone()) } else { .None }
+                    let behind: Vec<str> = Vec.new()
+                    for s in siblings {
+                        let sv = project_installed_version(project.clone(), s.clone(), eco.clone(), sib_from.clone(), false)?
+                        let ok_sv = match sv { .Some(v) => v == version, .None => false }
+                        if !ok_sv {
+                            let v_s = match sv { .Some(v) => v, .None => "none" }
+                            behind.push("${s}@${v_s}")
+                        }
+                    }
+                    let now_ok = match now { .Some(nv) => nv == version, .None => false }
+                    if !now_ok {
+                        let n_s = match now { .Some(nv) => nv, .None => "none" }
+                        install_error = .Some("installed ${pkg} but found version ${n_s}, expected ${version}")
+                    } else if behind.len() > 0u64 {
+                        install_error = .Some("installed ${pkg}@${version} but its siblings are at ${join_strs(behind.view_of(), ", ")}, expected ${version}")
+                    } else {
+                        for s in staged {
+                            if s.result.outcome == "green" {
+                                adapter_after_install(project.clone(), s.graft.clone())?
+                            }
+                        }
+                        match upgrade_opt {
+                            .Some(upg) => match upg.needs_agent_if {
+                                .Some(rule) => {
+                                    let chk = check_upgrade_needs_agent(project.root.clone(), rule, upgrade_output)?
+                                    if chk.matched {
+                                        let detail = join_strs(chk.reasons.view_of(), "; ")
+                                        let k = 0u64
+                                        while k < staged.len() {
+                                            if staged[k].result.outcome == "green" {
+                                                staged[k].result.outcome = "needs-agent"
+                                                staged[k].result.reasons.push("upgrade command `${upg.command}` left unfinished work for an agent (${detail}); finish the remaining steps before recording the graft")
+                                                staged[k].result.agent_start = .Some(AgentStart {
+                                                    repo: .None,
+                                                    ref_name: .None,
+                                                    upstream: .None,
+                                                    description: "upgrade command `${upg.command}` installed ${pkg}@${version} but left work unfinished (${detail})",
+                                                    conflicts: .None,
+                                                    next: .Some("finish the remaining steps left by `${upg.command}` (see its output above), verify the project's tests, and rerun `graft sync` to record the graft."),
+                                                })
+                                            }
+                                            k += 1u64
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            },
+                            .None => {}
+                        }
+                    }
+                    true
+                } catch { e => {
+                    install_error = .Some(e.message)
+                    false
+                } }
+            }
+        } else if !standalone && installed_matches && ready_count > 0u64 && any_regen && options.install {
+            let _ = try {
+                install_snap = .Some(snapshot_install_config(project.clone(), eco.clone()))
+                for s in staged {
+                    if s.result.outcome == "green" {
+                        let _ = adapter_before_install(project.clone(), s.graft.clone(), version.clone())?
+                    }
+                }
+                target.install_command = .Some(ecosystem_reinstall(project.clone(), eco.clone())?)
+                for s in staged {
+                    if s.result.outcome == "green" {
+                        adapter_after_install(project.clone(), s.graft.clone())?
+                    }
+                }
+                true
+            } catch { e => {
+                install_error = .Some(e.message)
+                false
+            } }
+        }
+
+        match install_error {
+            .Some(ie_in) => {
+                let ie = ie_in.clone()
+                match install_snap {
+                    .Some(snap) => {
+                        let rb = try {
+                            let _ = snapshot_restore(snap)?
+                            ws_rolled_back = true
+                            ""
+                        } catch { e => "; rollback failed: ${e.message}" }
+                        ie = "${ie}${rb}"
+                    }
+                    .None => {}
+                }
+                let k = 0u64
+                while k < staged.len() {
+                    if staged[k].result.outcome == "green" {
+                        staged[k].result.outcome = "error"
+                        staged[k].result.reasons.push(ie.clone())
+                    }
+                    k += 1u64
+                }
+            }
+            .None => {}
+        }
+
+        // Verify installed config/files when checking the already-installed version
+        let has_install_err = match install_error { .Some(_) => true, .None => false }
+        if !standalone && !has_install_err && installed_matches {
+            let k = 0u64
+            while k < staged.len() {
+                if staged[k].result.outcome == "green" {
+                    let is_regen = match staged[k].result.regenerated { .Some(_) => true, .None => false }
+                    if !(is_regen && options.dry_run) {
+                        let chk = adapter_check_installed(project.clone(), staged[k].graft.clone(), version.clone())?
+                        if chk.warnings.len() > 0u64 {
+                            match staged[k].result.anchors {
+                                .Some(ar) => {
+                                    let ws: Vec<str> = match ar.warnings { .Some(xs) => xs.clone(), .None => Vec.new() }
+                                    for w in chk.warnings { ws.push(w.clone()) }
+                                    let updated_ar = ar.clone()
+                                    updated_ar.warnings = .Some(ws)
+                                    staged[k].result.anchors = .Some(updated_ar)
+                                }
+                                .None => {}
+                            }
+                        }
+                        if chk.errors.len() > 0u64 {
+                            match staged[k].result.anchors {
+                                .Some(ar) => {
+                                    let updated_ar = ar.clone()
+                                    for e in chk.errors { updated_ar.errors.push(e.clone()) }
+                                    updated_ar.ok = false
+                                    staged[k].result.anchors = .Some(updated_ar)
+                                }
+                                .None => {}
+                            }
+                            let sr = staged[k].result.clone()
+                            sr.reasons.push("anchors: ${join_strs(chk.errors.view_of(), "; ")}")
+                            sr.outcome = "needs-agent"
+                            mark_needs_agent(project.clone(), staged[k].graft.clone(), mut sr)
+                            staged[k].result = sr
+                        }
+                    }
+                }
+                k += 1u64
+            }
+        }
+
+        // Phase 2.5: without-variant obsolescence probe
+        if !options.dry_run {
+            let k = 0u64
+            while k < staged.len() {
+                if staged[k].result.outcome == "green" {
+                    let has_probe = match staged[k].graft.frontmatter.probe { .Some(_) => true, .None => false }
+                    if has_probe {
+                        let ver_changed = staged[k].graft.frontmatter.rootstock.verified != version
+                        let should_probe = options.probe_obsolete || (ver_changed && options.install)
+                        if should_probe {
+                            let sr = staged[k].result.clone()
+                            let _ = try {
+                                run_probe(project.clone(), staged[k].graft.clone(), version.clone(), mut sr)?
+                                true
+                            } catch { e => {
+                                sr.outcome = "error"
+                                sr.reasons.push(e.message)
+                                false
+                            } }
+                            staged[k].result = sr
+                        }
+                    }
+                }
+                k += 1u64
+            }
+        }
+
+        // Phase 3: finish / record / materialize
+        let k = 0u64
+        while k < staged.len() {
+            if staged[k].result.outcome == "green" {
+                let sr = staged[k].result.clone()
+                let _ = try {
+                    finish_sync_graft(project.clone(), staged[k].graft.clone(), mut sr, options.clone())?
+                    true
+                } catch { e => {
+                    sr.outcome = "error"
+                    sr.reasons.push(e.message)
+                    false
+                } }
+                staged[k].result = sr
+            }
+            k += 1u64
+        }
+
+        // Roll back regenerated variants that did not end green
+        let did_install = match target.install_command { .Some(_) => true, .None => false }
+        let r_idx = 0u64
+        while r_idx < staged.len() {
+            if staged[r_idx].result.outcome != "green" {
+                match staged[r_idx].rollback {
+                    .Some(rb) => {
+                        let note = execute_regen_rollback(project.clone(), rb.clone(), did_install && !ws_rolled_back)
+                        staged[r_idx].result.reasons.push(note)
+                        match staged[r_idx].result.regenerated {
+                            .Some(rg) => {
+                                let updated_rg = rg.clone()
+                                updated_rg.rolled_back = .Some(true)
+                                staged[r_idx].result.regenerated = .Some(updated_rg)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            results.push(staged[r_idx].result.clone())
+            r_idx += 1u64
+        }
+        targets.push(target)
+    }
+
+    // Sort results to match loaded order
+    let id_order: Vec<str> = Vec.new()
+    for g in loaded.grafts { id_order.push(g.id.clone()) }
+    for inv in loaded.invalid { id_order.push(inv.id.clone()) }
+    let i = 1u64
+    while i < results.len() {
+        let key = results[i].clone()
+        let key_pos = index_in_vec_str(id_order.view_of(), key.id.clone())
+        let j = i
+        while j > 0u64 && index_in_vec_str(id_order.view_of(), results[j - 1u64].id.clone()) > key_pos {
+            results[j] = results[j - 1u64].clone()
+            j -= 1u64
+        }
+        results[j] = key
+        i += 1u64
+    }
+
+    let has_err = false
+    let has_agent = false
+    for r in results {
+        if r.outcome == "error" { has_err = true }
+        if r.outcome == "needs-agent" { has_agent = true }
+    }
+    let exit_code = if has_err { 2u64 } else if has_agent { 1u64 } else { 0u64 }
+    let report = SyncReport {
+        generated_at: now_iso_utc(),
+        root: project.root.clone(),
+        targets,
+        grafts: results,
+        exit_code,
+        report_files: .None,
+    }
+    if options.write_report {
+        report.report_files = .Some(write_sync_report(project, report.clone())?)
+    }
+    report
+}
+
+priv fn index_in_vec_str(xs: [str], needle: str) -> u64 {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn write_sync_report(project: Project, report: SyncReport) -> ReportFiles needs { std.sys.Fs } fails { GraftError } {
+    make_dir_all(project.report_dir.clone())?
+    let json_path = path_join(project.report_dir.clone(), "sync.json")
+    let md_path = path_join(project.report_dir, "sync.md")
+    let raw_json = std.json.encode(report.clone())
+    let pretty_json = try { format_json_value(parse_json_value(raw_json.clone())?, "  ") } catch { _ => raw_json }
+    write_text_atomic(json_path.clone(), pretty_json)?
+    write_text_atomic(md_path.clone(), render_sync_markdown(report, project.root))?
+    ReportFiles { json: json_path, markdown: md_path }
+}
+
+priv fn outcome_icon(outcome: str) -> str {
+    if outcome == "green" { return "✅" }
+    if outcome == "needs-agent" { return "🛠️" }
+    if outcome == "skipped" { return "⏭️" }
+    "❌"
+}
+
+pub fn render_sync_markdown(report: SyncReport, root: str) -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = Vec.new()
+    lines.push("# Graft sync report")
+    lines.push("")
+    lines.push("Generated ${report.generated_at}. Exit code **${report.exit_code}**.")
+    lines.push("")
+    if report.targets.len() > 0u64 {
+        lines.push("| Package | Target | Installed before |")
+        lines.push("|---|---|---|")
+        for t in report.targets {
+            let is_sa = match t.standalone { .Some(b) => b, .None => false }
+            let ib = if is_sa { "n/a (standalone)" } else { match t.installed_before { .Some(v) => v.clone(), .None => "—" } }
+            lines.push("| ${t.package} | ${t.version} | ${ib} |")
+        }
+        lines.push("")
+        for t in report.targets {
+            match t.siblings {
+                .Some(sibs) => {
+                    if sibs.len() > 0u64 {
+                        let q: Vec<str> = Vec.new()
+                        for s in sibs { q.push("`${s}`") }
+                        lines.push("Released with ${t.package}, so moved with it: ${join_strs(q.view_of(), ", ")}.")
+                        lines.push("")
+                    }
+                }
+                .None => {}
+            }
+        }
+        for t in report.targets {
+            match t.install_output {
+                .Some(out) => {
+                    let cmd = match t.install_command { .Some(c) => c.clone(), .None => "the upgrade command" }
+                    lines.push("### Output of `${cmd}` (last lines)")
+                    lines.push("")
+                    lines.push("Read it: a tool may have left work for an agent here (e.g. migrations to apply).")
+                    lines.push("")
+                    lines.push("````text")
+                    lines.push(out.clone())
+                    lines.push("````")
+                    lines.push("")
+                }
+                .None => {}
+            }
+        }
+    }
+
+    lines.push("| Graft | Package | Verified → Target | Outcome |")
+    lines.push("|---|---|---|---|")
+    for g in report.grafts {
+        let tags = ""
+        match g.likely_upstreamed { .Some(b) => { if b { tags = "${tags} (likely upstreamed)" } }, .None => {} }
+        match g.likely_obsolete { .Some(b) => { if b { tags = "${tags} (likely obsolete)" } }, .None => {} }
+        if g.outcome == "green" {
+            match g.nearby_changes { .Some(_) => { tags = "${tags} (nearby upstream changes)" }, .None => {} }
+        }
+        match g.regenerated {
+            .Some(rg) => {
+                let rb = match rg.rolled_back { .Some(b) => b, .None => false }
+                tags = if rb { "${tags} (regeneration rolled back)" } else { "${tags} (variant regenerated)" }
+            }
+            .None => {}
+        }
+        let to_s = match g.to { .Some(v) => v.clone(), .None => "?" }
+        lines.push("| ${g.id} | ${g.package} | ${g.from} → ${to_s} | ${outcome_icon(g.outcome.clone())} ${g.outcome}${tags} |")
+    }
+    lines.push("")
+
+    let obs: Vec<SyncGraftResult> = Vec.new()
+    for g in report.grafts {
+        match g.likely_obsolete { .Some(b) => { if b { obs.push(g.clone()) } }, .None => {} }
+    }
+    if obs.len() > 0u64 {
+        lines.push("Likely obsolete (probe passed on pristine upstream and with the variant applied):")
+        lines.push("")
+        for g in obs {
+            let pcmd = match g.probe { .Some(p) => p.command.clone(), .None => "probe" }
+            let to_s = match g.to { .Some(v) => v.clone(), .None => "?" }
+            lines.push("- **${g.id}** (`${pcmd}`): Invariant tests pass on pristine `${g.package}@${to_s}`. The modification may be unnecessary, or the probe may not exercise it (disable test caching such as `--skip-nx-cache` / `--no-cache`). Confirm and retire with `graft mark ${g.id} --status obsolete --history \"…\"`.")
+        }
+        lines.push("")
+    }
+
+    let nearby: Vec<SyncGraftResult> = Vec.new()
+    for g in report.grafts {
+        if g.outcome == "green" {
+            match g.nearby_changes { .Some(_) => nearby.push(g.clone()), .None => {} }
+        }
+    }
+    if nearby.len() > 0u64 {
+        lines.push("Nearby upstream changes (variant still applies, but review whether it is still needed):")
+        lines.push("")
+        for g in nearby {
+            match g.nearby_changes {
+                .Some(n) => {
+                    let qf: Vec<str> = Vec.new()
+                    for f in n.files { qf.push("`${f}`") }
+                    let diff_note = match n.diff_path {
+                        .Some(dp) => {
+                            let rel = path_relative(root.clone(), dp)
+                            let r = if rel.len() == 0u64 { "." } else { rel }
+                            " — diff: `${r}`"
+                        }
+                        .None => "",
+                    }
+                    let to_s = match g.to { .Some(v) => v.clone(), .None => "?" }
+                    lines.push("- **${g.id}** (${g.from} → ${to_s}): ${n.hunks} hunk(s) near anchors in ${join_strs(qf.view_of(), ", ")}${diff_note}")
+                }
+                .None => {}
+            }
+        }
+        lines.push("")
+    }
+
+    let mats: Vec<SyncGraftResult> = Vec.new()
+    for g in report.grafts {
+        if g.outcome == "green" {
+            match g.materialized {
+                .Some(m) => match m.description { .Some(_) => mats.push(g.clone()), .None => {} },
+                .None => {}
+            }
+        }
+    }
+    if mats.len() > 0u64 {
+        lines.push("Materialized results (Graft never pushes; take them from here):")
+        lines.push("")
+        for g in mats {
+            let desc = match g.materialized { .Some(m) => match m.description { .Some(d) => d, .None => "" }, .None => "" }
+            let to_s = match g.to { .Some(v) => v.clone(), .None => "?" }
+            lines.push("- ${g.id} @ ${to_s}: ${desc}")
+        }
+        lines.push("")
+    }
+
+    let regens: Vec<SyncGraftResult> = Vec.new()
+    for g in report.grafts {
+        match g.regenerated {
+            .Some(rg) => {
+                let rb = match rg.rolled_back { .Some(b) => b, .None => false }
+                if !rb { regens.push(g.clone()) }
+            }
+            .None => {}
+        }
+    }
+    if regens.len() > 0u64 {
+        lines.push("Regenerated variants (review them before merging):")
+        lines.push("")
+        for g in regens {
+            match g.regenerated {
+                .Some(rg) => lines.push("- ${g.id}: `${rg.module}` by `${rg.command}`"),
+                .None => {}
+            }
+        }
+        lines.push("")
+    }
+
+    for g in report.grafts {
+        if g.outcome != "needs-agent" && g.outcome != "error" { continue }
+        let up_tag = match g.likely_upstreamed { .Some(b) => if b { " (likely upstreamed)" } else { "" }, .None => "" }
+        lines.push("## ${g.id} — ${g.outcome}${up_tag}")
+        lines.push("")
+        for r in g.reasons { lines.push("- ${r}") }
+        lines.push("")
+        match g.variant {
+            .Some(v) => {
+                lines.push("Selected variant: `${v.module}` (`${v.range}`)")
+                lines.push("")
+            }
+            .None => {}
+        }
+        match g.anchors {
+            .Some(ar) => {
+                let missed: Vec<AnchorResult> = Vec.new()
+                for a in ar.anchors { if !a.matched { missed.push(a.clone()) } }
+                if missed.len() > 0u64 {
+                    let is_watch = match g.mechanism { .Some(m) => m == "watch", .None => false }
+                    lines.push(if is_watch { "Watched items needing attention:" } else { "Missed anchors:" })
+                    lines.push("")
+                    for a in missed {
+                        let d_s = match a.description { .Some(d) => " — ${d}", .None => "" }
+                        let e_s = match a.error { .Some(e) => " (${e})", .None => "" }
+                        lines.push("- `${a.name}` in `${a.file}`${d_s}${e_s}")
+                    }
+                    lines.push("")
+                }
+            }
+            .None => {}
+        }
+        match g.commits {
+            .Some(cs) => {
+                if cs.len() > 0u64 {
+                    let to_s = match g.to { .Some(v) => v.clone(), .None => "?" }
+                    lines.push("Upstream commits (${g.from} → ${to_s}):")
+                    lines.push("")
+                    let ci = 0u64
+                    while ci < cs.len() && ci < 50u64 {
+                        let c = cs[ci].clone()
+                        let fs = match c.files {
+                            .Some(fl) => if fl.len() > 0u64 { " (${join_strs(fl.view_of(), ", ")})" } else { "" },
+                            .None => "",
+                        }
+                        lines.push("- `${c.short_sha}` ${c.date} ${c.subject}${fs}")
+                        ci += 1u64
+                    }
+                    if cs.len() > 50u64 {
+                        lines.push("- … and ${cs.len() - 50u64} more commit(s) in `diff.json`")
+                    }
+                    lines.push("")
+                }
+            }
+            .None => {}
+        }
+        match g.diff_path {
+            .Some(dp) => {
+                let rel = path_relative(root.clone(), dp)
+                let r = if rel.len() == 0u64 { "." } else { rel }
+                lines.push("Scoped upstream diff: `${r}`")
+                lines.push("")
+            }
+            .None => {}
+        }
+        match g.agent_start {
+            .Some(as_info) => {
+                lines.push("Start from: ${as_info.description}")
+                lines.push("")
+            }
+            .None => {}
+        }
+        if g.outcome == "needs-agent" {
+            let is_up = match g.likely_upstreamed { .Some(b) => b, .None => false }
+            let to_s = match g.to { .Some(v) => v.clone(), .None => "?" }
+            if is_up {
+                lines.push("Next: upstream ${g.package}@${to_s} appears to already contain this graft's change. Confirm it (the Invariants hold on pristine upstream: run the project's tests without the graft), then run `graft mark ${g.id} --status upstreamed --history \"…\"` to set `.grafts/${g.id}/graft.md` to `upstreamed` with a History entry. Do not write a new variant.")
+                lines.push("")
+            } else {
+                let custom_next: Option<str> = match g.agent_start { .Some(as_info) => as_info.next.clone(), .None => .None }
+                match custom_next {
+                    .Some(nx) => {
+                        lines.push("Next: ${nx}")
+                        lines.push("")
+                    }
+                    .None => {
+                        lines.push("Next: follow the graft sync skill — read `.grafts/${g.id}/graft.md`, write a new variant for ${g.package}@${to_s}, and verify the Invariants with the project's tests.")
+                        lines.push("")
+                    }
+                }
+            }
+        }
+    }
+    join_strs(lines.view_of(), "\n")
+}

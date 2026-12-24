@@ -12,7 +12,7 @@ import { syncForkFromUpstreamEvent } from '../src/sync.ts';
 import type { CommandRunner, CommunityForkUpstreamUpdatedEvent, ExternalPublisher, StorageBucket, SyncRunRecord } from '../src/types.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const GRAFT_BIN = path.resolve(HERE, '../../cli/dist/bin.js');
+const GRAFT_BIN = path.resolve(HERE, '../../../dist/graft');
 
 const gitIn = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-c', 'user.name=tester', '-c', 'user.email=tester@example.com', '-c', 'init.defaultBranch=main', ...args], {
@@ -40,9 +40,9 @@ function createHostRunner(): CommandRunner {
           maxBuffer: 16 * 1024 * 1024,
         };
         const cb = (
-          err: (Error & { code?: number | string; killed?: boolean; signal?: NodeJS.Signals }) | null,
-          stdout: string,
-          stderr: string,
+          err: (Error & { code?: number | string | null; killed?: boolean; signal?: NodeJS.Signals | null }) | null,
+          stdout: string | Buffer,
+          stderr: string | Buffer,
         ) => {
           const exitCode = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
           resolve({
@@ -162,9 +162,8 @@ async function setupKodyFork(opts: { withGraft?: boolean; initialVersion?: strin
 
   if (opts.withGraft !== false) {
     execFileSync(
-      process.execPath,
+      GRAFT_BIN,
       [
-        GRAFT_BIN,
         'add',
         'upstream-sync',
         '--package',
@@ -225,7 +224,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
       policy: {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'branch',
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -246,7 +245,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
     await upsertForkPolicy(storage, {
       forkKodyId: '@brandontroberts/my-tool',
       mode: 'branch',
-      graftCommand: [process.execPath, GRAFT_BIN],
+      graftCommand: [GRAFT_BIN],
       workspaceRoot: fx.workspaceRoot,
     });
 
@@ -305,7 +304,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'publish',
         testCommand: 'exit 1',
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -325,7 +324,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'publish',
         testCommand: 'node -e "process.exit(0)"',
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -354,7 +353,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
       policy: {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'branch',
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -395,7 +394,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'branch',
         pushAgentBranch: false,
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -412,7 +411,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'branch',
         allowZeroConflictPackageJson: true,
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -442,7 +441,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         mode: 'branch',
         allowZeroConflictPackageJson: true,
         pushAgentBranch: false,
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -463,7 +462,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
       policy: {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'branch',
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -491,7 +490,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
           input.args[2] === 'github:brandonroberts/graft#latest'
         ) {
           seenNpx.push(input.args);
-          return real.run({ ...input, file: process.execPath, args: [GRAFT_BIN, ...input.args.slice(3)] });
+          return real.run({ ...input, file: GRAFT_BIN, args: input.args.slice(3) });
         }
         return real.run(input);
       },
@@ -530,7 +529,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'branch',
         agentCommand: 'node -e "process.exit(0)"',
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -562,7 +561,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
         forkKodyId: '@brandontroberts/my-tool',
         mode: 'branch',
         agentCommand: `"${process.execPath}" "${agentScript}"`,
-        graftCommand: [process.execPath, GRAFT_BIN],
+        graftCommand: [GRAFT_BIN],
         workspaceRoot: fx.workspaceRoot,
         updatedAt: '2026-11-24T01:00:00.000Z',
       },
@@ -666,7 +665,7 @@ describe('packages/kody (@brandontroberts/sync-fork)', () => {
     await upsertForkPolicy(storage, {
       forkKodyId: '@brandontroberts/my-tool',
       mode: 'publish',
-      graftCommand: [process.execPath, GRAFT_BIN],
+      graftCommand: [GRAFT_BIN],
       workspaceRoot: fx.workspaceRoot,
     });
 

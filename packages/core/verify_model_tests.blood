@@ -1,0 +1,236 @@
+// Formal model-checking & property-based verification of Graft's core safety laws
+// using Blood's `pkg/verify` finite-state explorer and shrinking property runner.
+namespace graft.core;
+
+// --- Model 1: Transactional Sync + Rollback + Fail-Loudly Safety Model ---------------------------
+
+@derive(Eq, Hash, Show)
+priv struct SyncState {
+    phase: u8          // 0=Idle, 1=StaticChecked, 2=SnapshotTaken, 3=ConfigMutated, 4=Finished
+    dry_run: bool
+    anchors_ok: bool
+    regen_registered: bool
+    snapshot_taken: bool
+    config_dirty: bool
+    install_succeeded: bool
+    verified_bumped: bool
+    outcome_green: bool
+}
+
+@derive(Eq, Hash, Show)
+priv enum SyncAction {
+    StartReal
+    StartDryRun
+    StaticPass
+    StaticFail
+    RegenWriteAndPass
+    RegenFail
+    TakeSnapshot
+    MutateConfig
+    InstallPass
+    InstallFailAndRollback
+    FinishGreen
+    FinishNeedsAgent
+    RollbackRegen
+}
+
+priv struct SyncTxnModel {}
+
+impl verify.Model<SyncState, SyncAction> for SyncTxnModel {
+    fn init(_m: SyncTxnModel, mut out: Vec<SyncState>) {
+        out.push(SyncState {
+            phase: 0u8,
+            dry_run: false,
+            anchors_ok: false,
+            regen_registered: false,
+            snapshot_taken: false,
+            config_dirty: false,
+            install_succeeded: false,
+            verified_bumped: false,
+            outcome_green: false,
+        })
+    }
+
+    fn actions(_m: SyncTxnModel, s: SyncState, mut out: Vec<SyncAction>) {
+        if s.phase == 0u8 {
+            out.push(SyncAction.StartReal)
+            out.push(SyncAction.StartDryRun)
+            return
+        }
+        if s.phase == 1u8 {
+            if !s.anchors_ok {
+                out.push(SyncAction.StaticPass)
+                out.push(SyncAction.StaticFail)
+                out.push(SyncAction.RegenWriteAndPass)
+                out.push(SyncAction.RegenFail)
+            } else if s.dry_run {
+                out.push(SyncAction.FinishGreen)
+            } else {
+                out.push(SyncAction.TakeSnapshot)
+            }
+            return
+        }
+        if s.phase == 2u8 {
+            out.push(SyncAction.MutateConfig)
+            return
+        }
+        if s.phase == 3u8 {
+            out.push(SyncAction.InstallPass)
+            out.push(SyncAction.InstallFailAndRollback)
+            return
+        }
+    }
+
+    fn step(_m: SyncTxnModel, s: SyncState, a: SyncAction) -> Option<SyncState> {
+        let next = s.clone()
+        match a {
+            SyncAction.StartReal => {
+                next.phase = 1u8
+                next.dry_run = false
+                .Some(next)
+            }
+            SyncAction.StartDryRun => {
+                next.phase = 1u8
+                next.dry_run = true
+                .Some(next)
+            }
+            SyncAction.StaticPass => {
+                next.anchors_ok = true
+                .Some(next)
+            }
+            SyncAction.StaticFail => {
+                next.anchors_ok = false
+                next.outcome_green = false
+                next.phase = 4u8
+                .Some(next)
+            }
+            SyncAction.RegenWriteAndPass => {
+                next.anchors_ok = true
+                next.regen_registered = !next.dry_run
+                .Some(next)
+            }
+            SyncAction.RegenFail => {
+                next.anchors_ok = false
+                next.regen_registered = false
+                next.outcome_green = false
+                next.phase = 4u8
+                .Some(next)
+            }
+            SyncAction.TakeSnapshot => {
+                next.snapshot_taken = true
+                next.phase = 2u8
+                .Some(next)
+            }
+            SyncAction.MutateConfig => {
+                next.config_dirty = true
+                next.phase = 3u8
+                .Some(next)
+            }
+            SyncAction.InstallPass => {
+                next.install_succeeded = true
+                next.config_dirty = false
+                next.verified_bumped = !next.dry_run
+                next.outcome_green = true
+                next.phase = 4u8
+                .Some(next)
+            }
+            SyncAction.InstallFailAndRollback => {
+                // WorkspaceSnapshot.restore() clears config_dirty, and RegenRollback clears regen_registered.
+                next.install_succeeded = false
+                next.config_dirty = false
+                next.regen_registered = false
+                next.outcome_green = false
+                next.phase = 4u8
+                .Some(next)
+            }
+            SyncAction.FinishGreen => {
+                next.outcome_green = true
+                next.verified_bumped = !next.dry_run
+                next.phase = 4u8
+                .Some(next)
+            }
+            SyncAction.FinishNeedsAgent => {
+                next.outcome_green = false
+                next.regen_registered = false
+                next.phase = 4u8
+                .Some(next)
+            }
+            SyncAction.RollbackRegen => {
+                next.regen_registered = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: SyncTxnModel, s: SyncState, mut broken: Vec<verify.FailureId>) {
+        // Law 1: Dry-run NEVER mutates config, registers regenerated variants, or bumps verified.
+        if s.dry_run && (s.config_dirty || s.regen_registered || s.verified_bumped) {
+            broken.push(verify.FailureId.invariant("dry_run_purity", verify.FailureKind.Custom("dry-run mutated state")))
+        }
+        // Law 2: Config mutation NEVER occurs without a prior snapshot.
+        if s.config_dirty && !s.snapshot_taken {
+            broken.push(verify.FailureId.invariant("snapshot_before_mutate", verify.FailureKind.Custom("mutated config without snapshot")))
+        }
+        // Law 3: Terminal non-green states NEVER leave dirty config, registered regen variants, or bumped verified.
+        if s.phase == 4u8 && !s.outcome_green && (s.config_dirty || s.regen_registered || s.verified_bumped) {
+            broken.push(verify.FailureId.invariant("fail_clean_rollback", verify.FailureKind.Custom("non-green terminal state left dirty mutations")))
+        }
+        // Law 4: Fail loudly — verified is NEVER bumped unless anchors matched.
+        if s.verified_bumped && !s.anchors_ok {
+            broken.push(verify.FailureId.invariant("fail_loudly_anchors", verify.FailureKind.Custom("verified bumped without matching anchors")))
+        }
+    }
+}
+
+test "verify model: sync transaction rollback and fail-loudly invariants" {
+    let sp = verify.spec<SyncTxnModel, SyncState, SyncAction>(SyncTxnModel {})
+    let _space = sp.explore(verify.ExploreOptions {
+        name: "graft-sync-txn-safety",
+        max_states: .Some(1000u64),
+        max_depth: .Some(16u64),
+        deadlock: false,
+    })
+}
+
+test "verify property: semver range narrowing stays disjoint and satisfiable" {
+    verify.property(verify.TrialOptions { seed: 42u64, trials: 100u64, name: "semver-range-narrowing" }, |mut t: std.Tape| -> bool {
+        let a_maj = t.uint_span(1u64, 10u64)
+        let b_delta = t.uint_span(1u64, 5u64)
+        let b_maj = a_maj + b_delta
+        let old_range = ">=${a_maj}.0.0"
+        let new_range = ">=${b_maj}.0.0"
+        if !graft.spec.scheme_intersects("npm", old_range.clone(), new_range.clone()) {
+            return false
+        }
+        let min_v = match graft.spec.scheme_min_version("npm", new_range.clone()) {
+            .Some(m) => m,
+            .None => return false,
+        }
+        let narrowed = graft.spec.scheme_cap_below("npm", old_range, min_v)
+        let ok_sat = graft.spec.scheme_satisfiable("npm", narrowed.clone())
+        let ok_disjoint = !graft.spec.scheme_intersects("npm", narrowed.clone(), new_range)
+        let ok_old_covered = graft.spec.scheme_satisfies("npm", "${a_maj}.0.0", narrowed)
+        ok_sat && ok_disjoint && ok_old_covered
+    })
+}
+
+test "verify property: unified patch apply + reverse round-trip" {
+    verify.property(verify.TrialOptions { seed: 1337u64, trials: 60u64, name: "patch-apply-reverse-rt" }, |mut t: std.Tape| -> bool {
+        let k = t.uint_span(1u64, 1000u64)
+        let before = "line1\nval = ${k}\nline3\n"
+        let after = "line1\nval = ${k + 1u64}\nline3\n"
+        let patch_txt = graft.patchfile.unified_diff_text("a.txt", "a.txt", before.clone(), after.clone(), 3u64)
+        let patches = graft.patchfile.parse_patch_file(patch_txt)
+        if patches.len() != 1u64 { return false }
+        let applied = match graft.patchfile.apply_file_patch(before.clone(), patches[0u64].clone()) {
+            .Some(s) => s,
+            .None => return false,
+        }
+        if applied != after { return false }
+        let reversed = match graft.patchfile.reverse_file_patch(applied, patches[0u64].clone()) {
+            .Some(s) => s,
+            .None => return false,
+        }
+        reversed == before
+    })
+}

@@ -2,9 +2,11 @@
 // as installed with its graft applied, loads as native ESM (no CommonJS) and behaves exactly
 // like the pristine CommonJS release.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export { assert };
 export const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -37,9 +39,12 @@ export function installedDir(require, pkg) {
 
 /** Pristine published copy of pkg@version (Graft's upstream cache), loadable with require(). */
 export async function pristine(pkg, version) {
-  const { NpmUpstreamSource } = await import(pathToFileURL(path.join(repoRoot, 'packages/core/dist/index.js')).href);
-  const source = new NpmUpstreamSource({ root: repoRoot, cacheDir: path.join(repoRoot, '.grafts/.cache') });
-  const dir = await source.resolve(pkg, version);
+  const dir = path.join(repoRoot, '.grafts/.cache/npm', `${pkg.replaceAll('/', '+')}@${version}`);
+  if (!existsSync(path.join(dir, 'package.json'))) {
+    await mkdir(dir, { recursive: true });
+    const { default: pacote } = await import('pacote');
+    await pacote.extract(`${pkg}@${version}`, dir);
+  }
   return { dir, require: createRequire(path.join(dir, 'package.json')) };
 }
 

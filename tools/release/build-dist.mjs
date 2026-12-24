@@ -1,18 +1,56 @@
 #!/usr/bin/env node
 // Builds the standalone, zero-dependency distribution tree pushed to the `latest` branch
-// (and tagged with its UTC timestamp). Everything needed to run the `graft` CLI, install the
-// `graft-sync` skill, and invoke the GitHub Action lives in this tree.
+// (and tagged with its UTC timestamp). Everything needed to run the native Blood `graft` CLI,
+// install the `graft-sync` skill, and invoke the GitHub Action lives in this tree.
 //
 //   node tools/release/build-dist.mjs [--out .dist-branch] [--timestamp YYYYMMDDTHHMMSSZ] [--commit <sha>]
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { isBuiltin } from 'node:module';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rolldown } from 'rolldown';
 import { packageReadme } from '../package-readme/package-readme.mjs';
 
 const TIMESTAMP_RE = /^\d{8}T\d{6}Z$/;
+
+const CLI_META = {
+  name: '@graftsync/cli',
+  description: 'Agent-first tooling for keeping local modifications to upstream software in sync',
+  license: 'MIT',
+  homepage: 'https://github.com/brandonroberts/graft#readme',
+  bugs: 'https://github.com/brandonroberts/graft/issues',
+  keywords: ['graft', 'patch', 'patches', 'fork', 'upstream', 'agent', 'blood'],
+  engines: {
+    node: '^22.22.2 || ^24.15.0 || >=26.0.0',
+    bun: '>=1.4.0',
+  },
+};
+
+const BIN_LAUNCHER = `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const pkgVersion = (() => {
+  try {
+    return JSON.parse(readFileSync(path.resolve(dir, '../package.json'), 'utf8')).version ?? '';
+  } catch {
+    return '';
+  }
+})();
+
+const nativeBin = path.join(dir, process.platform === 'win32' ? 'graft.exe' : 'graft');
+const result = spawnSync(nativeBin, process.argv.slice(2), {
+  stdio: 'inherit',
+  env: pkgVersion ? { ...process.env, GRAFT_VERSION: process.env.GRAFT_VERSION || pkgVersion } : process.env,
+});
+if (result.error) {
+  console.error(\`graft: failed to launch native binary \${nativeBin}: \${result.error.message}\`);
+  process.exit(2);
+}
+process.exit(result.status ?? (result.signal ? 1 : 0));
+`;
 
 /** Format a Date as a compact UTC timestamp suitable for git tags and semver prereleases (YYYYMMDDTHHMMSSZ). */
 export function formatTimestamp(date = new Date()) {
@@ -39,62 +77,38 @@ function headCommit(root) {
 }
 
 /**
- * Bundle `@graftsync/cli` and copy the GitHub Action, skill, plugin metadata, LICENSE, and
- * link-rewritten README into `outDir` so the directory can be committed directly to the `latest`
- * distribution branch.
+ * Package the compiled native Blood `graft` binary (+ thin zero-dependency `dist/bin.js` launcher
+ * and freestanding WASM artifact) alongside the GitHub Action, skill, plugin metadata, LICENSE,
+ * and link-rewritten README into `outDir` so the directory can be committed directly to the
+ * `latest` distribution branch.
  */
 export async function buildDist({ root, outDir, timestamp = formatTimestamp(), commit = headCommit(root) }) {
   if (!isValidTimestamp(timestamp)) {
     throw new Error(`invalid timestamp "${timestamp}": expected YYYYMMDDTHHMMSSZ (UTC)`);
   }
-  const entry = path.join(root, 'packages/cli/dist/bin.js');
-  if (!existsSync(entry)) {
-    throw new Error(`built CLI entrypoint not found at ${entry}; run \`pnpm build\` first`);
+  const nativeSrc = path.join(root, process.platform === 'win32' ? 'dist/graft.exe' : 'dist/graft');
+  if (!existsSync(nativeSrc)) {
+    throw new Error(`built native CLI not found at ${nativeSrc}; run \`pnpm build\` first`);
   }
 
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(path.join(outDir, 'dist'), { recursive: true });
 
-  const inlineGraftLazyRequires = {
-    name: 'inline-graft-lazy-requires',
-    transform(code) {
-      if (!code.includes('__graft_lazy')) return null;
-      return code.replace(
-        /let __graft_lazy(\d+)_value;\s*const __graft_lazy\1\s*=\s*\(\)\s*=>\s*\(__graft_lazy\1_value\s*\?\?=\s*require\((['"])([^'"]+)\2\)\)/g,
-        'import __graft_lazy$1_mod from $2$3$2; const __graft_lazy$1 = () => __graft_lazy$1_mod',
-      );
-    },
-  };
+  const nativeName = process.platform === 'win32' ? 'graft.exe' : 'graft';
+  const nativeDest = path.join(outDir, 'dist', nativeName);
+  cpSync(nativeSrc, nativeDest);
+  chmodSync(nativeDest, 0o755);
 
-  const bundle = await rolldown({
-    input: entry,
-    platform: 'node',
-    // Keep Node built-ins external; jiti is lazily imported only by Project.loadModule (which falls back to native ESM import).
-    external: [/^node:/, 'jiti'],
-    plugins: [inlineGraftLazyRequires],
-  });
-  const { output } = await bundle.generate({
-    format: 'esm',
-    codeSplitting: false,
-    minify: true,
-  });
-  await bundle.close();
-
-  const chunk = output.find((item) => item.type === 'chunk');
-  if (!chunk) throw new Error('rolldown produced no output chunk');
-  const leaked = chunk.imports.filter((spec) => !isBuiltin(spec));
-  if (leaked.length) {
-    throw new Error(`dist bundle contains non-builtin static imports: ${leaked.join(', ')}`);
-  }
-  if (/require\(["']\.\.?\//.test(chunk.code)) {
-    throw new Error('dist bundle contains unresolved relative require() calls');
+  const wasmSrc = path.join(root, 'packages/kody/wasm/graft_kody.wasm');
+  if (existsSync(wasmSrc)) {
+    cpSync(wasmSrc, path.join(outDir, 'dist/graft_kody.wasm'));
   }
 
   const binPath = path.join(outDir, 'dist/bin.js');
-  writeFileSync(binPath, chunk.code, 'utf8');
+  writeFileSync(binPath, BIN_LAUNCHER, 'utf8');
   chmodSync(binPath, 0o755);
 
-  // Ship SKILL.md next to dist/bin.js (for `graft init --agent`), under packages/skill/ (for packages/action),
+  // Ship SKILL.md next to dist/graft (for `graft init --agent`), under packages/skill/ (for packages/action),
   // and under skills/graft-sync/ (for `npx skills add`).
   const skillSrc = path.join(root, 'packages/skill/SKILL.md');
   const skillContent = readFileSync(skillSrc, 'utf8');
@@ -133,21 +147,20 @@ export async function buildDist({ root, outDir, timestamp = formatTimestamp(), c
   );
 
   // Root package.json for branch-based installation (`github:brandonroberts/graft#latest` or `#<timestamp>`).
-  const cliPkg = JSON.parse(readFileSync(path.join(root, 'packages/cli/package.json'), 'utf8'));
   const distPkg = {
-    name: cliPkg.name,
+    name: CLI_META.name,
     version,
-    description: cliPkg.description,
+    description: CLI_META.description,
     type: 'module',
-    license: cliPkg.license,
+    license: CLI_META.license,
     repository: {
       type: 'git',
       url: 'git+https://github.com/brandonroberts/graft.git',
     },
-    homepage: cliPkg.homepage,
-    bugs: cliPkg.bugs,
-    keywords: cliPkg.keywords,
-    engines: cliPkg.engines,
+    homepage: CLI_META.homepage,
+    bugs: CLI_META.bugs,
+    keywords: CLI_META.keywords,
+    engines: CLI_META.engines,
     bin: {
       graft: './dist/bin.js',
     },
@@ -161,7 +174,7 @@ export async function buildDist({ root, outDir, timestamp = formatTimestamp(), c
     version,
     timestamp,
     sourceCommit: commit ?? null,
-    bundleBytes: Buffer.byteLength(chunk.code, 'utf8'),
+    bundleBytes: statSync(nativeDest).size,
   };
 }
 

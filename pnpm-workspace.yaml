@@ -1,6 +1,7 @@
 packages:
-  - packages/*
-  - packages/adapters/*
+  - packages/action
+  - packages/kody
+  - packages/skill
   - examples/*
 patchedDependencies:
   pacote: .grafts/pacote-esm/variants/v22.patch

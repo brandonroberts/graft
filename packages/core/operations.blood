@@ -1,0 +1,1191 @@
+// Core Graft operations: adapter dispatch, check, apply, diff, update/mark, delete,
+// recordVariant, status, applyToProject, applyInstalled, capture, init, setupAgent, add,
+// outdated, and replay.
+namespace graft.core;
+
+// --- Mechanism dispatch --------------------------------------------------------------------------
+
+pub fn adapter_check_anchors(project: Project, g: Graft, version: str) -> AnchorReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "patch" { return patch_check_anchors(project, g, version)? }
+    if mech == "fork" { return fork_check_anchors(project, g, version)? }
+    if mech == "watch" { return watch_check_anchors(project, g, version)? }
+    fail graft_error("adapter/unknown", "unknown mechanism \"${mech}\" (available: ${available_mechanisms()})")
+}
+
+pub fn adapter_check_installed(project: Project, g: Graft, version: str) -> InstalledCheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "patch" { return patch_check_installed(project, g, version)? }
+    if mech == "fork" { return fork_check_installed(project, g, version)? }
+    InstalledCheckReport { errors: Vec.new(), warnings: Vec.new() }
+}
+
+pub fn adapter_apply(project: Project, g: Graft, options: ApplyOptions) -> ApplyResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "patch" { return patch_apply(project, g, options)? }
+    if mech == "fork" { return fork_apply(project, g, options)? }
+    if mech == "watch" { return watch_apply(project, g, options)? }
+    fail graft_error("adapter/unknown", "unknown mechanism \"${mech}\" (available: ${available_mechanisms()})")
+}
+
+pub fn adapter_scope_diff(project: Project, g: Graft, from: str, to: str) -> ScopedDiff needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "patch" { return patch_scope_diff(project, g, from, to)? }
+    if mech == "fork" { return fork_scope_diff(project, g, from, to)? }
+    if mech == "watch" { return watch_scope_diff(project, g, from, to)? }
+    fail graft_error("adapter/unknown", "unknown mechanism \"${mech}\" (available: ${available_mechanisms()})")
+}
+
+pub fn adapter_before_install(project: Project, g: Graft, version: str) -> BeforeInstallResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "patch" { return patch_before_install(project, g, version)? }
+    if mech == "fork" { return fork_before_install(project, g, version)? }
+    if mech == "watch" {
+        fail graft_error("apply/standalone", "graft \"${g.id}\": mechanism \"watch\" installs nothing; nothing to apply")
+    }
+    fail graft_error("adapter/unknown", "unknown mechanism \"${mech}\" (available: ${available_mechanisms()})")
+}
+
+pub fn adapter_after_install(project: Project, g: Graft) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "patch" {
+        patch_after_install(project, g)?
+    }
+}
+
+pub fn adapter_unconfigure(project: Project, g: Graft) -> UnconfigureResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "patch" { return patch_unconfigure(project, g)? }
+    if mech == "fork" { return fork_unconfigure(project, g)? }
+    if mech == "watch" { return watch_unconfigure(project, g) }
+    fail graft_error("delete/unsupported", "the \"${mech}\" mechanism can't remove its configuration from the project, so graft \"${g.id}\" can't be deleted safely")
+}
+
+pub fn adapter_validate_variant(project: Project, g: Graft, variant: ResolvedVariant) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "fork" {
+        fork_validate_variant(project, g, variant)?
+    }
+}
+
+pub fn adapter_prepare_agent(project: Project, g: Graft, version: str) -> Option<AgentStart> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "fork" { return fork_prepare_agent(project, g, version)? }
+    if mech == "watch" { return .Some(watch_prepare_agent(g, version)) }
+    .None
+}
+
+pub fn adapter_newer_version(project: Project, g: Graft, tags: [str]) -> Option<OutdatedCandidate> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "fork" { return fork_newer_version(project, g)? }
+    if mech == "watch" { return watch_newer_version(project, g, tags)? }
+    .None
+}
+
+pub fn adapter_workspace(project: Project, g: Graft, version: str) -> Option<WorkspaceResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "fork" { return .Some(fork_workspace(project, g, version)?) }
+    .None
+}
+
+pub fn adapter_records_in_result(project: Project, g: Graft, version: str) -> bool needs { std.sys.Fs } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "fork" { return fork_records_in_result(project, g, version)? }
+    false
+}
+
+pub fn adapter_after_verified(
+    project: Project,
+    g: Graft,
+    version: str,
+    update: Option<GraftUpdate>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let mech = g.frontmatter.mechanism.clone()
+    if mech == "fork" {
+        fork_after_verified(project, g, version, update)?
+    }
+}
+
+// --- Core single-graft operations ----------------------------------------------------------------
+
+pub fn resolve_version(project: Project, g: Graft, version_opt: Option<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let eco = graft_ecosystem(g.clone())
+    match version_opt {
+        .Some(raw) => {
+            let v = normalize_ecosystem_version(eco.clone(), raw)
+            if !graft.spec.scheme_valid(eco.clone(), v.clone()) {
+                fail graft_error("version/invalid", "\"${v}\" is not a valid ${graft.spec.scheme_label(eco)} version")
+            }
+            return v
+        }
+        .None => {}
+    }
+    match project_current_version(project, g.clone())? {
+        .Some(v) => v,
+        .None => fail graft_error("upstream/not-installed", "${g.frontmatter.rootstock.package} is not installed; pass an explicit version"),
+    }
+}
+
+pub fn check_graft_with_installed(project: Project, g: Graft, version: str) -> AnchorReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let report = adapter_check_anchors(project.clone(), g.clone(), version.clone())?
+    if report.ok {
+        let installed = adapter_check_installed(project, g, version)?
+        if installed.errors.len() > 0u64 {
+            for e in installed.errors { report.errors.push(e.clone()) }
+        }
+        if installed.warnings.len() > 0u64 {
+            let ws: Vec<str> = match report.warnings { .Some(xs) => xs, .None => Vec.new() }
+            for w in installed.warnings { ws.push(w.clone()) }
+            report.warnings = .Some(ws)
+        }
+        let all_ok = true
+        for a in report.anchors { if !a.matched { all_ok = false; break } }
+        report.ok = report.errors.len() == 0u64 && all_ok
+    }
+    report
+}
+
+pub fn check_anchors(project: Project, id: str, version_opt: Option<str>) -> AnchorReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let g = project_get(project.clone(), id, false)?
+    let v = resolve_version(project.clone(), g.clone(), version_opt)?
+    check_graft_with_installed(project, g, v)?
+}
+
+pub fn apply_graft(project: Project, id: str, options: ApplyOptions) -> ApplyResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let g = project_get(project.clone(), id, false)?
+    let v = resolve_version(project.clone(), g.clone(), options.version.clone())?
+    let next_opts = ApplyOptions { version: .Some(v), out_dir: options.out_dir.clone() }
+    adapter_apply(project, g, next_opts)?
+}
+
+pub fn scope_diff(project: Project, id: str, from_opt: Option<str>, to_opt: Option<str>) -> ScopedDiff needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let g = project_get(project.clone(), id, false)?
+    let from = match from_opt { .Some(f) => f, .None => g.frontmatter.rootstock.verified.clone() }
+    let to = resolve_version(project.clone(), g.clone(), to_opt)?
+    adapter_scope_diff(project, g, from, to)?
+}
+
+pub fn update_graft(project: Project, id: str, input: GraftUpdate) -> Graft needs { std.sys.Fs, std.sys.Clock } fails { GraftError } {
+    let g = project_get(project.clone(), id.clone(), true)?
+    match input.status {
+        .Some(st) => {
+            match graft.spec.status_from_str(st.clone()) {
+                .None => fail graft_error("status/invalid", "invalid status \"${st}\" (expected applied | conflicted | upstreamed | obsolete)"),
+                .Some(_) => {}
+            }
+        }
+        .None => {}
+    }
+    let eco = graft_ecosystem(g.clone())
+    match input.verified {
+        .Some(ver) => {
+            if !graft.spec.scheme_valid(eco.clone(), ver.clone()) {
+                fail graft_error("version/invalid", "\"${ver}\" is not a valid ${graft.spec.scheme_label(eco)} version")
+            }
+        }
+        .None => {}
+    }
+    let original = read_text_or_err(g.file.clone())?
+    let doc = try { graft.spec.editor_new(original)? } catch { e => {
+        fail graft_error("graft/invalid", "graft \"${g.id}\": ${e.msg}")
+    } }
+    match input.status { .Some(st) => graft.spec.editor_set_status(mut doc, st), .None => {} }
+    match input.verified { .Some(ver) => graft.spec.editor_set_verified(mut doc, ver), .None => {} }
+    match input.history { .Some(h) => graft.spec.editor_append_history(mut doc, h, today_utc_date()), .None => {} }
+    write_text_atomic(g.file, graft.spec.editor_to_string(doc))?
+    project_get(project, id, true)?
+}
+
+priv fn line_mentions_graft_ref(line: str, needle: str) -> bool {
+    let pos = 0u64
+    while pos < line.len() {
+        match index_of_str(line.clone(), needle.clone(), pos) {
+            .Some(idx) => {
+                let after = idx + needle.len()
+                if after >= line.len() { return true }
+                let c = line.byte(after)
+                if c == '/' || c == '"' || c == '\'' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+                    || c == ',' || c == ';' || c == ')' || c == '}' {
+                    return true
+                }
+                pos = idx + 1u64
+            }
+            .None => return false,
+        }
+    }
+    false
+}
+
+pub fn graft_references(project: Project, g: Graft, extra: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let needle = "${GRAFTS_DIR}/${g.id}"
+    let cands: Vec<str> = Vec.new()
+    let defaults = [
+        "package.json",
+        "pnpm-workspace.yaml",
+        ".yarnrc.yml",
+        "Cargo.toml",
+        ".cargo/config.toml",
+        "go.mod",
+        "go.work",
+        "pyproject.toml",
+        "requirements.txt",
+    ]
+    for f in defaults {
+        let p = path_join(project.root.clone(), f.clone())
+        if !vec_contains_str(cands.view_of(), p.clone()) { cands.push(p) }
+    }
+    match config_eco_str(project.config.clone(), "cargo", "manifest") {
+        .Some(m) => {
+            let p = path_resolve_from(project.root.clone(), m)
+            if !vec_contains_str(cands.view_of(), p.clone()) { cands.push(p) }
+        }
+        .None => {}
+    }
+    match config_eco_str(project.config.clone(), "go", "module") {
+        .Some(m) => {
+            let d = path_resolve_from(project.root.clone(), m)
+            let p1 = path_join(d.clone(), "go.mod")
+            let p2 = path_join(d, "go.work")
+            if !vec_contains_str(cands.view_of(), p1.clone()) { cands.push(p1) }
+            if !vec_contains_str(cands.view_of(), p2.clone()) { cands.push(p2) }
+        }
+        .None => {}
+    }
+    match config_eco_str(project.config.clone(), "pypi", "requirements") {
+        .Some(r) => {
+            let p = path_resolve_from(project.root.clone(), r)
+            if !vec_contains_str(cands.view_of(), p.clone()) { cands.push(p) }
+        }
+        .None => {}
+    }
+    for e in extra {
+        let p = resolve_abs(e.clone())
+        if !vec_contains_str(cands.view_of(), p.clone()) { cands.push(p) }
+    }
+    let found: Vec<str> = Vec.new()
+    let dir_pfx = "${g.dir}/"
+    for file in cands {
+        if file == g.dir || starts_with_str(file.clone(), dir_pfx.clone()) { continue }
+        if !is_file(file.clone()) { continue }
+        let txt = match read_text_opt(file.clone()) { .Some(t) => t, .None => continue }
+        if txt.len() > 5_000_000u64 { continue }
+        let rel = path_relative(project.root.clone(), file.clone())
+        let lines = split_lines_vec(txt)
+        let i = 0u64
+        while i < lines.len() {
+            if line_mentions_graft_ref(lines[i].clone(), needle.clone()) {
+                found.push("${rel}:${i + 1u64}: ${trim_str(lines[i].clone())}")
+            }
+            i += 1u64
+        }
+    }
+    found
+}
+
+pub fn delete_graft(
+    project: Project,
+    id: str,
+    status_opt: Option<str>,
+    install: bool,
+) -> DeleteGraftResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let g = project_get(project.clone(), id.clone(), true)?
+    match status_opt {
+        .Some(st) => {
+            match graft.spec.status_from_str(st.clone()) {
+                .None => fail graft_error("status/invalid", "invalid status \"${st}\" (expected applied | conflicted | upstreamed | obsolete)"),
+                .Some(_) => {}
+            }
+        }
+        .None => {}
+    }
+    let status = match status_opt { .Some(s) => s.clone(), .None => g.frontmatter.status.clone() }
+    if status == "applied" || status == "conflicted" {
+        fail graft_error(
+            "delete/active",
+            "graft \"${id}\" is ${status}; only a retired graft can be deleted — retire it with --status upstreamed or --status obsolete",
+        )
+    }
+    let unwired = adapter_unconfigure(project.clone(), g.clone())?
+    let leftovers = graft_references(project.clone(), g.clone(), unwired.files.view_of())
+    if leftovers.len() > 0u64 {
+        let bullets: Vec<str> = Vec.new()
+        for l in leftovers { bullets.push("  - ${l}") }
+        fail graft_error(
+            "delete/references",
+            "graft \"${id}\" is still referenced after removing its configuration, so its directory was not deleted:\n${join_strs(bullets.view_of(), "\n")}\nRemove these references, then run the delete again.",
+        )
+    }
+    remove_tree_quiet(g.dir.clone())
+    let rel_files: Vec<str> = Vec.new()
+    for f in unwired.files {
+        rel_files.push(path_relative(project.root.clone(), resolve_abs(f.clone())))
+    }
+    let eco = graft_ecosystem(g.clone())
+    let eco_out: Option<str> = if g.frontmatter.rootstock.ecosystem.len() > 0u64 { .Some(g.frontmatter.rootstock.ecosystem.clone()) } else { .None }
+    let install_cmd: Option<str> = .None
+    let needs_reinstall = false
+    if unwired.reinstall {
+        if !install {
+            needs_reinstall = true
+        } else {
+            install_cmd = .Some(ecosystem_reinstall(project.clone(), eco)?)
+        }
+    }
+    DeleteGraftResult {
+        id: id.clone(),
+        package: g.frontmatter.rootstock.package.clone(),
+        ecosystem: eco_out,
+        mechanism: g.frontmatter.mechanism.clone(),
+        status,
+        deleted: path_relative(project.root, g.dir),
+        files: rel_files,
+        install_command: install_cmd,
+        needs_reinstall,
+        notes: unwired.notes,
+    }
+}
+
+pub fn record_variant(
+    project: Project,
+    id: str,
+    input: VariantInput,
+    verify_version: Option<str>,
+    note: Option<str>,
+) -> RecordVariantResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let g = project_get(project.clone(), id.clone(), false)?
+    let mech = g.frontmatter.mechanism.clone()
+    if is_variantless_mechanism(mech.clone()) {
+        fail graft_error("variant/unsupported", "mechanism \"${mech}\" does not use variants")
+    }
+    let eco = graft_ecosystem(g.clone())
+    if !graft.spec.scheme_valid_range(eco.clone(), input.range.clone()) {
+        fail graft_error("variant/invalid-range", "\"${input.range}\" is not a valid ${graft.spec.scheme_label(eco)} range")
+    }
+    match verify_version {
+        .Some(vv) => {
+            if !graft.spec.scheme_satisfies(eco.clone(), vv.clone(), input.range.clone()) {
+                fail graft_error(
+                    "variant/verify-out-of-range",
+                    "verify version ${vv} is not in the new variant's range \"${input.range}\"; verify at a version the variant covers",
+                )
+            }
+        }
+        .None => {}
+    }
+    let module_path = path_resolve_from(g.dir.clone(), input.module.clone())
+    if !starts_with_str(module_path.clone(), "${g.dir}/") {
+        fail graft_error("variant/outside-graft", "variant module must live inside ${g.dir}")
+    }
+    if !file_exists(module_path.clone()) {
+        fail graft_error("variant/not-found", "variant module not found: ${module_path}")
+    }
+    let module_ref = "./${path_relative(g.dir.clone(), module_path.clone())}"
+    for v in g.frontmatter.variants {
+        if path_resolve_from(g.dir.clone(), v.module.clone()) == module_path {
+            fail graft_error(
+                "variant/exists",
+                "${module_ref} is already registered; never edit an existing variant — write a new module for the new range",
+            )
+        }
+    }
+
+    let range_updates: Vec<graft.spec.RangeUpdate> = Vec.new()
+    let narrowed: Vec<NarrowedVariant> = Vec.new()
+    let new_min = graft.spec.scheme_min_version(eco.clone(), input.range.clone())
+    let idx = 0u64
+    while idx < g.frontmatter.variants.len() {
+        let v = g.frontmatter.variants[idx].clone()
+        if graft.spec.scheme_intersects(eco.clone(), v.range.clone(), input.range.clone()) {
+            let capped_opt: Option<str> = match new_min {
+                .Some(nm) => .Some(graft.spec.scheme_cap_below(eco.clone(), v.range.clone(), nm.clone())),
+                .None => .None,
+            }
+            let can_narrow = match capped_opt {
+                .Some(cap) => input.narrow
+                    && graft.spec.scheme_satisfiable(eco.clone(), cap.clone())
+                    && !graft.spec.scheme_intersects(eco.clone(), cap, input.range.clone()),
+                .None => false,
+            }
+            if !can_narrow {
+                fail graft_error(
+                    "variant/overlap",
+                    "range \"${input.range}\" overlaps existing variant ${v.module} (\"${v.range}\") and cannot be narrowed automatically; choose a disjoint range",
+                )
+            }
+            let cap = match capped_opt { .Some(c) => c, .None => "" }
+            range_updates.push(graft.spec.RangeUpdate { index: idx, range: cap.clone() })
+            narrowed.push(NarrowedVariant { module: v.module, from: v.range, to: cap })
+        }
+        idx += 1u64
+    }
+
+    let resolved_new = ResolvedVariant { range: input.range.clone(), module: module_ref.clone(), path: module_path }
+    adapter_validate_variant(project.clone(), g.clone(), resolved_new)?
+
+    let hist = "Added variant ${module_ref} for \"${input.range}\"."
+    if narrowed.len() > 0u64 {
+        let parts: Vec<str> = Vec.new()
+        for n in narrowed { parts.push("${n.module} to \"${n.to}\"") }
+        hist = "${hist} Narrowed ${join_strs(parts.view_of(), ", ")}."
+    }
+    match note { .Some(nt) => { if nt.len() > 0u64 { hist = "${hist} ${nt}" } }, .None => {} }
+
+    let original = read_text_or_err(g.file.clone())?
+    let doc = try { graft.spec.editor_new(original.clone())? } catch { e => {
+        fail graft_error("graft/invalid", "graft \"${g.id}\": ${e.msg}")
+    } }
+    graft.spec.editor_add_variant(mut doc, graft.spec.VariantRef { range: input.range.clone(), module: module_ref }, range_updates.view_of())
+    graft.spec.editor_append_history(mut doc, hist, today_utc_date())
+    write_text_atomic(g.file.clone(), graft.spec.editor_to_string(doc))?
+
+    let res = try {
+        let updated = project_get(project.clone(), id.clone(), false)?
+        let anchors_opt: Option<AnchorReport> = match verify_version {
+            .Some(vv) => {
+                let rep = adapter_check_anchors(project.clone(), updated.clone(), vv.clone())?
+                if !rep.ok {
+                    fail graft_error(
+                        "variant/anchors-miss",
+                        "variant does not match ${updated.frontmatter.rootstock.package}@${vv}: ${summarize_misses(rep, 10u64)}",
+                    )
+                }
+                .Some(rep)
+            }
+            .None => .None,
+        }
+        RecordVariantResult { graft: updated, narrowed, anchors: anchors_opt }
+    } catch { e => {
+        let _ = try { write_text_atomic(g.file.clone(), original)? } catch { _ => {} }
+        fail e
+    } }
+    res
+}
+
+pub fn summarize_misses(report: AnchorReport, max_files: u64) -> str {
+    let missed: Vec<AnchorResult> = Vec.new()
+    for a in report.anchors {
+        if !a.matched { missed.push(a.clone()) }
+    }
+    let file_order: Vec<str> = Vec.new()
+    let by_file: Map<str, Vec<AnchorResult>> = Map.new()
+    for a in missed {
+        let f = a.file.clone()
+        if !vec_contains_str(file_order.view_of(), f.clone()) {
+            file_order.push(f.clone())
+        }
+        let list: Vec<AnchorResult> = match by_file.lookup_str(f.clone()) { .Some(xs) => xs, .None => Vec.new() }
+        list.push(a.clone())
+        by_file.insert(move f, move list)
+    }
+    let file_descs: Vec<str> = Vec.new()
+    for f in file_order {
+        let group = match by_file.lookup_str(f.clone()) { .Some(xs) => xs, .None => continue }
+        let whys: Vec<str> = Vec.new()
+        let names: Vec<str> = Vec.new()
+        let pfx = "${f}#"
+        for a in group {
+            match a.error {
+                .Some(err) => {
+                    if err.len() > 0u64 && !vec_contains_str(whys.view_of(), err.clone()) { whys.push(err.clone()) }
+                }
+                .None => {}
+            }
+            if starts_with_str(a.name.clone(), pfx.clone()) {
+                names.push(a.name[f.len()..a.name.len()].clone())
+            } else {
+                names.push("\"${a.name}\"")
+            }
+        }
+        let why_s = if whys.len() > 0u64 { " (${join_strs(whys.view_of(), ", ")})" } else { "" }
+        file_descs.push("${f} ${join_strs(names.view_of(), " ")}${why_s}")
+    }
+    let parts: Vec<str> = Vec.new()
+    for e in report.errors { parts.push(e.clone()) }
+    if missed.len() == 1u64 {
+        let m = missed[0u64].clone()
+        let err_s = match m.error { .Some(e) => " (${e})", .None => "" }
+        parts.push("anchor \"${m.name}\" missed in ${m.file}${err_s}")
+    } else if missed.len() > 1u64 {
+        let shown: Vec<str> = Vec.new()
+        let i = 0u64
+        while i < file_descs.len() && i < max_files {
+            shown.push(file_descs[i].clone())
+            i += 1u64
+        }
+        let more = if file_descs.len() > max_files { "; and ${file_descs.len() - max_files} more file(s)" } else { "" }
+        parts.push("${missed.len()} anchors missed in ${file_descs.len()} file(s): ${join_strs(shown.view_of(), "; ")}${more}")
+    }
+    if parts.len() == 0u64 { "ok" } else { join_strs(parts.view_of(), "; ") }
+}
+
+pub fn project_status(project: Project) -> ProjectStatusResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let loaded = project_load_all(project.clone())?
+    let entries: Vec<GraftStatusEntry> = Vec.new()
+    for g in loaded.grafts {
+        let fm = g.frontmatter.clone()
+        let inst = project_current_version(project.clone(), g.clone())?
+        let eco_out: Option<str> = if fm.rootstock.ecosystem.len() > 0u64 { .Some(fm.rootstock.ecosystem.clone()) } else { .None }
+        let anchors_opt: Option<AnchorReport> = .None
+        let err_opt: Option<str> = .None
+        if fm.status == "applied" || fm.status == "conflicted" {
+            match inst {
+                .Some(iv) => {
+                    let res = try {
+                        anchors_opt = .Some(check_graft_with_installed(project.clone(), g.clone(), iv.clone())?)
+                        true
+                    } catch { e => {
+                        err_opt = .Some(e.message)
+                        false
+                    } }
+                    let _ = res
+                }
+                .None => {}
+            }
+        }
+        entries.push(GraftStatusEntry {
+            id: g.id.clone(),
+            package: fm.rootstock.package,
+            ecosystem: eco_out,
+            mechanism: fm.mechanism,
+            status: fm.status,
+            verified: fm.rootstock.verified,
+            installed: inst,
+            anchors: anchors_opt,
+            error: err_opt,
+        })
+    }
+    let inv_out: Vec<InvalidStatusEntry> = Vec.new()
+    for inv in loaded.invalid {
+        let errs: Vec<str> = Vec.new()
+        for d in inv.diagnostics {
+            if d.severity == "error" { errs.push(d.message.clone()) }
+        }
+        inv_out.push(InvalidStatusEntry { id: inv.id.clone(), errors: errs })
+    }
+    ProjectStatusResult { grafts: entries, invalid: inv_out }
+}
+
+pub fn apply_to_project(
+    project: Project,
+    ids: [str],
+    install: bool,
+) -> ApplyToProjectResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let loaded = project_load_all(project.clone())?
+    let configured: Vec<ConfiguredEntry> = Vec.new()
+    let anchors: Vec<AnchorReport> = Vec.new()
+    let errors: Vec<IdErrorEntry> = Vec.new()
+
+    for inv in loaded.invalid {
+        if ids.len() > 0u64 && !vec_contains_str(ids, inv.id.clone()) { continue }
+        let msgs: Vec<str> = Vec.new()
+        for d in inv.diagnostics {
+            if d.severity == "error" { msgs.push(d.message.clone()) }
+        }
+        errors.push(IdErrorEntry { id: inv.id.clone(), error: "invalid graft.md: ${join_strs(msgs.view_of(), "; ")}" })
+    }
+    let known: Vec<str> = Vec.new()
+    for g in loaded.grafts { known.push(g.id.clone()) }
+    for inv in loaded.invalid { known.push(inv.id.clone()) }
+    for req_id in ids {
+        if !vec_contains_str(known.view_of(), req_id.clone()) {
+            errors.push(IdErrorEntry { id: req_id.clone(), error: "no graft \"${req_id}\"" })
+        }
+    }
+
+    for g in loaded.grafts {
+        let st = g.frontmatter.status.clone()
+        if st != "applied" && st != "conflicted" { continue }
+        if ids.len() > 0u64 && !vec_contains_str(ids, g.id.clone()) { continue }
+        if is_standalone_graft(g.clone()) && ids.len() == 0u64 { continue }
+        let pkg = g.frontmatter.rootstock.package.clone()
+        let mech = g.frontmatter.mechanism.clone()
+        let res = try {
+            let version = resolve_version(project.clone(), g.clone(), .None)?
+            if is_standalone_graft(g.clone()) && mech == "watch" {
+                fail graft_error("apply/standalone", "graft \"${g.id}\": mechanism \"watch\" installs nothing; nothing to apply")
+            }
+            let var_mod = if is_variantless_mechanism(mech) {
+                "(none)"
+            } else {
+                match project_select_variant(g.clone(), version.clone()) {
+                    .Some(v) => v.module,
+                    .None => fail graft_error("variant/none", "no variant covers ${pkg}@${version}"),
+                }
+            }
+            let _ = adapter_before_install(project.clone(), g.clone(), version.clone())?
+            let eco_out: Option<str> = if g.frontmatter.rootstock.ecosystem.len() > 0u64 { .Some(g.frontmatter.rootstock.ecosystem.clone()) } else { .None }
+            configured.push(ConfiguredEntry {
+                id: g.id.clone(),
+                package: pkg,
+                ecosystem: eco_out,
+                version,
+                variant: var_mod,
+            })
+            true
+        } catch { e => {
+            errors.push(IdErrorEntry { id: g.id.clone(), error: e.message })
+            false
+        } }
+        let _ = res
+    }
+
+    let install_cmd: Option<str> = .None
+    if install && configured.len() > 0u64 {
+        let ecos: Vec<str> = Vec.new()
+        for c in configured {
+            let eco = match c.ecosystem { .Some(e) => e.clone(), .None => "npm" }
+            if !vec_contains_str(ecos.view_of(), eco.clone()) { ecos.push(eco) }
+        }
+        let cmds: Vec<str> = Vec.new()
+        for eco in ecos {
+            cmds.push(ecosystem_reinstall(project.clone(), eco.clone())?)
+        }
+        install_cmd = .Some(join_strs(cmds.view_of(), " && "))
+    }
+
+    for c in configured {
+        let g = project_get(project.clone(), c.id.clone(), false)?
+        anchors.push(check_graft_with_installed(project.clone(), g, c.version.clone())?)
+    }
+    ApplyToProjectResult { configured, install_command: install_cmd, anchors, errors }
+}
+
+pub fn apply_installed(project: Project, ids: [str]) -> ApplyInstalledResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let loaded = project_load_all(project.clone())?
+    let reports: Vec<InstalledApplyReport> = Vec.new()
+    for inv in loaded.invalid {
+        if ids.len() > 0u64 && !vec_contains_str(ids, inv.id.clone()) { continue }
+        let errs: Vec<str> = Vec.new()
+        for d in inv.diagnostics { if d.severity == "error" { errs.push(d.message.clone()) } }
+        reports.push(InstalledApplyReport { graft: inv.id.clone(), package: "?", copies: Vec.new(), errors: errs, warnings: Vec.new() })
+    }
+    let known: Vec<str> = Vec.new()
+    for g in loaded.grafts { known.push(g.id.clone()) }
+    for inv in loaded.invalid { known.push(inv.id.clone()) }
+    for req_id in ids {
+        if !vec_contains_str(known.view_of(), req_id.clone()) {
+            let errs: Vec<str> = Vec.new()
+            errs.push("no graft \"${req_id}\"")
+            reports.push(InstalledApplyReport { graft: req_id.clone(), package: "?", copies: Vec.new(), errors: errs, warnings: Vec.new() })
+        }
+    }
+    for g in loaded.grafts {
+        let st = g.frontmatter.status.clone()
+        if st != "applied" && st != "conflicted" { continue }
+        if ids.len() > 0u64 && !vec_contains_str(ids, g.id.clone()) { continue }
+        if g.frontmatter.mechanism != "patch" { continue }
+        let rep = try { patch_apply_installed(project.clone(), g.clone())? } catch { e => {
+            let errs: Vec<str> = Vec.new()
+            errs.push(e.message)
+            InstalledApplyReport { graft: g.id.clone(), package: g.frontmatter.rootstock.package.clone(), copies: Vec.new(), errors: errs, warnings: Vec.new() }
+        } }
+        reports.push(rep)
+    }
+    let ok = true
+    for r in reports { if r.errors.len() > 0u64 { ok = false; break } }
+    ApplyInstalledResult { reports, ok }
+}
+
+priv fn is_comment_only_file(text: str) -> bool {
+    for line in split_lines_vec(text) {
+        let t = trim_str(line)
+        if t.len() > 0u64 && !starts_with_str(t, "#") { return false }
+    }
+    true
+}
+
+pub fn capture_variant(
+    project: Project,
+    id: str,
+    version_opt: Option<str>,
+) -> CaptureResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let g = project_get(project.clone(), id.clone(), false)?
+    let mech = g.frontmatter.mechanism.clone()
+    if mech != "patch" {
+        fail graft_error("capture/unsupported", "mechanism \"${mech}\" can't capture a variant from an installed copy")
+    }
+    let version = resolve_version(project.clone(), g.clone(), version_opt)?
+    let content = patch_capture(project.clone(), g.clone(), version.clone())?
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let eco = graft_ecosystem(g.clone())
+    let selected = project_select_variant(g.clone(), version.clone())
+    let current: Option<str> = match selected {
+        .Some(v) => read_text_opt(v.path.clone()),
+        .None => .None,
+    }
+    let stub = patch_variant_template(g.id.clone(), pkg.clone(), eco.clone())
+    let is_stub = match current {
+        .Some(cur) => cur == stub || is_comment_only_file(cur.clone()),
+        .None => false,
+    }
+
+    match selected {
+        .Some(sel) => {
+            if is_stub {
+                let prev = match current { .Some(c) => c, .None => "" }
+                write_text_atomic(sel.path.clone(), content)?
+                let res = try {
+                    let fresh = project_get(project.clone(), id.clone(), false)?
+                    let apply_res = adapter_apply(project.clone(), fresh, ApplyOptions { version: .Some(version.clone()), out_dir: .None })?
+                    if !apply_res.ok {
+                        let errs = apply_res.errors.clone()
+                        for f in apply_res.files {
+                            match f.error { .Some(fe) => errs.push("${f.file}: ${fe}"), .None => {} }
+                        }
+                        fail graft_error("capture/apply", "the captured variant does not apply to pristine ${pkg}@${version}: ${join_strs(errs.view_of(), "; ")}")
+                    }
+                    let _ = update_graft(project.clone(), id.clone(), GraftUpdate {
+                        status: .None,
+                        verified: .None,
+                        history: .Some("Captured ${sel.module} from the installed ${pkg}@${version} with `graft capture`."),
+                    })?
+                    CaptureResult { graft: id.clone(), version: version.clone(), module: sel.module.clone(), replaced_stub: true, range: .None, apply: apply_res }
+                } catch { e => {
+                    let _ = try { write_text_atomic(sel.path.clone(), prev)? } catch { _ => {} }
+                    fail e
+                } }
+                return res
+            }
+        }
+        .None => {}
+    }
+
+    let ext = variant_extension_for(mech)
+    let bare = if starts_with_str(version.clone(), "v") { version[1u64..version.len()].clone() } else { version.clone() }
+    let rel = "variants/v${bare}${ext}"
+    let n = 2u64
+    while file_exists(path_join(g.dir.clone(), rel.clone())) {
+        rel = "variants/v${bare}-${n}${ext}"
+        n += 1u64
+    }
+    let module_ref = "./${rel}"
+    let range = graft.spec.scheme_from(eco, version.clone())
+    let target_path = path_join(g.dir.clone(), rel)
+    make_dir_all(path_dirname(target_path.clone()))?
+    write_text_atomic(target_path.clone(), content)?
+    let original = read_text_or_err(g.file.clone())?
+    let res = try {
+        let _ = record_variant(
+            project.clone(),
+            id.clone(),
+            VariantInput { range: range.clone(), module: module_ref.clone(), narrow: true },
+            .None,
+            .Some("Captured from the installed ${pkg}@${version} with `graft capture`."),
+        )?
+        let fresh = project_get(project.clone(), id.clone(), false)?
+        let apply_res = adapter_apply(project.clone(), fresh, ApplyOptions { version: .Some(version.clone()), out_dir: .None })?
+        if !apply_res.ok {
+            let errs = apply_res.errors.clone()
+            for f in apply_res.files {
+                match f.error { .Some(fe) => errs.push("${f.file}: ${fe}"), .None => {} }
+            }
+            fail graft_error("capture/apply", "the captured variant does not apply to pristine ${pkg}@${version}: ${join_strs(errs.view_of(), "; ")}")
+        }
+        CaptureResult { graft: id.clone(), version, module: module_ref, replaced_stub: false, range: .Some(range), apply: apply_res }
+    } catch { e => {
+        let _ = try { write_text_atomic(g.file.clone(), original)? } catch { _ => {} }
+        remove_tree_quiet(target_path)
+        fail e
+    } }
+    res
+}
+
+// --- Scaffolding: init, setupAgent, add ----------------------------------------------------------
+
+pub const GRAFTS_README_TEXT: str = "# .grafts\n\nEach directory here is a **graft**: a local modification to an upstream package, described\nfor both humans and coding agents. See `<id>/graft.md` for why each one exists, which\ninvariants it guarantees, and where an agent should look when upstream changes.\n\n- `graft status` — list grafts and anchor health\n- `graft sync` — re-verify grafts against a new upstream version\n";
+
+pub const GRAFTS_GITIGNORE_TEXT: str = ".cache/\n.report/\n";
+
+pub const SKILL_NAME: str = "graft-sync";
+
+pub fn init_project(root: str) -> Vec<str> needs { std.sys.Fs } fails { GraftError } {
+    let dir = path_join(root, GRAFTS_DIR)
+    make_dir_all(dir.clone())?
+    let created: Vec<str> = Vec.new()
+    let r_path = path_join(dir.clone(), "README.md")
+    if !file_exists(r_path.clone()) {
+        write_text_atomic(r_path.clone(), GRAFTS_README_TEXT)?
+        created.push(r_path)
+    }
+    let g_path = path_join(dir, ".gitignore")
+    if !file_exists(g_path.clone()) {
+        write_text_atomic(g_path.clone(), GRAFTS_GITIGNORE_TEXT)?
+        created.push(g_path)
+    }
+    created
+}
+
+pub fn detect_skills_dirs(root: str) -> Vec<SetupSkillDir> needs { std.sys.Fs } {
+    let known_skills = [".claude/skills", ".agents/skills", ".codex/skills", ".cursor/skills", ".gemini/skills", ".github/skills"]
+    let existing: Vec<SetupSkillDir> = Vec.new()
+    for d in known_skills {
+        if is_dir(path_join(root.clone(), d.clone())) {
+            existing.push(SetupSkillDir { dir: d.clone(), reason: "existing skills folder" })
+        }
+    }
+    if existing.len() > 0u64 { return existing }
+    let known_agents = [".claude", ".agents", ".codex", ".cursor", ".gemini"]
+    let out: Vec<SetupSkillDir> = Vec.new()
+    for d in known_agents {
+        if is_dir(path_join(root.clone(), d.clone())) {
+            out.push(SetupSkillDir { dir: "${d}/skills", reason: "agent folder" })
+        }
+    }
+    out
+}
+
+pub fn setup_agent(root: str, skill: str, skills_dirs_in: [str]) -> SetupAgentResult needs { std.sys.Fs } fails { GraftError } {
+    let skills_dirs: Vec<SetupSkillDir> = Vec.new()
+    if skills_dirs_in.len() > 0u64 {
+        for d in skills_dirs_in {
+            skills_dirs.push(SetupSkillDir { dir: trim_trailing_slashes(d.clone()), reason: "requested" })
+        }
+    } else {
+        for s in detect_skills_dirs(root.clone()) { skills_dirs.push(s.clone()) }
+    }
+    if skills_dirs.len() == 0u64 {
+        fail graft_error(
+            "agent/no-skills-dir",
+            "no agent skills folder found in ${root} (looked for .claude/skills, .agents/skills, .codex/skills, .cursor/skills, .gemini/skills, .github/skills and agent folders .claude, .agents, .codex, .cursor, .gemini). Pass --skills-dir <path> to choose where to install the graft-sync skill.",
+        )
+    }
+    let files: Vec<SetupFileEntry> = Vec.new()
+    for sd in skills_dirs {
+        let skill_file = path_join(path_join(path_join(root.clone(), sd.dir.clone()), SKILL_NAME), "SKILL.md")
+        let cur = read_text_opt(skill_file.clone())
+        match cur {
+            .Some(c) => {
+                if c == skill {
+                    files.push(SetupFileEntry { file: skill_file, action: "unchanged" })
+                } else {
+                    make_dir_all(path_dirname(skill_file.clone()))?
+                    write_text_atomic(skill_file.clone(), skill.clone())?
+                    files.push(SetupFileEntry { file: skill_file, action: "updated" })
+                }
+            }
+            .None => {
+                make_dir_all(path_dirname(skill_file.clone()))?
+                write_text_atomic(skill_file.clone(), skill.clone())?
+                files.push(SetupFileEntry { file: skill_file, action: "created" })
+            }
+        }
+    }
+    let notes: Vec<str> = Vec.new()
+    let manifest = path_join(root, "package.json")
+    match read_text_opt(manifest) {
+        .Some(txt) => {
+            let parsed: Option<std.json.Value> = try { .Some(parse_json_value(txt)?) } catch { _ => .None }
+            match parsed {
+                .Some(val) => {
+                    let has_cli = match json_obj_get(val.clone(), "dependencies") { .Some(o) => match json_obj_get(o, "@graftsync/cli") { .Some(_) => true, .None => false }, .None => false }
+                        || match json_obj_get(val, "devDependencies") { .Some(o) => match json_obj_get(o, "@graftsync/cli") { .Some(_) => true, .None => false }, .None => false }
+                    if !has_cli {
+                        notes.push("add @graftsync/cli as a devDependency (github:brandonroberts/graft#latest) so agents can run `graft`")
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    SetupAgentResult { skills_dirs, files, notes }
+}
+
+@derive(Eq, Show)
+pub struct AddGraftInput {
+    pub id: str
+    pub package: str
+    pub ecosystem: str = "npm"
+    pub version: Option<str> = .None
+    pub mechanism: str = "patch"
+    pub targets: Option<Vec<str>> = .None
+    pub options: Map<str, str>
+}
+
+pub fn add_graft(project: Project, input: AddGraftInput) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { GraftError } {
+    if !graft.spec.is_valid_graft_id(input.id.clone()) {
+        fail graft_error("graft/invalid-id", "graft id \"${input.id}\" must be lowercase kebab-case")
+    }
+    let dir = path_join(project.grafts_dir.clone(), input.id.clone())
+    if file_exists(path_join(dir.clone(), GRAFT_FILE)) {
+        fail graft_error("graft/exists", "graft \"${input.id}\" already exists")
+    }
+    if !is_known_mechanism(input.mechanism.clone()) {
+        fail graft_error("adapter/unknown", "unknown mechanism \"${input.mechanism}\" (available: ${available_mechanisms()})")
+    }
+    let eco = if input.ecosystem.len() == 0u64 { "npm" } else { input.ecosystem.clone() }
+    if !graft.spec.is_ecosystem(eco.clone()) {
+        fail graft_error("ecosystem/unknown", "unknown ecosystem \"${eco}\" (available: npm, cargo, go, pypi)")
+    }
+    if is_exclusive_per_package(input.mechanism.clone()) {
+        let loaded = project_load_all(project.clone())?
+        for g in loaded.grafts {
+            let active = g.frontmatter.status == "applied" || g.frontmatter.status == "conflicted"
+            if active && g.frontmatter.mechanism == input.mechanism && g.frontmatter.rootstock.package == input.package && graft_ecosystem(g.clone()) == eco {
+                fail graft_error(
+                    "graft/duplicate-rootstock",
+                    "graft \"${g.id}\" already patches ${input.package} with the ${input.mechanism} mechanism, which applies only one graft per package; add your change to \"${g.id}\" instead (a single variant can contain patches for several files)",
+                )
+            }
+        }
+    }
+    let ver_opt: Option<str> = match input.version {
+        .Some(v) => .Some(normalize_ecosystem_version(eco.clone(), v.clone())),
+        .None => project_installed_version(project.clone(), input.package.clone(), eco.clone(), .None, false)?,
+    }
+    let version = match ver_opt {
+        .Some(v) => v,
+        .None => fail graft_error("upstream/not-installed", "${input.package} is not installed; pass --version"),
+    }
+    if !graft.spec.scheme_valid(eco.clone(), version.clone()) {
+        fail graft_error("version/invalid", "\"${version}\" is not a valid ${eco} version")
+    }
+    let major = graft.spec.scheme_major(eco.clone(), version.clone())
+    let ext = variant_extension_for(input.mechanism.clone())
+    let default_var_file = "./variants/v${major}${ext}"
+
+    let fork_cfg: Option<graft.spec.ForkConfig> = if input.mechanism == "fork" {
+        .Some(fork_scaffold_config(project.root.clone(), input.options.clone()))
+    } else {
+        .None
+    }
+    let watch_cfg: Option<graft.spec.WatchConfig> = if input.mechanism == "watch" {
+        watch_scaffold_config(input.options.clone())
+    } else {
+        .None
+    }
+    let in_place = match input.options.lookup_str("inPlace") { .Some(v) => v == "true", .None => false }
+
+    let _ = init_project(project.root.clone())?
+    let today = today_utc_date()
+    let created: Vec<str> = Vec.new()
+
+    if is_variantless_mechanism(input.mechanism.clone()) {
+        make_dir_all(dir.clone())?
+        let graft_path = path_join(dir, GRAFT_FILE)
+        let fm = graft.spec.GraftFrontmatter {
+            id: input.id.clone(),
+            rootstock: graft.spec.Rootstock { package: input.package.clone(), ecosystem: eco, verified: version },
+            mechanism: input.mechanism.clone(),
+            targets: input.targets.clone(),
+            variants: Vec.new(),
+            generator: .None,
+            probe: .None,
+            fork: .None,
+            watch: watch_cfg,
+            status: "applied",
+        }
+        write_text_atomic(graft_path.clone(), graft.spec.render_graft_template(fm, today))?
+        created.push(graft_path)
+        return created
+    }
+
+    let variants: Vec<graft.spec.VariantRef> = Vec.new()
+    if input.mechanism == "fork" && in_place {
+        variants.push(graft.spec.VariantRef { range: graft.spec.scheme_from_major(eco.clone(), "0.0.0"), module: "./variants/fork.json" })
+    } else {
+        variants.push(graft.spec.VariantRef { range: graft.spec.scheme_from_major(eco.clone(), version.clone()), module: default_var_file })
+    }
+    let target_var = variants[0u64].module.clone()
+    let var_abs = path_resolve_from(dir.clone(), target_var)
+    make_dir_all(path_dirname(var_abs.clone()))?
+    let graft_path = path_join(dir, GRAFT_FILE)
+    let fm = graft.spec.GraftFrontmatter {
+        id: input.id.clone(),
+        rootstock: graft.spec.Rootstock { package: input.package.clone(), ecosystem: eco.clone(), verified: version },
+        mechanism: input.mechanism.clone(),
+        targets: input.targets.clone(),
+        variants,
+        generator: .None,
+        probe: .None,
+        fork: fork_cfg,
+        watch: .None,
+        status: "applied",
+    }
+    let var_content = if input.mechanism == "patch" {
+        patch_variant_template(input.id.clone(), input.package.clone(), eco)
+    } else if input.mechanism == "fork" {
+        fork_variant_template(in_place)
+    } else {
+        "// Variant for ${input.package}.\n"
+    }
+    write_text_atomic(graft_path.clone(), graft.spec.render_graft_template(fm, today))?
+    write_text_atomic(var_abs.clone(), var_content)?
+    created.push(graft_path)
+    created.push(var_abs)
+    created
+}
+
+// --- Outdated & Replay ---------------------------------------------------------------------------
+
+pub fn outdated(project: Project, tags_in: [str]) -> Vec<OutdatedEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let tags: Vec<str> = Vec.new()
+    if tags_in.len() > 0u64 {
+        for t in tags_in { tags.push(t.clone()) }
+    } else {
+        tags.push("latest"); tags.push("next"); tags.push("rc"); tags.push("beta")
+    }
+    let loaded = project_load_all(project.clone())?
+    let key_order: Vec<str> = Vec.new()
+    let by_pkg: Map<str, Vec<Graft>> = Map.new()
+    let standalones: Vec<Graft> = Vec.new()
+
+    for g in loaded.grafts {
+        let st = g.frontmatter.status.clone()
+        if st != "applied" && st != "conflicted" { continue }
+        if is_standalone_graft(g.clone()) {
+            standalones.push(g.clone())
+            continue
+        }
+        let eco = graft_ecosystem(g.clone())
+        let key = "${eco}|${g.frontmatter.rootstock.package}"
+        if !vec_contains_str(key_order.view_of(), key.clone()) { key_order.push(key.clone()) }
+        let list: Vec<Graft> = match by_pkg.lookup_str(key.clone()) { .Some(xs) => xs, .None => Vec.new() }
+        list.push(g.clone())
+        by_pkg.insert(move key, move list)
+    }
+
+    let entries: Vec<OutdatedEntry> = Vec.new()
+    for key in key_order {
+        let list = match by_pkg.lookup_str(key.clone()) { .Some(xs) => xs, .None => continue }
+        if list.len() == 0u64 { continue }
+        let pkg = list[0u64].frontmatter.rootstock.package.clone()
+        let eco = graft_ecosystem(list[0u64].clone())
+        let eco_out: Option<str> = if list[0u64].frontmatter.rootstock.ecosystem.len() > 0u64 { .Some(list[0u64].frontmatter.rootstock.ecosystem.clone()) } else { .None }
+        let vers: Vec<str> = Vec.new()
+        let gids: Vec<str> = Vec.new()
+        for g in list {
+            vers.push(g.frontmatter.rootstock.verified.clone())
+            gids.push(g.id.clone())
+        }
+        // Sort vers ascending by ecosystem comparator
+        let i = 1u64
+        while i < vers.len() {
+            let k = vers[i].clone()
+            let j = i
+            while j > 0u64 && graft.spec.scheme_compare(eco.clone(), vers[j - 1u64].clone(), k.clone()) == Ordering.Greater {
+                vers[j] = vers[j - 1u64].clone()
+                j -= 1u64
+            }
+            vers[j] = k
+            i += 1u64
+        }
+        let verified = vers[0u64].clone()
+        let newest = vers[vers.len() - 1u64].clone()
+        let vp = upstream_versions(project.clone(), eco.clone(), pkg.clone())?
+        let cand: Option<OutdatedCandidate> = .None
+        for tag in tags {
+            match vp.dist_tags.lookup_str(tag.clone()) {
+                .Some(v) => {
+                    if !graft.spec.scheme_valid(eco.clone(), v.clone()) { continue }
+                    if graft.spec.scheme_compare(eco.clone(), v.clone(), newest.clone()) != Ordering.Greater { continue }
+                    let better = match cand {
+                        .None => true,
+                        .Some(c) => graft.spec.scheme_compare(eco.clone(), v.clone(), c.version.clone()) == Ordering.Greater,
+                    }
+                    if better { cand = .Some(OutdatedCandidate { version: v, tag: tag.clone() }) }
+                }
+                .None => {}
+            }
+        }
+        let inst = project_installed_version(project.clone(), pkg.clone(), eco, .None, false)?
+        entries.push(OutdatedEntry {
+            package: pkg,
+            ecosystem: eco_out,
+            mechanism: .None,
+            grafts: gids,
+            verified,
+            installed: inst,
+            dist_tags: vp.dist_tags,
+            candidate: cand,
+            standalone: .None,
+        })
+    }
+
+    for g in standalones {
+        let cand = adapter_newer_version(project.clone(), g.clone(), tags.view_of())?
+        let eco_out: Option<str> = if g.frontmatter.rootstock.ecosystem.len() > 0u64 { .Some(g.frontmatter.rootstock.ecosystem.clone()) } else { .None }
+        let gids: Vec<str> = Vec.new()
+        gids.push(g.id.clone())
+        entries.push(OutdatedEntry {
+            package: g.frontmatter.rootstock.package.clone(),
+            ecosystem: eco_out,
+            mechanism: .Some(g.frontmatter.mechanism.clone()),
+            grafts: gids,
+            verified: g.frontmatter.rootstock.verified.clone(),
+            installed: .None,
+            dist_tags: Map.new(),
+            candidate: cand,
+            standalone: .Some(true),
+        })
+    }
+    entries
+}
+
+pub fn replay(
+    project: Project,
+    id: str,
+    range_opt: Option<str>,
+    prerelease: bool,
+) -> Vec<ReplayEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let g = project_get(project.clone(), id, false)?
+    let mech = g.frontmatter.mechanism.clone()
+    if is_variantless_mechanism(mech.clone()) {
+        fail graft_error("replay/unsupported", "mechanism \"${mech}\" does not use variants; replay is not supported")
+    }
+    let eco = graft_ecosystem(g.clone())
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let vp = upstream_versions(project.clone(), eco.clone(), pkg)?
+    let list: Vec<str> = Vec.new()
+    for v in vp.versions {
+        if !graft.spec.scheme_valid(eco.clone(), v.clone()) { continue }
+        if !prerelease && graft.spec.scheme_is_prerelease(eco.clone(), v.clone()) { continue }
+        let in_range = match range_opt {
+            .Some(r) => graft.spec.scheme_satisfies(eco.clone(), v.clone(), r.clone()),
+            .None => true,
+        }
+        if !in_range { continue }
+        list.push(v.clone())
+    }
+    // Sort ascending
+    let i = 1u64
+    while i < list.len() {
+        let k = list[i].clone()
+        let j = i
+        while j > 0u64 && graft.spec.scheme_compare(eco.clone(), list[j - 1u64].clone(), k.clone()) == Ordering.Greater {
+            list[j] = list[j - 1u64].clone()
+            j -= 1u64
+        }
+        list[j] = k
+        i += 1u64
+    }
+    let entries: Vec<ReplayEntry> = Vec.new()
+    for version in list {
+        let variant = project_select_variant(g.clone(), version.clone())
+        match variant {
+            .None => {
+                entries.push(ReplayEntry { version: version.clone(), variant: .None, ok: false, summary: "no variant covers this version", anchors: .None, apply: .None })
+            }
+            .Some(v) => {
+                let rep = adapter_check_anchors(project.clone(), g.clone(), version.clone())?
+                if !rep.ok {
+                    let sum = summarize_misses(rep.clone(), 10u64)
+                    entries.push(ReplayEntry { version: version.clone(), variant: .Some(v.module), ok: false, summary: sum, anchors: .Some(rep), apply: .None })
+                } else {
+                    let app = adapter_apply(project.clone(), g.clone(), ApplyOptions { version: .Some(version.clone()), out_dir: .None })?
+                    let sum = if app.ok {
+                        "ok"
+                    } else {
+                        let errs = app.errors.clone()
+                        for f in app.files {
+                            match f.error { .Some(fe) => errs.push("${f.file}: ${fe}"), .None => {} }
+                        }
+                        join_strs(errs.view_of(), "; ")
+                    }
+                    entries.push(ReplayEntry { version: version.clone(), variant: .Some(v.module), ok: app.ok, summary: sum, anchors: .Some(rep), apply: .Some(app) })
+                }
+            }
+        }
+    }
+    entries
+}

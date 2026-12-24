@@ -8,21 +8,21 @@
     "bun": ">=1.4.0"
   },
   "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc -b",
-    "test": "vitest run --passWithNoTests",
+    "build:blood": "BLOOD_CPU=generic blood build graft.cli.main -o dist/graft && blood build graft_wasm --emit cdylib --target wasm32-unknown-unknown -o packages/kody/wasm/graft_kody.wasm",
+    "build": "pnpm run build:blood && tsc --noEmit",
+    "typecheck": "blood check --all-errors && tsc --noEmit",
+    "test:blood": "blood test packages/spec packages/patchfile packages/core packages/cli",
+    "test": "pnpm run test:blood && vitest run --passWithNoTests",
     "test:eval": "vitest run --config vitest.eval.config.ts",
     "test:grafts": "node tools/check-grafts.mjs",
-    "lint": "oxlint --deny-warnings",
+    "lint": "blood lint packages/spec packages/patchfile packages/core packages/wasm packages/cli && oxlint --deny-warnings",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
-    "clean": "tsc -b --clean",
-    "graft": "graft",
+    "clean": "rm -rf dist .dist-branch",
+    "graft": "./dist/graft",
     "dist": "node tools/release/build-dist.mjs"
   },
   "devDependencies": {
-    "@graftsync/cli": "workspace:*",
-    "@graftsync/core": "workspace:*",
     "@types/node": "^22.20.5",
     "@types/semver": "^7.8.0",
     "acorn": "^8.19.0",
@@ -30,8 +30,9 @@
     "oxfmt": "^0.77.0",
     "oxlint": "^1.92.0",
     "pacote": "^22.0.1",
-    "rolldown": "^1.2.16",
+    "semver": "7.8.6",
     "typescript": "~7.0.2",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.0",
+    "yaml": "2.9.1"
   }
 }

@@ -1,0 +1,527 @@
+namespace graft.core;
+
+/// A graft loaded from `.grafts/<id>/graft.md`.
+@derive(Eq, Show)
+pub struct Graft {
+    pub id: str
+    pub dir: str
+    pub file: str
+    pub frontmatter: graft.spec.GraftFrontmatter
+    pub body: str
+    pub sections: Vec<graft.spec.Section>
+    pub diagnostics: Vec<graft.spec.Diagnostic>
+}
+
+/// A graft directory that failed to parse or violated workspace invariants.
+@derive(Eq, Show)
+pub struct InvalidGraft {
+    pub id: str
+    pub dir: str
+    pub file: str
+    pub diagnostics: Vec<graft.spec.Diagnostic>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResolvedVariant {
+    pub range: str
+    pub module: str
+    pub path: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorLocation {
+    pub line: u64
+    pub column: u64
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorResult {
+    pub name: str
+    pub file: str
+    pub matched: bool
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub location: Option<AnchorLocation> = .None
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorUpstreamed {
+    pub evidence: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorReport {
+    pub graft: str
+    pub package: str
+    pub version: str
+    pub variant: Option<ResolvedVariant>
+    pub anchors: Vec<AnchorResult>
+    pub errors: Vec<str>
+    @std.Json(omit_empty: true)
+    pub warnings: Option<Vec<str>> = .None
+    pub ok: bool
+    @std.Json(omit_empty: true)
+    pub upstreamed: Option<AnchorUpstreamed> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppliedFile {
+    pub file: str
+    pub changed: bool
+    @std.Json(rename: "outputPath", omit_empty: true)
+    pub output_path: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApplyResult {
+    pub graft: str
+    pub version: str
+    pub variant: Option<ResolvedVariant>
+    pub files: Vec<AppliedFile>
+    pub errors: Vec<str>
+    pub ok: bool
+}
+
+@derive(Eq, Show)
+pub struct ApplyOptions {
+    pub version: Option<str> = .None
+    pub out_dir: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiffHunk {
+    @std.Json(rename: "oldStart")
+    pub old_start: u64
+    @std.Json(rename: "oldLines")
+    pub old_lines: u64
+    @std.Json(rename: "newStart")
+    pub new_start: u64
+    @std.Json(rename: "newLines")
+    pub new_lines: u64
+    pub lines: Vec<str>
+    pub anchors: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScopedFileDiff {
+    pub file: str
+    @std.Json(rename: "newFile", omit_empty: true)
+    pub new_file: Option<str> = .None
+    pub status: str
+    @std.Json(rename: "totalHunks")
+    pub total_hunks: u64
+    pub hunks: Vec<DiffHunk>
+    pub narrowed: bool
+    @std.Json(omit_empty: true)
+    pub candidates: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScopedCommit {
+    pub sha: str
+    @std.Json(rename: "shortSha")
+    pub short_sha: str
+    pub date: str
+    pub subject: str
+    @std.Json(omit_empty: true)
+    pub files: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScopedDiff {
+    pub graft: str
+    pub package: str
+    pub from: str
+    pub to: str
+    pub files: Vec<ScopedFileDiff>
+    @std.Json(omit_empty: true)
+    pub commits: Option<Vec<ScopedCommit>> = .None
+    pub patch: str
+}
+
+@derive(Eq, Show)
+pub struct VariantInput {
+    pub range: str
+    pub module: str
+    pub narrow: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InstalledCopyResult {
+    pub dir: str
+    pub version: str
+    pub primary: bool
+    pub action: str
+    pub files: Vec<str>
+    @std.Json(omit_empty: true)
+    pub variant: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InstalledApplyReport {
+    pub graft: str
+    pub package: str
+    pub copies: Vec<InstalledCopyResult>
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FetchableRef {
+    pub repo: str
+    pub ref_name: str
+    @std.Json(omit_empty: true)
+    pub upstream: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FetchableRefJson {
+    pub repo: str
+    @std.Json(rename: "ref")
+    pub ref_name: str
+    @std.Json(omit_empty: true)
+    pub upstream: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentStart {
+    @std.Json(omit_empty: true)
+    pub repo: Option<str> = .None
+    @std.Json(rename: "ref", omit_empty: true)
+    pub ref_name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub upstream: Option<str> = .None
+    pub description: str
+    @std.Json(omit_empty: true)
+    pub conflicts: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub next: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct GraftUpdate {
+    pub status: Option<str> = .None
+    pub verified: Option<str> = .None
+    pub history: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct UnconfigureResult {
+    pub files: Vec<str>
+    pub reinstall: bool = false
+    pub notes: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct InstalledCheckReport {
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct BeforeInstallResult {
+    pub reinstall: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceResult {
+    pub dir: str
+    pub result_desc: Option<str> = .None
+    pub fetch: Option<FetchableRefJson> = .None
+    pub cleanup_dir: Option<str> = .None
+    pub git_repo_dir: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NarrowedVariant {
+    pub module: str
+    pub from: str
+    pub to: str
+}
+
+@derive(Eq, Show)
+pub struct RecordVariantResult {
+    pub graft: Graft
+    pub narrowed: Vec<NarrowedVariant>
+    pub anchors: Option<AnchorReport> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GraftStatusEntry {
+    pub id: str
+    pub package: str
+    @std.Json(omit_empty: true)
+    pub ecosystem: Option<str> = .None
+    pub mechanism: str
+    pub status: str
+    pub verified: str
+    @std.Json(omit_empty: true)
+    pub installed: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub anchors: Option<AnchorReport> = .None
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InvalidStatusEntry {
+    pub id: str
+    pub errors: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectStatusResult {
+    pub grafts: Vec<GraftStatusEntry>
+    pub invalid: Vec<InvalidStatusEntry>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConfiguredEntry {
+    pub id: str
+    pub package: str
+    @std.Json(omit_empty: true)
+    pub ecosystem: Option<str> = .None
+    pub version: str
+    pub variant: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IdErrorEntry {
+    pub id: str
+    pub error: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApplyToProjectResult {
+    pub configured: Vec<ConfiguredEntry>
+    @std.Json(rename: "installCommand", omit_empty: true)
+    pub install_command: Option<str> = .None
+    pub anchors: Vec<AnchorReport>
+    pub errors: Vec<IdErrorEntry>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApplyInstalledResult {
+    pub reports: Vec<InstalledApplyReport>
+    pub ok: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureResult {
+    pub graft: str
+    pub version: str
+    pub module: str
+    @std.Json(rename: "replacedStub")
+    pub replaced_stub: bool
+    @std.Json(omit_empty: true)
+    pub range: Option<str> = .None
+    pub apply: ApplyResult
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeleteGraftResult {
+    pub id: str
+    pub package: str
+    @std.Json(omit_empty: true)
+    pub ecosystem: Option<str> = .None
+    pub mechanism: str
+    pub status: str
+    pub deleted: str
+    pub files: Vec<str>
+    @std.Json(rename: "installCommand", omit_empty: true)
+    pub install_command: Option<str> = .None
+    @std.Json(rename: "needsReinstall")
+    pub needs_reinstall: bool
+    pub notes: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OutdatedCandidate {
+    pub version: str
+    pub tag: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OutdatedEntry {
+    pub package: str
+    @std.Json(omit_empty: true)
+    pub ecosystem: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub mechanism: Option<str> = .None
+    pub grafts: Vec<str>
+    pub verified: str
+    @std.Json(omit_empty: true)
+    pub installed: Option<str> = .None
+    @std.Json(rename: "distTags")
+    pub dist_tags: Map<str, str>
+    @std.Json(omit_empty: true)
+    pub candidate: Option<OutdatedCandidate> = .None
+    @std.Json(omit_empty: true)
+    pub standalone: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayEntry {
+    pub version: str
+    pub variant: Option<str>
+    pub ok: bool
+    pub summary: str
+    @std.Json(omit_empty: true)
+    pub anchors: Option<AnchorReport> = .None
+    @std.Json(omit_empty: true)
+    pub apply: Option<ApplyResult> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NearbyChanges {
+    pub files: Vec<str>
+    pub hunks: u64
+    @std.Json(rename: "diffPath", omit_empty: true)
+    pub diff_path: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbeRunResult {
+    pub passed: bool
+    @std.Json(rename: "exitCode")
+    pub exit_code: Option<i64>
+    @std.Json(rename: "timedOut")
+    pub timed_out: bool
+    @std.Json(omit_empty: true)
+    pub summary: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbeResult {
+    pub command: str
+    pub status: str
+    @std.Json(rename: "withVariant")
+    pub with_variant: ProbeRunResult
+    @std.Json(rename: "withoutVariant", omit_empty: true)
+    pub without_variant: Option<ProbeRunResult> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RegeneratedInfo {
+    pub module: str
+    pub command: str
+    @std.Json(rename: "rolledBack", omit_empty: true)
+    pub rolled_back: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MaterializedInfo {
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub fetch: Option<FetchableRefJson> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncGraftResult {
+    pub id: str
+    pub package: str
+    @std.Json(omit_empty: true)
+    pub ecosystem: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub mechanism: Option<str> = .None
+    pub from: str
+    @std.Json(omit_empty: true)
+    pub to: Option<str> = .None
+    pub outcome: str
+    pub reasons: Vec<str>
+    @std.Json(omit_empty: true)
+    pub variant: Option<ResolvedVariant> = .None
+    @std.Json(omit_empty: true)
+    pub anchors: Option<AnchorReport> = .None
+    @std.Json(omit_empty: true)
+    pub apply: Option<ApplyResult> = .None
+    @std.Json(omit_empty: true)
+    pub materialized: Option<MaterializedInfo> = .None
+    @std.Json(rename: "diffPath", omit_empty: true)
+    pub diff_path: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub commits: Option<Vec<ScopedCommit>> = .None
+    @std.Json(omit_empty: true)
+    pub updated: Option<bool> = .None
+    @std.Json(rename: "likelyUpstreamed", omit_empty: true)
+    pub likely_upstreamed: Option<bool> = .None
+    @std.Json(rename: "likelyObsolete", omit_empty: true)
+    pub likely_obsolete: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub probe: Option<ProbeResult> = .None
+    @std.Json(rename: "nearbyChanges", omit_empty: true)
+    pub nearby_changes: Option<NearbyChanges> = .None
+    @std.Json(omit_empty: true)
+    pub regenerated: Option<RegeneratedInfo> = .None
+    @std.Json(rename: "agentStart", omit_empty: true)
+    pub agent_start: Option<AgentStart> = .None
+    @std.Json(rename: "recordedInResult", omit_empty: true)
+    pub recorded_in_result: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncTarget {
+    pub package: str
+    @std.Json(omit_empty: true)
+    pub ecosystem: Option<str> = .None
+    pub version: str
+    @std.Json(rename: "installedBefore", omit_empty: true)
+    pub installed_before: Option<str> = .None
+    @std.Json(rename: "installCommand", omit_empty: true)
+    pub install_command: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub siblings: Option<Vec<str>> = .None
+    @std.Json(rename: "installOutput", omit_empty: true)
+    pub install_output: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub standalone: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReportFiles {
+    pub json: str
+    pub markdown: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncReport {
+    @std.Json(rename: "generatedAt")
+    pub generated_at: str
+    pub root: str
+    pub targets: Vec<SyncTarget>
+    pub grafts: Vec<SyncGraftResult>
+    @std.Json(rename: "exitCode")
+    pub exit_code: u64
+    @std.Json(rename: "reportFiles", omit_empty: true)
+    pub report_files: Option<ReportFiles> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SetupSkillDir {
+    pub dir: str
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SetupFileEntry {
+    pub file: str
+    pub action: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SetupAgentResult {
+    @std.Json(rename: "skillsDirs")
+    pub skills_dirs: Vec<SetupSkillDir>
+    pub files: Vec<SetupFileEntry>
+    pub notes: Vec<str>
+}

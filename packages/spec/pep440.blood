@@ -1,0 +1,978 @@
+// PEP 440 versions and specifier sets (https://peps.python.org/pep-0440/), prereleases always
+// included. Faithful pure-Blood port of packages/spec/src/pep440.ts + unified scheme dispatch.
+namespace graft.spec
+
+@derive(Copy, Eq, Show)
+pub struct Pep440Pre {
+    pub rank: u8 // 0 = a, 1 = b, 2 = rc
+    pub num: u64
+}
+
+@derive(Eq, Show)
+pub enum Pep440LocalSeg {
+    Num(u64)
+    Str(str)
+}
+
+@derive(Eq, Show)
+pub struct Pep440Version {
+    pub epoch: u64
+    pub release: Vec<u64>
+    pub pre: Option<Pep440Pre>
+    pub post: Option<u64>
+    pub dev: Option<u64>
+    pub local: Vec<Pep440LocalSeg>
+    pub has_local: bool
+    // Internal sentinel flags for interval bounds (matching JS Infinity)
+    pub post_inf: bool = false
+    pub dev_inf: bool = false
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { _ => s }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == '-' || b == '_' || b == '.'
+}
+
+priv fn read_digits(s: str, start: u64) -> Option<(u64, u64)> {
+    let idx = start
+    while idx < s.len() && is_digit(s.byte(idx)) {
+        idx += 1u64
+    }
+    if idx == start { return .None }
+    let n = try { std.num.parse_u64(s[start..idx].clone())? } catch { _ => return .None }
+    .Some((n, idx))
+}
+
+priv fn starts_word_at(s: str, idx: u64, word: str) -> bool {
+    if idx + word.len() > s.len() { return false }
+    let k: u64 = 0u64
+    while k < word.len() {
+        if s.byte(idx + k) != word.byte(k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+pub fn parse_pep440(raw: str) -> Option<Pep440Version> {
+    let s = to_ascii_lower(raw.trim())
+    let n = s.len()
+    if n == 0u64 { return .None }
+
+    let i: u64 = 0u64
+    if s.byte(i) == 'v' { i += 1u64 }
+
+    // Optional epoch: N!
+    let epoch: u64 = 0u64
+    match read_digits(s, i) {
+        .Some((num, next_i)) => {
+            if next_i < n && s.byte(next_i) == '!' {
+                epoch = num
+                i = next_i + 1u64
+            }
+        }
+        .None => ()
+    }
+
+    // Release segment: N(.N)*
+    let release: Vec<u64> = []
+    match read_digits(s, i) {
+        .Some((num, next_i)) => {
+            release.push(num)
+            i = next_i
+        }
+        .None => return .None
+    }
+    while i < n && s.byte(i) == '.' {
+        match read_digits(s, i + 1u64) {
+            .Some((num, next_i)) => {
+                release.push(num)
+                i = next_i
+            }
+            .None => break
+        }
+    }
+
+    // Optional pre-release: [-_.]?(alpha|beta|preview|pre|rc|a|b|c)[-_.]?(\d+)?
+    let pre: Option<Pep440Pre> = .None
+    let save_pre = i
+    if i < n && is_sep(s.byte(i)) { i += 1u64 }
+    let pre_rank: Option<u8> = .None
+    if starts_word_at(s, i, "alpha") {
+        pre_rank = .Some(0u8)
+        i += 5u64
+    } else if starts_word_at(s, i, "beta") {
+        pre_rank = .Some(1u8)
+        i += 4u64
+    } else if starts_word_at(s, i, "preview") {
+        pre_rank = .Some(2u8)
+        i += 7u64
+    } else if starts_word_at(s, i, "pre") {
+        pre_rank = .Some(2u8)
+        i += 3u64
+    } else if starts_word_at(s, i, "rc") {
+        pre_rank = .Some(2u8)
+        i += 2u64
+    } else if i < n && s.byte(i) == 'a' {
+        pre_rank = .Some(0u8)
+        i += 1u64
+    } else if i < n && s.byte(i) == 'b' {
+        pre_rank = .Some(1u8)
+        i += 1u64
+    } else if i < n && s.byte(i) == 'c' {
+        pre_rank = .Some(2u8)
+        i += 1u64
+    }
+    match pre_rank {
+        .Some(rank) => {
+            let save_sep = i
+            if i < n && is_sep(s.byte(i)) { i += 1u64 }
+            let num = match read_digits(s, i) {
+                .Some((v, next_i)) => { i = next_i; v }
+                .None => { i = save_sep; 0u64 }
+            }
+            pre = .Some(Pep440Pre { rank, num })
+        }
+        .None => {
+            i = save_pre
+        }
+    }
+
+    // Optional post-release: -(\d+) OR [-_.]?(post|rev|r)[-_.]?(\d+)?
+    let post: Option<u64> = .None
+    if i < n && s.byte(i) == '-' {
+        match read_digits(s, i + 1u64) {
+            .Some((v, next_i)) => {
+                post = .Some(v)
+                i = next_i
+            }
+            .None => ()
+        }
+    }
+    if post.is_none() {
+        let save_post = i
+        if i < n && is_sep(s.byte(i)) { i += 1u64 }
+        let matched_post = false
+        if starts_word_at(s, i, "post") {
+            matched_post = true
+            i += 4u64
+        } else if starts_word_at(s, i, "rev") {
+            matched_post = true
+            i += 3u64
+        } else if i < n && s.byte(i) == 'r' {
+            matched_post = true
+            i += 1u64
+        }
+        if matched_post {
+            let save_sep = i
+            if i < n && is_sep(s.byte(i)) { i += 1u64 }
+            let num = match read_digits(s, i) {
+                .Some((v, next_i)) => { i = next_i; v }
+                .None => { i = save_sep; 0u64 }
+            }
+            post = .Some(num)
+        } else {
+            i = save_post
+        }
+    }
+
+    // Optional dev-release: [-_.]?dev[-_.]?(\d+)?
+    let dev: Option<u64> = .None
+    let save_dev = i
+    if i < n && is_sep(s.byte(i)) { i += 1u64 }
+    if starts_word_at(s, i, "dev") {
+        i += 3u64
+        let save_sep = i
+        if i < n && is_sep(s.byte(i)) { i += 1u64 }
+        let num = match read_digits(s, i) {
+            .Some((v, next_i)) => { i = next_i; v }
+            .None => { i = save_sep; 0u64 }
+        }
+        dev = .Some(num)
+    } else {
+        i = save_dev
+    }
+
+    // Optional local version: +[a-z0-9]+([-_.][a-z0-9]+)*
+    let local: Vec<Pep440LocalSeg> = []
+    let has_local = false
+    if i < n && s.byte(i) == '+' {
+        i += 1u64
+        if i >= n { return .None }
+        has_local = true
+        loop {
+            let seg_start = i
+            while i < n && is_alnum(s.byte(i)) { i += 1u64 }
+            if i == seg_start { return .None }
+            let seg = s[seg_start..i].clone()
+            match parse_u64_strict(seg) {
+                .Some(num) => local.push(Pep440LocalSeg.Num(num))
+                .None => local.push(Pep440LocalSeg.Str(seg))
+            }
+            if i < n && is_sep(s.byte(i)) {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    if i != n { return .None }
+    .Some(Pep440Version { epoch, release, pre, post, dev, local, has_local })
+}
+
+priv fn pep_is_pre(v: Pep440Version) -> bool {
+    v.pre.is_some() || v.dev.is_some()
+}
+
+priv fn pep_public_of(v: Pep440Version) -> Pep440Version {
+    Pep440Version {
+        epoch: v.epoch
+        release: v.release.clone()
+        pre: v.pre
+        post: v.post
+        dev: v.dev
+        local: []
+        has_local: false
+        post_inf: v.post_inf
+        dev_inf: v.dev_inf
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn cmp_release(a: [u64], b: [u64]) -> Ordering {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let va = if i < a.len() { a[i] } else { 0u64 }
+        let vb = if i < b.len() { b[i] } else { 0u64 }
+        let c = cmp_u64(va, vb)
+        if c != Ordering.Equal { return c }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return Ordering.Less }
+        if ca > cb { return Ordering.Greater }
+        i += 1u64
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn cmp_local(a: Pep440Version, b: Pep440Version) -> Ordering {
+    if !a.has_local && !b.has_local { return Ordering.Equal }
+    if a.has_local && !b.has_local { return Ordering.Greater }
+    if !a.has_local && b.has_local { return Ordering.Less }
+    let n = if a.local.len() > b.local.len() { a.local.len() } else { b.local.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if i >= a.local.len() { return Ordering.Less }
+        if i >= b.local.len() { return Ordering.Greater }
+        match a.local[i] {
+            Pep440LocalSeg.Num(xa) => match b.local[i] {
+                Pep440LocalSeg.Num(xb) => {
+                    let c = cmp_u64(xa, xb)
+                    if c != Ordering.Equal { return c }
+                }
+                Pep440LocalSeg.Str(_) => return Ordering.Greater
+            }
+            Pep440LocalSeg.Str(sa) => match b.local[i] {
+                Pep440LocalSeg.Num(_) => return Ordering.Less
+                Pep440LocalSeg.Str(sb) => {
+                    let c = cmp_str_lex(sa, sb)
+                    if c != Ordering.Equal { return c }
+                }
+            }
+        }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+// Compare (pre_kind, pre_rank, pre_num, post_kind, post_num, dev_kind, dev_num)
+// pre_kind: 0 = pure dev (-inf), 1 = explicit pre, 2 = final/post (+inf)
+// post_kind: 0 = none (-inf), 1 = explicit post, 2 = +inf sentinel
+// dev_kind: 0 = explicit dev, 1 = none (+inf), 2 = +inf sentinel
+priv fn cmp_rest(a: Pep440Version, b: Pep440Version) -> Ordering {
+    let a_pre_k: u8 = if a.pre.is_some() { 1u8 } else if a.post.is_none() && !a.post_inf && a.dev.is_some() { 0u8 } else { 2u8 }
+    let b_pre_k: u8 = if b.pre.is_some() { 1u8 } else if b.post.is_none() && !b.post_inf && b.dev.is_some() { 0u8 } else { 2u8 }
+    if a_pre_k != b_pre_k { return cmp_u64(a_pre_k.to_u64(), b_pre_k.to_u64()) }
+    if a_pre_k == 1u8 {
+        let pa = a.pre ?? Pep440Pre { rank: 0u8, num: 0u64 }
+        let pb = b.pre ?? Pep440Pre { rank: 0u8, num: 0u64 }
+        if pa.rank != pb.rank { return cmp_u64(pa.rank.to_u64(), pb.rank.to_u64()) }
+        let c = cmp_u64(pa.num, pb.num)
+        if c != Ordering.Equal { return c }
+    }
+
+    let a_post_k: u8 = if a.post_inf { 2u8 } else if a.post.is_some() { 1u8 } else { 0u8 }
+    let b_post_k: u8 = if b.post_inf { 2u8 } else if b.post.is_some() { 1u8 } else { 0u8 }
+    if a_post_k != b_post_k { return cmp_u64(a_post_k.to_u64(), b_post_k.to_u64()) }
+    if a_post_k == 1u8 {
+        let c = cmp_u64(a.post ?? 0u64, b.post ?? 0u64)
+        if c != Ordering.Equal { return c }
+    }
+
+    let a_dev_k: u8 = if a.dev_inf { 2u8 } else if a.dev.is_some() { 0u8 } else { 1u8 }
+    let b_dev_k: u8 = if b.dev_inf { 2u8 } else if b.dev.is_some() { 0u8 } else { 1u8 }
+    if a_dev_k != b_dev_k { return cmp_u64(a_dev_k.to_u64(), b_dev_k.to_u64()) }
+    if a_dev_k == 0u8 {
+        let c = cmp_u64(a.dev ?? 0u64, b.dev ?? 0u64)
+        if c != Ordering.Equal { return c }
+    }
+    Ordering.Equal
+}
+
+pub fn compare_pep440(a: Pep440Version, b: Pep440Version) -> Ordering {
+    let c1 = cmp_u64(a.epoch, b.epoch)
+    if c1 != Ordering.Equal { return c1 }
+    let c2 = cmp_release(a.release.view_of(), b.release.view_of())
+    if c2 != Ordering.Equal { return c2 }
+    let c3 = cmp_rest(a, b)
+    if c3 != Ordering.Equal { return c3 }
+    cmp_local(a, b)
+}
+
+priv fn format_release(epoch: u64, release: [u64]) -> str {
+    let out = if epoch > 0u64 { "${epoch}!" } else { "" }
+    let i: u64 = 0u64
+    while i < release.len() {
+        if i > 0u64 { out.push(".") }
+        std.text.push_u64(mut out, release[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn format_pep440(v: Pep440Version) -> str {
+    let s = format_release(v.epoch, v.release.view_of())
+    match v.pre {
+        .Some(p) => {
+            let label = match p.rank { 0u8 => "a", 1u8 => "b", _ => "rc" }
+            s.push(label)
+            std.text.push_u64(mut s, p.num)
+        }
+        .None => ()
+    }
+    match v.post {
+        .Some(n) => {
+            s.push(".post")
+            std.text.push_u64(mut s, n)
+        }
+        .None => ()
+    }
+    match v.dev {
+        .Some(n) => {
+            s.push(".dev")
+            std.text.push_u64(mut s, n)
+        }
+        .None => ()
+    }
+    if v.has_local {
+        s.push("+")
+        let i: u64 = 0u64
+        while i < v.local.len() {
+            if i > 0u64 { s.push(".") }
+            match v.local[i] {
+                Pep440LocalSeg.Num(n) => std.text.push_u64(mut s, n)
+                Pep440LocalSeg.Str(st) => s.push(st)
+            }
+            i += 1u64
+        }
+    }
+    s
+}
+
+// -----------------------------------------------------------------------------
+// PEP 440 Specifiers & Intervals
+
+@derive(Copy, Eq, Show)
+priv enum PepOp {
+    Compat   // ~=
+    ArbEq    // ===
+    Eq       // ==
+    Ne       // !=
+    Lte      // <=
+    Gte      // >=
+    Lt       // <
+    Gt       // >
+}
+
+priv struct PepPrefix {
+    epoch: u64
+    release: Vec<u64>
+}
+
+priv struct PepSpec {
+    op: PepOp
+    text: str
+    ver: Option<Pep440Version>
+    prefix: Option<PepPrefix>
+}
+
+priv fn parse_pep_specifier(raw: str) -> Option<PepSpec> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let (op, rest_raw) = if s.starts_with("===") {
+        (PepOp.ArbEq, s[3u64..s.len()].clone())
+    } else if s.starts_with("~=") {
+        (PepOp.Compat, s[2u64..s.len()].clone())
+    } else if s.starts_with("==") {
+        (PepOp.Eq, s[2u64..s.len()].clone())
+    } else if s.starts_with("!=") {
+        (PepOp.Ne, s[2u64..s.len()].clone())
+    } else if s.starts_with("<=") {
+        (PepOp.Lte, s[2u64..s.len()].clone())
+    } else if s.starts_with(">=") {
+        (PepOp.Gte, s[2u64..s.len()].clone())
+    } else if s.starts_with("<") {
+        (PepOp.Lt, s[1u64..s.len()].clone())
+    } else if s.starts_with(">") {
+        (PepOp.Gt, s[1u64..s.len()].clone())
+    } else {
+        return .None
+    }
+    let val = rest_raw.trim()
+    if val.is_empty() || val.contains(" ") || val.contains("\t") { return .None }
+    if op == PepOp.ArbEq {
+        return .Some(PepSpec { op, text: val, ver: parse_pep440(val), prefix: .None })
+    }
+    if val.ends_with(".*") {
+        if op != PepOp.Eq && op != PepOp.Ne { return .None }
+        let base = val[0u64..(val.len() - 2u64)].clone()
+        let v = match parse_pep440(base) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if v.pre.is_some() || v.post.is_some() || v.dev.is_some() || v.has_local { return .None }
+        return .Some(PepSpec { op, text: val, ver: .None, prefix: .Some(PepPrefix { epoch: v.epoch, release: v.release }) })
+    }
+    let v = match parse_pep440(val) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if v.has_local && op != PepOp.Eq && op != PepOp.Ne { return .None }
+    if op == PepOp.Compat && v.release.len() < 2u64 { return .None }
+    .Some(PepSpec { op, text: val, ver: .Some(v), prefix: .None })
+}
+
+priv fn parse_pep_spec_set(range: str) -> Option<Vec<PepSpec>> {
+    let parts = range.split(",")
+    let out: Vec<PepSpec> = []
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        match parse_pep_specifier(t) {
+            .Some(sp) => out.push(move sp)
+            .None => return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn pep_less_than_bound(v: Pep440Version) -> Pep440Version {
+    let pubv = pep_public_of(v)
+    if !pep_is_pre(v) {
+        pubv.dev = .Some(0u64)
+    }
+    pubv
+}
+
+priv fn pep_greater_than_bound(v: Pep440Version) -> (Pep440Version, bool) {
+    let pubv = pep_public_of(v)
+    match v.dev {
+        .Some(d) => {
+            pubv.dev = .Some(d + 1u64)
+            return (pubv, true)
+        }
+        .None => ()
+    }
+    match v.post {
+        .Some(p) => {
+            pubv.post = .Some(p + 1u64)
+            pubv.dev = .Some(0u64)
+            return (pubv, true)
+        }
+        .None => ()
+    }
+    pubv.post_inf = true
+    pubv.dev_inf = true
+    (pubv, false)
+}
+
+priv fn pep_matches_prefix(v: Pep440Version, pref: PepPrefix) -> bool {
+    if v.epoch != pref.epoch { return false }
+    let i: u64 = 0u64
+    while i < pref.release.len() {
+        let vr = if i < v.release.len() { v.release[i] } else { 0u64 }
+        if vr != pref.release[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pep_spec_matches(spec: PepSpec, candidate: Pep440Version, raw: str) -> bool {
+    if spec.op == PepOp.ArbEq {
+        return to_ascii_lower(raw.trim()) == to_ascii_lower(spec.text)
+    }
+    match spec.prefix {
+        .Some(pref) => {
+            let hit = pep_matches_prefix(pep_public_of(candidate), pref)
+            return if spec.op == PepOp.Eq { hit } else { !hit }
+        }
+        .None => ()
+    }
+    let v = match spec.ver {
+        .Some(v) => v
+        .None => return false
+    }
+    let pubc = pep_public_of(candidate)
+    match spec.op {
+        PepOp.Eq => {
+            if v.has_local { compare_pep440(candidate, v) == Ordering.Equal } else { compare_pep440(pubc, v) == Ordering.Equal }
+        }
+        PepOp.Ne => {
+            let eq = if v.has_local { compare_pep440(candidate, v) == Ordering.Equal } else { compare_pep440(pubc, v) == Ordering.Equal }
+            !eq
+        }
+        PepOp.Compat => {
+            let ge = compare_pep440(pubc, v) != Ordering.Less
+            let pref_rel: Vec<u64> = []
+            let i: u64 = 0u64
+            while i + 1u64 < v.release.len() {
+                pref_rel.push(v.release[i])
+                i += 1u64
+            }
+            ge && pep_matches_prefix(pubc, PepPrefix { epoch: v.epoch, release: pref_rel })
+        }
+        PepOp.Gte => compare_pep440(pubc, v) != Ordering.Less
+        PepOp.Lte => compare_pep440(pubc, v) != Ordering.Greater
+        PepOp.Lt => compare_pep440(pubc, pep_less_than_bound(v)) == Ordering.Less
+        PepOp.Gt => {
+            let (b, inc) = pep_greater_than_bound(v)
+            let c = compare_pep440(pubc, b)
+            if inc { c != Ordering.Less } else { c == Ordering.Greater }
+        }
+        PepOp.ArbEq => false
+    }
+}
+
+// Interval algebra for PEP 440 intersection & minVersion
+priv enum PepPoint {
+    Ver(Pep440Version)
+    Edge { epoch: u64, release: Vec<u64>, tail_inf: bool, edge: i8 }
+}
+
+priv struct PepBound {
+    p: PepPoint
+    inc: bool
+}
+
+priv struct PepInterval {
+    lo: Option<PepBound>
+    hi: Option<PepBound>
+}
+
+priv fn cmp_rel_ext(a: [u64], a_inf: bool, b: [u64], b_inf: bool) -> Ordering {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i <= n {
+        let a_is_inf = a_inf && i == a.len()
+        let b_is_inf = b_inf && i == b.len()
+        if a_is_inf && b_is_inf { return Ordering.Equal }
+        if a_is_inf { return Ordering.Greater }
+        if b_is_inf { return Ordering.Less }
+        let va = if i < a.len() { a[i] } else { 0u64 }
+        let vb = if i < b.len() { b[i] } else { 0u64 }
+        if va < vb { return Ordering.Less }
+        if va > vb { return Ordering.Greater }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+priv fn cmp_pep_point(a: PepPoint, b: PepPoint) -> Ordering {
+    let (ea, ra, a_inf, edge_a) = match a {
+        PepPoint.Ver(v) => (v.epoch, v.release.clone(), false, 0i8)
+        PepPoint.Edge { epoch, release, tail_inf, edge } => (epoch, release.clone(), tail_inf, edge)
+    }
+    let (eb, rb, b_inf, edge_b) = match b {
+        PepPoint.Ver(v) => (v.epoch, v.release.clone(), false, 0i8)
+        PepPoint.Edge { epoch, release, tail_inf, edge } => (epoch, release.clone(), tail_inf, edge)
+    }
+    let c1 = cmp_u64(ea, eb)
+    if c1 != Ordering.Equal { return c1 }
+    let c2 = cmp_rel_ext(ra.view_of(), a_inf, rb.view_of(), b_inf)
+    if c2 != Ordering.Equal { return c2 }
+    if edge_a != 0i8 || edge_b != 0i8 {
+        if edge_a < edge_b { return Ordering.Less }
+        if edge_a > edge_b { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    match a {
+        PepPoint.Ver(va) => match b {
+            PepPoint.Ver(vb) => compare_pep440(pep_public_of(va), pep_public_of(vb))
+            PepPoint.Edge { .. } => Ordering.Equal
+        }
+        PepPoint.Edge { .. } => Ordering.Equal
+    }
+}
+
+priv fn max_pep_lo(a: Option<PepBound>, b: Option<PepBound>) -> Option<PepBound> {
+    match a {
+        .None => b.clone()
+        .Some(ba) => match b {
+            .None => .Some(ba.clone())
+            .Some(bb) => match cmp_pep_point(ba.p, bb.p) {
+                Ordering.Greater => .Some(ba.clone())
+                Ordering.Less => .Some(bb.clone())
+                Ordering.Equal => .Some(PepBound { p: ba.p.clone(), inc: ba.inc && bb.inc })
+            }
+        }
+    }
+}
+
+priv fn min_pep_hi(a: Option<PepBound>, b: Option<PepBound>) -> Option<PepBound> {
+    match a {
+        .None => b.clone()
+        .Some(ba) => match b {
+            .None => .Some(ba.clone())
+            .Some(bb) => match cmp_pep_point(ba.p, bb.p) {
+                Ordering.Less => .Some(ba.clone())
+                Ordering.Greater => .Some(bb.clone())
+                Ordering.Equal => .Some(PepBound { p: ba.p.clone(), inc: ba.inc && bb.inc })
+            }
+        }
+    }
+}
+
+priv fn pep_non_empty(iv: PepInterval) -> bool {
+    match iv.lo {
+        .None => true
+        .Some(lo) => match iv.hi {
+            .None => true
+            .Some(hi) => {
+                let c = cmp_pep_point(lo.p, hi.p)
+                if c == Ordering.Less { return true }
+                if c == Ordering.Equal && lo.inc && hi.inc {
+                    return lo.p is PepPoint.Ver(_)
+                }
+                false
+            }
+        }
+    }
+}
+
+priv fn pep_intersect_all(a: [PepInterval], b: [PepInterval]) -> Vec<PepInterval> {
+    let out: Vec<PepInterval> = []
+    for x in a {
+        for y in b {
+            let iv = PepInterval { lo: max_pep_lo(x.lo, y.lo), hi: min_pep_hi(x.hi, y.hi) }
+            if pep_non_empty(iv) {
+                out.push(move iv)
+            }
+        }
+    }
+    out
+}
+
+priv fn pep_prefix_interval(pref: PepPrefix) -> PepInterval {
+    PepInterval {
+        lo: .Some(PepBound { p: PepPoint.Edge { epoch: pref.epoch, release: pref.release.clone(), tail_inf: false, edge: -1i8 }, inc: true })
+        hi: .Some(PepBound { p: PepPoint.Edge { epoch: pref.epoch, release: pref.release.clone(), tail_inf: true, edge: -1i8 }, inc: false })
+    }
+}
+
+priv fn pep_spec_intervals(spec: PepSpec) -> Vec<PepInterval> {
+    let all = PepInterval { lo: .None, hi: .None }
+    if spec.op == PepOp.ArbEq {
+        match spec.ver {
+            .Some(v) => {
+                let p = PepPoint.Ver(pep_public_of(v))
+                return [PepInterval { lo: .Some(PepBound { p: p, inc: true }), hi: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: true }) }]
+            }
+            .None => return [all]
+        }
+    }
+    match spec.prefix {
+        .Some(pref) => {
+            let iv = pep_prefix_interval(pref)
+            if spec.op == PepOp.Eq { return [iv] }
+            let out: Vec<PepInterval> = []
+            match iv.lo {
+                .Some(b) => out.push(PepInterval { lo: .None, hi: .Some(PepBound { p: b.p, inc: !b.inc }) })
+                .None => ()
+            }
+            match iv.hi {
+                .Some(b) => out.push(PepInterval { lo: .Some(PepBound { p: b.p, inc: !b.inc }), hi: .None })
+                .None => ()
+            }
+            return out
+        }
+        .None => ()
+    }
+    let v = match spec.ver {
+        .Some(v) => v
+        .None => return [all]
+    }
+    match spec.op {
+        PepOp.Eq => [PepInterval {
+            lo: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: true })
+            hi: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: true })
+        }]
+        PepOp.Ne => [
+            PepInterval { lo: .None, hi: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: false }) }
+            PepInterval { lo: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: false }), hi: .None }
+        ]
+        PepOp.Compat => {
+            let pref_rel: Vec<u64> = []
+            let i: u64 = 0u64
+            while i + 1u64 < v.release.len() {
+                pref_rel.push(v.release[i])
+                i += 1u64
+            }
+            let a = [PepInterval { lo: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: true }), hi: .None }]
+            let b = [pep_prefix_interval(PepPrefix { epoch: v.epoch, release: pref_rel })]
+            pep_intersect_all(a, b)
+        }
+        PepOp.Gte => [PepInterval { lo: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: true }), hi: .None }]
+        PepOp.Lte => [PepInterval { lo: .None, hi: .Some(PepBound { p: PepPoint.Ver(pep_public_of(v)), inc: true }) }]
+        PepOp.Lt => [PepInterval { lo: .None, hi: .Some(PepBound { p: PepPoint.Ver(pep_less_than_bound(v)), inc: false }) }]
+        PepOp.Gt => {
+            let (b, inc) = pep_greater_than_bound(v)
+            [PepInterval { lo: .Some(PepBound { p: PepPoint.Ver(b), inc }), hi: .None }]
+        }
+        PepOp.ArbEq => [all]
+    }
+}
+
+priv fn pep_range_intervals(specs: [PepSpec]) -> Vec<PepInterval> {
+    let acc: Vec<PepInterval> = [PepInterval { lo: .None, hi: .None }]
+    for s in specs {
+        let ivs = pep_spec_intervals(s)
+        acc = pep_intersect_all(acc.view_of(), ivs.view_of())
+    }
+    acc
+}
+
+pub fn pep440_valid(v: str) -> bool { parse_pep440(v).is_some() }
+
+pub fn pep440_valid_range(r: str) -> bool { parse_pep_spec_set(r).is_some() }
+
+pub fn pep440_satisfies(version: str, range: str) -> bool {
+    let v = match parse_pep440(version) {
+        .Some(v) => v
+        .None => return false
+    }
+    let specs = match parse_pep_spec_set(range) {
+        .Some(s) => s
+        .None => return false
+    }
+    for s in specs {
+        if !pep_spec_matches(s, v, version) { return false }
+    }
+    true
+}
+
+pub fn pep440_intersects(a: str, b: str) -> bool {
+    let sa = match parse_pep_spec_set(a) { .Some(s) => s, .None => return false }
+    let sb = match parse_pep_spec_set(b) { .Some(s) => s, .None => return false }
+    let ia = pep_range_intervals(sa.view_of())
+    let ib = pep_range_intervals(sb.view_of())
+    pep_intersect_all(ia.view_of(), ib.view_of()).len() > 0u64
+}
+
+pub fn pep440_compare(a: str, b: str) -> Ordering {
+    match parse_pep440(a) {
+        .Some(va) => match parse_pep440(b) {
+            .Some(vb) => compare_pep440(va, vb)
+            .None => Ordering.Greater
+        }
+        .None => match parse_pep440(b) {
+            .Some(_) => Ordering.Less
+            .None => Ordering.Equal
+        }
+    }
+}
+
+pub fn pep440_is_prerelease(v: str) -> bool {
+    match parse_pep440(v) {
+        .Some(p) => pep_is_pre(p)
+        .None => false
+    }
+}
+
+pub fn pep440_min_version(range: str) -> Option<str> {
+    let specs = match parse_pep_spec_set(range) { .Some(s) => s, .None => return .None }
+    let all = pep_range_intervals(specs.view_of())
+    if all.is_empty() { return .None }
+    let best: Option<PepBound> = .None
+    for iv in all {
+        match iv.lo {
+            .None => return .None
+            .Some(lo) => {
+                best = match best {
+                    .None => .Some(lo.clone())
+                    .Some(cur) => if cmp_pep_point(lo.p, cur.p) != Ordering.Greater { .Some(lo.clone()) } else { .Some(cur.clone()) }
+                }
+            }
+        }
+    }
+    match best {
+        .None => .None
+        .Some(lo) => match lo.p {
+            PepPoint.Ver(v) => {
+                if v.post_inf {
+                    let clean = Pep440Version {
+                        epoch: v.epoch, release: v.release.clone(), pre: v.pre,
+                        post: .None, dev: .None, local: [], has_local: false
+                    }
+                    .Some(format_pep440(clean))
+                } else {
+                    .Some(format_pep440(v))
+                }
+            }
+            PepPoint.Edge { epoch, release, edge, .. } => {
+                let rel = format_release(epoch, release.view_of())
+                if edge < 0i8 { .Some("${rel}.dev0") } else { .Some(rel) }
+            }
+        }
+    }
+}
+
+pub fn pep440_satisfiable(range: str) -> bool {
+    match parse_pep_spec_set(range) {
+        .Some(s) => pep_range_intervals(s.view_of()).len() > 0u64
+        .None => false
+    }
+}
+
+pub fn pep440_cap_below(range: str, upper: str) -> str {
+    let t = range.trim()
+    if t.is_empty() { "<${upper}" } else { "${t},<${upper}" }
+}
+
+pub fn pep440_from(version: str) -> str {
+    match parse_pep440(version) {
+        .Some(v) => {
+            if pep_is_pre(v) {
+                ">=${format_release(v.epoch, v.release.view_of())}.dev0"
+            } else {
+                ">=${format_pep440(pep_public_of(v))}"
+            }
+        }
+        .None => ">=${version}"
+    }
+}
+
+pub fn pep440_major(version: str) -> u64 {
+    match parse_pep440(version) {
+        .Some(v) => if v.release.len() > 0u64 { v.release[0u64] } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+pub fn pep440_from_major(version: str) -> str {
+    match parse_pep440(version) {
+        .Some(v) => {
+            let maj = if v.release.len() > 0u64 { v.release[0u64] } else { 0u64 }
+            let rel = format_release(v.epoch, [maj])
+            ">=${rel}.dev0"
+        }
+        .None => ">=0.dev0"
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Unified ecosystem version scheme dispatch
+
+pub fn scheme_label(ecosystem: str) -> str {
+    if ecosystem_is_pep440(ecosystem) { "PEP 440" } else { "semver" }
+}
+
+pub fn scheme_example_version(ecosystem: str) -> str {
+    if ecosystem_is_pep440(ecosystem) { "2.31.0" } else { "4.2.0" }
+}
+
+pub fn scheme_example_range(ecosystem: str) -> str {
+    if ecosystem_is_pep440(ecosystem) { ">=2.0,<3" } else { ">=4.0.0 <5.0.0" }
+}
+
+pub fn scheme_valid(ecosystem: str, v: str) -> bool {
+    if ecosystem_is_pep440(ecosystem) { pep440_valid(v) } else { semver_valid(v) }
+}
+
+pub fn scheme_valid_range(ecosystem: str, r: str) -> bool {
+    if ecosystem_is_pep440(ecosystem) { pep440_valid_range(r) } else { semver_valid_range(r) }
+}
+
+pub fn scheme_satisfies(ecosystem: str, v: str, r: str) -> bool {
+    if ecosystem_is_pep440(ecosystem) { pep440_satisfies(v, r) } else { semver_satisfies(v, r) }
+}
+
+pub fn scheme_intersects(ecosystem: str, a: str, b: str) -> bool {
+    if ecosystem_is_pep440(ecosystem) { pep440_intersects(a, b) } else { semver_intersects(a, b) }
+}
+
+pub fn scheme_compare(ecosystem: str, a: str, b: str) -> Ordering {
+    if ecosystem_is_pep440(ecosystem) { pep440_compare(a, b) } else { semver_compare(a, b) }
+}
+
+pub fn scheme_is_prerelease(ecosystem: str, v: str) -> bool {
+    if ecosystem_is_pep440(ecosystem) { pep440_is_prerelease(v) } else { semver_is_prerelease(v) }
+}
+
+pub fn scheme_min_version(ecosystem: str, r: str) -> Option<str> {
+    if ecosystem_is_pep440(ecosystem) { pep440_min_version(r) } else { semver_min_version(r) }
+}
+
+pub fn scheme_satisfiable(ecosystem: str, r: str) -> bool {
+    if ecosystem_is_pep440(ecosystem) { pep440_satisfiable(r) } else { semver_satisfiable(r) }
+}
+
+pub fn scheme_cap_below(ecosystem: str, r: str, upper: str) -> str {
+    if ecosystem_is_pep440(ecosystem) { pep440_cap_below(r, upper) } else { semver_cap_below(r, upper) }
+}
+
+pub fn scheme_from(ecosystem: str, v: str) -> str {
+    if ecosystem_is_pep440(ecosystem) { pep440_from(v) } else { semver_from(v) }
+}
+
+pub fn scheme_major(ecosystem: str, v: str) -> u64 {
+    if ecosystem_is_pep440(ecosystem) { pep440_major(v) } else { semver_major(v) }
+}
+
+pub fn scheme_from_major(ecosystem: str, v: str) -> str {
+    if ecosystem_is_pep440(ecosystem) { pep440_from_major(v) } else { semver_from_major(v) }
+}

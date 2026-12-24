@@ -1,0 +1,220 @@
+// Unit and real-tool tests for graft_core (fs/archive/yaml/json/snapshot/diff/watch/fork/operations).
+namespace graft.core;
+
+test "glob_matches and path_matches_filters" {
+    assert glob_matches("src/**/*.ts", "src/a/b/c.ts")
+    assert glob_matches("src/**/*.ts", "src/index.ts")
+    assert !glob_matches("src/**/*.ts", "lib/index.ts")
+    assert glob_matches("*.json", "package.json")
+    assert !glob_matches("*.json", "a/package.json")
+    let inc: Vec<str> = Vec.new()
+    inc.push("src/**")
+    let exc: Vec<str> = Vec.new()
+    exc.push("**/*.spec.ts")
+    assert path_matches_filters("src/app.ts", .Some(inc.clone()), exc.view_of())
+    assert !path_matches_filters("src/app.spec.ts", .Some(inc), exc.view_of())
+}
+
+test "pure-Blood tar/gzip and zip round-trip plus SRI verification" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = make_temp_dir("graft-core-arch-")?
+        let src = path_join(tmp.clone(), "src")
+        make_dir_all(path_join(src.clone(), "sub"))?
+        write_text_atomic(path_join(src.clone(), "package.json"), "{\"name\":\"demo\",\"version\":\"1.0.0\"}\n")?
+        write_text_atomic(path_join(path_join(src.clone(), "sub"), "index.js"), "export const x = 42;\n")?
+
+        let tgz = path_join(tmp.clone(), "demo.tgz")
+        pack_tgz(src, "package", tgz.clone())?
+        let contents = list_tgz_contents(tgz.clone())?
+        assert contents.contains_str("package/package.json")
+        assert contents.contains_str("package/sub/index.js")
+
+        let extracted = path_join(tmp.clone(), "out")
+        extract_tgz(tgz.clone(), extracted.clone(), 1u64)?
+        let got_js = read_text_or_err(path_join(path_join(extracted, "sub"), "index.js"))?
+        assert got_js == "export const x = 42;\n"
+
+        let raw = read_bytes_or_err(tgz)?
+        let sri = "sha256-${bytes_to_base64(std.crypto.sha256(raw.view_of()), false, true)}"
+        verify_tarball_sri(raw.view_of(), .Some(sri))?
+
+        let entries: Vec<(str, Vec<u8>)> = Vec.new()
+        entries.push(("a.txt", std.bytes.of_str("hello zip\n")))
+        entries.push(("dir/b.txt", std.bytes.of_str("world\n")))
+        let zbytes = pack_zip_entries(entries.view_of())?
+        let zmap = read_zip_map(zbytes.view_of())?
+        assert zmap.contains_str("a.txt")
+        assert zmap.contains_str("dir/b.txt")
+
+        remove_tree_quiet(tmp)
+    }
+}
+
+test "JSON formatting emits valid numbers and preserves indent" {
+    let raw = "{\n  \"count\": 42,\n  \"ok\": true,\n  \"items\": [\n    1,\n    2\n  ]\n}\n"
+    let val = parse_json_value(raw.clone())?
+    let formatted = format_json_value(val, detect_json_indent(raw.clone()))
+    assert formatted == raw
+    let reparsed = parse_json_value(formatted)?
+    match json_obj_get(reparsed, "count") {
+        .Some(std.json.Value.Number { value }) => assert value.text == "42",
+        _ => assert false,
+    }
+}
+
+test "comment-preserving pnpm-workspace.yaml edits" {
+    let before = "# keep this comment\npackages:\n  - packages/*\npatchedDependencies:\n  ms@2.1.3: .grafts/ms/variants/v2.patch\n"
+    let updated = yaml_set_in_section(before, "patchedDependencies", "ms@2.1.4", ".grafts/ms/variants/v2b.patch")
+    assert contains_str(updated.clone(), "# keep this comment")
+    assert contains_str(updated.clone(), "ms@2.1.4: .grafts/ms/variants/v2b.patch")
+    let deleted = yaml_delete_in_section(updated, "patchedDependencies", "ms@2.1.3")
+    assert !contains_str(deleted.clone(), "ms@2.1.3")
+    assert contains_str(deleted, "ms@2.1.4")
+}
+
+test "WorkspaceSnapshot restores modified, created, and deleted files" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = make_temp_dir("graft-snap-")?
+        let f1 = path_join(tmp.clone(), "package.json")
+        let f2 = path_join(tmp.clone(), "new-file.txt")
+        write_text_atomic(f1.clone(), "{\"version\":\"1.0.0\"}\n")?
+
+        let snap = snapshot_new()
+        snapshot_capture_file(mut snap, f1.clone())
+        snapshot_capture_file(mut snap, f2.clone())
+
+        write_text_atomic(f1.clone(), "{\"version\":\"2.0.0\"}\n")?
+        write_text_atomic(f2.clone(), "created during install\n")?
+
+        let restored = snapshot_restore(snap)?
+        assert restored.len() == 2u64
+        assert read_text_or_err(f1)? == "{\"version\":\"1.0.0\"}\n"
+        assert !file_exists(f2)
+
+        remove_tree_quiet(tmp)
+    }
+}
+
+test "bump_pinned_version preserves range prefixes" {
+    assert bump_pinned_version("1.2.3", "1.2.3", "1.3.0") == .Some("1.3.0")
+    assert bump_pinned_version("^1.2.3", "1.2.3", "1.3.0") == .Some("^1.3.0")
+    assert bump_pinned_version("~1.2.3", "1.2.3", "1.3.0") == .Some("~1.3.0")
+    assert bump_pinned_version("=1.2.3", "1.2.3", "1.3.0") == .Some("=1.3.0")
+    assert bump_pinned_version(">=1.2.3", "1.2.3", "1.3.0") == .None
+    assert bump_pinned_version("^2.0.0", "1.2.3", "1.3.0") == .None
+}
+
+test "scaffold, record_variant narrowing, update_graft, and delete_graft lifecycle" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = make_temp_dir("graft-life-")?
+        let created = init_project(tmp.clone())?
+        assert created.len() == 2u64
+        let project = project_open(tmp.clone())?
+        let files = add_graft(project.clone(), AddGraftInput {
+            id: "demo-fix",
+            package: "demo-pkg",
+            ecosystem: "npm",
+            version: .Some("1.0.0"),
+            mechanism: "patch",
+            targets: .None,
+            options: Map.new(),
+        })?
+        assert files.len() == 2u64
+
+        // Write a second variant and record it (narrowing >=1.0.0-0 to <2.0.0)
+        let v2_path = path_join(path_join(path_join(project.grafts_dir.clone(), "demo-fix"), "variants"), "v2.patch")
+        write_text_atomic(v2_path, "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+new\n")?
+        let rv = record_variant(
+            project.clone(),
+            "demo-fix",
+            VariantInput { range: ">=2.0.0", module: "./variants/v2.patch", narrow: true },
+            .None,
+            .Some("v2 support"),
+        )?
+        assert rv.narrowed.len() == 1u64
+        assert rv.graft.frontmatter.variants.len() == 2u64
+
+        // Active graft cannot be deleted
+        let active_del_err = try {
+            let _ = delete_graft(project.clone(), "demo-fix", .None, false)?
+            ""
+        } catch { e => e.code }
+        assert active_del_err == "delete/active"
+
+        // Mark obsolete and delete cleanly
+        let marked = update_graft(project.clone(), "demo-fix", GraftUpdate {
+            status: .Some("obsolete"),
+            verified: .None,
+            history: .Some("No longer needed."),
+        })?
+        assert marked.frontmatter.status == "obsolete"
+        let del = delete_graft(project, "demo-fix", .None, false)?
+        assert del.id == "demo-fix"
+        assert del.status == "obsolete"
+        assert !file_exists(path_join(path_join(tmp.clone(), ".grafts"), "demo-fix"))
+
+        remove_tree_quiet(tmp)
+    }
+}
+
+test "real git: watch mechanism detects upstream commits and diffs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = make_temp_dir("graft-watch-test-")?
+        let up = path_join(tmp.clone(), "upstream")
+        let proj_dir = path_join(tmp.clone(), "proj")
+        make_dir_all(path_join(up.clone(), "src"))?
+        make_dir_all(path_join(proj_dir.clone(), "local"))?
+        write_text_atomic(path_join(path_join(proj_dir.clone(), "local"), "port.ts"), "export const v = 1;\n")?
+
+        let _ = run_shell(
+            "git init -q && git config user.name test && git config user.email test@example.com && printf 'export const x = 1;\\n' > src/core.ts && git add -A && git commit -q -m 'init' && git tag v1.0.0 && printf 'export const x = 2;\\n' > src/core.ts && git add -A && git commit -q -m 'feat: bump x to 2' && git tag v1.1.0",
+            up.clone(),
+            [],
+            30_000u64,
+            0u64,
+        )
+
+        let _ = init_project(proj_dir.clone())?
+        let project = project_open(proj_dir.clone())?
+        let opts: Map<str, str> = Map.new()
+        let k1 = "upstream"; let v1 = up.clone(); opts.insert(move k1, move v1)
+        let k2 = "dir"; let v2 = "src"; opts.insert(move k2, move v2)
+        let k3 = "localTargets"; let v3 = "local/port.ts"; opts.insert(move k3, move v3)
+        let _ = add_graft(project.clone(), AddGraftInput {
+            id: "watch-core",
+            package: "core-lib",
+            ecosystem: "npm",
+            version: .Some("1.0.0"),
+            mechanism: "watch",
+            targets: .None,
+            options: opts,
+        })?
+
+        // Offline fast-path at verified version passes
+        let ok_rep = check_anchors(project.clone(), "watch-core", .Some("1.0.0"))?
+        assert ok_rep.ok
+
+        // Newer version 1.1.0 reports watched upstream change and scoped commit log
+        let diff_rep = check_anchors(project.clone(), "watch-core", .Some("1.1.0"))?
+        assert !diff_rep.ok
+        let sd = scope_diff(project.clone(), "watch-core", .Some("1.0.0"), .Some("1.1.0"))?
+        assert sd.files.len() == 1u64
+        match sd.commits {
+            .Some(cs) => {
+                assert cs.len() == 1u64
+                assert cs[0u64].subject == "feat: bump x to 2"
+            }
+            .None => assert false,
+        }
+
+        // Outdated detects v1.1.0 tag
+        let out_entries = outdated(project, [])?
+        assert out_entries.len() == 1u64
+        match out_entries[0u64].candidate {
+            .Some(c) => assert c.version == "1.1.0",
+            .None => assert false,
+        }
+
+        remove_tree_quiet(tmp)
+    }
+}

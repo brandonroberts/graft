@@ -1,0 +1,678 @@
+// Parse and validate graft.md (docs/spec.md §2–§4) + render starter graft.md template.
+namespace graft.spec
+
+priv fn push_invalid(mut diags: Vec<Diagnostic>, field_path: str, msg: str) {
+    let prefix = if field_path.is_empty() { "(root)" } else { field_path }
+    diags.push(Diagnostic {
+        severity: "error"
+        code: "frontmatter/invalid"
+        message: "${prefix}: ${msg}"
+        path: .Some(field_path.clone())
+    })
+}
+
+priv fn yaml_str_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> {
+    let nid = match doc.get(map_id, key) {
+        .Some(id) => id
+        .None => return .None
+    }
+    if doc.kind(nid) != yaml.NodeKind.Scalar { return .None }
+    doc.as_str(nid)
+}
+
+priv fn yaml_u64_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<u64> {
+    let nid = match doc.get(map_id, key) {
+        .Some(id) => id
+        .None => return .None
+    }
+    if doc.kind(nid) != yaml.NodeKind.Scalar { return .None }
+    let s = match doc.as_str(nid) { .Some(v) => v, .None => return .None }
+    parse_u64_strict(s.trim())
+}
+
+priv fn yaml_str_list(doc: yaml.Doc, map_id: yaml.NodeId, key: str, field_path: str, mut diags: Vec<Diagnostic>) -> Option<Vec<str>> {
+    let nid = match doc.get(map_id, key) {
+        .Some(id) => id
+        .None => return .None
+    }
+    if doc.kind(nid) != yaml.NodeKind.Seq {
+        push_invalid(mut diags, field_path, "must be an array of non-empty strings")
+        return .None
+    }
+    let out: Vec<str> = []
+    let count = doc.child_count(nid)
+    let i: u64 = 0u64
+    while i < count {
+        match doc.at(nid, i) {
+            .Some(cid) => {
+                if doc.kind(cid) != yaml.NodeKind.Scalar {
+                    push_invalid(mut diags, "${field_path}.${i}", "must be a non-empty string")
+                } else {
+                    let s = doc.as_str(cid) ?? ""
+                    if s.is_empty() {
+                        push_invalid(mut diags, "${field_path}.${i}", "must be a non-empty string")
+                    } else {
+                        out.push(s)
+                    }
+                }
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+pub fn parse_graft(text: str, directory_name: Option<str>) -> ParseResult {
+    let diags: Vec<Diagnostic> = []
+
+    let sp = match split_frontmatter(text) {
+        .Some(s) => s
+        .None => {
+            diags.push(Diagnostic {
+                severity: "error"
+                code: "frontmatter/missing"
+                message: "graft.md must start with YAML frontmatter delimited by `---` lines"
+            })
+            return ParseResult { graft: .None, diagnostics: diags, ok: false }
+        }
+    }
+
+    let doc = try { yaml.parse(sp.frontmatter)? } catch {
+        e => {
+            diags.push(Diagnostic {
+                severity: "error"
+                code: "frontmatter/yaml"
+                message: "frontmatter is not valid YAML: ${e.msg}"
+            })
+            return ParseResult { graft: .None, diagnostics: diags, ok: false }
+        }
+    }
+
+    let before_schema = diags.len()
+    let root_opt = doc.root_id()
+    let schema_ok = true
+    let id_val = ""
+    let pkg_val = ""
+    let eco_val = DEFAULT_ECOSYSTEM
+    let ver_val = ""
+    let mech_val = ""
+    let status_val = "applied"
+    let targets_val: Option<Vec<str>> = .None
+    let variants_val: Vec<VariantRef> = []
+    let gen_val: Option<GeneratorConfig> = .None
+    let probe_val: Option<ProbeConfig> = .None
+    let fork_val: Option<ForkConfig> = .None
+    let watch_val: Option<WatchConfig> = .None
+    let has_oracle = false
+
+    match root_opt {
+        .None => {
+            push_invalid(mut diags, "", "frontmatter must be a YAML mapping")
+            schema_ok = false
+        }
+        .Some(rid) => {
+            if doc.kind(rid) != yaml.NodeKind.Map {
+                push_invalid(mut diags, "", "frontmatter must be a YAML mapping")
+                schema_ok = false
+            } else {
+                has_oracle = doc.get(rid, "oracle").is_some()
+
+                // id
+                match yaml_str_field(doc, rid, "id") {
+                    .Some(s) => {
+                        if !is_valid_graft_id(s) {
+                            push_invalid(mut diags, "id", "must be lowercase kebab-case")
+                        } else {
+                            id_val = s
+                        }
+                    }
+                    .None => push_invalid(mut diags, "id", "must be lowercase kebab-case")
+                }
+
+                // rootstock
+                match doc.get(rid, "rootstock") {
+                    .Some(rs_id) => {
+                        if doc.kind(rs_id) != yaml.NodeKind.Map {
+                            push_invalid(mut diags, "rootstock", "must be an object")
+                        } else {
+                            match yaml_str_field(doc, rs_id, "package") {
+                                .Some(p) => if p.is_empty() { push_invalid(mut diags, "rootstock.package", "must be a non-empty string") } else { pkg_val = p }
+                                .None => push_invalid(mut diags, "rootstock.package", "must be a non-empty string")
+                            }
+                            match doc.get(rs_id, "ecosystem") {
+                                .Some(e_id) => {
+                                    if doc.kind(e_id) != yaml.NodeKind.Scalar {
+                                        push_invalid(mut diags, "rootstock.ecosystem", "must be a non-empty string")
+                                    } else {
+                                        let es = doc.as_str(e_id) ?? ""
+                                        if es.is_empty() { push_invalid(mut diags, "rootstock.ecosystem", "must be a non-empty string") }
+                                        else { eco_val = es }
+                                    }
+                                }
+                                .None => ()
+                            }
+                            match yaml_str_field(doc, rs_id, "verified") {
+                                .Some(v) => if v.is_empty() { push_invalid(mut diags, "rootstock.verified", "must be a non-empty string") } else { ver_val = v }
+                                .None => push_invalid(mut diags, "rootstock.verified", "must be a non-empty string")
+                            }
+                        }
+                    }
+                    .None => push_invalid(mut diags, "rootstock", "required")
+                }
+
+                // mechanism
+                match yaml_str_field(doc, rid, "mechanism") {
+                    .Some(m) => if m.is_empty() { push_invalid(mut diags, "mechanism", "must be a non-empty string") } else { mech_val = m }
+                    .None => push_invalid(mut diags, "mechanism", "must be a non-empty string")
+                }
+
+                // status
+                match doc.get(rid, "status") {
+                    .Some(st_id) => {
+                        if doc.kind(st_id) != yaml.NodeKind.Scalar {
+                            push_invalid(mut diags, "status", "must be applied | conflicted | upstreamed | obsolete")
+                        } else {
+                            let s = doc.as_str(st_id) ?? ""
+                            if status_from_str(s).is_none() {
+                                push_invalid(mut diags, "status", "invalid status \"${s}\"")
+                            } else {
+                                status_val = s
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+
+                // targets
+                targets_val = yaml_str_list(doc, rid, "targets", "targets", mut diags)
+
+                // variants
+                match doc.get(rid, "variants") {
+                    .Some(vs_id) => {
+                        if doc.kind(vs_id) != yaml.NodeKind.Seq {
+                            push_invalid(mut diags, "variants", "must be an array")
+                        } else {
+                            let count = doc.child_count(vs_id)
+                            let i: u64 = 0u64
+                            while i < count {
+                                match doc.at(vs_id, i) {
+                                    .Some(item) => {
+                                        if doc.kind(item) != yaml.NodeKind.Map {
+                                            push_invalid(mut diags, "variants.${i}", "must be an object")
+                                        } else {
+                                            let r_ok = doc.get(item, "range").is_some()
+                                            let r_str = yaml_str_field(doc, item, "range")
+                                            let m_str = yaml_str_field(doc, item, "module")
+                                            if !r_ok || r_str.is_none() {
+                                                push_invalid(mut diags, "variants.${i}.range", "must be a string")
+                                            }
+                                            match m_str {
+                                                .Some(ms) => {
+                                                    if ms.is_empty() {
+                                                        push_invalid(mut diags, "variants.${i}.module", "must be a non-empty string")
+                                                    } else if r_str.is_some() {
+                                                        variants_val.push(VariantRef { range: r_str ?? "", module: ms })
+                                                    }
+                                                }
+                                                .None => push_invalid(mut diags, "variants.${i}.module", "must be a non-empty string")
+                                            }
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                                i += 1u64
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+
+                // generator
+                match doc.get(rid, "generator") {
+                    .Some(g_id) => {
+                        if doc.kind(g_id) != yaml.NodeKind.Map {
+                            push_invalid(mut diags, "generator", "must be an object")
+                        } else {
+                            let cmd = yaml_str_field(doc, g_id, "command") ?? ""
+                            if cmd.is_empty() {
+                                push_invalid(mut diags, "generator.command", "must be a non-empty string")
+                            } else if !cmd.contains("{out}") && !cmd.contains("GRAFT_VARIANT_OUT") {
+                                push_invalid(mut diags, "generator.command", "must write the variant to {out} (or $$GRAFT_VARIANT_OUT)")
+                            }
+                            let to: Option<u64> = .None
+                            if doc.get(g_id, "timeout").is_some() {
+                                match yaml_u64_field(doc, g_id, "timeout") {
+                                    .Some(t) => if t == 0u64 { push_invalid(mut diags, "generator.timeout", "must be a positive integer") } else { to = .Some(t) }
+                                    .None => push_invalid(mut diags, "generator.timeout", "must be a positive integer")
+                                }
+                            }
+                            if !cmd.is_empty() { gen_val = .Some(GeneratorConfig { command: cmd, timeout: to }) }
+                        }
+                    }
+                    .None => ()
+                }
+
+                // probe (string or { command, timeout? })
+                match doc.get(rid, "probe") {
+                    .Some(p_id) => {
+                        if doc.kind(p_id) == yaml.NodeKind.Scalar {
+                            let cmd = doc.as_str(p_id) ?? ""
+                            if cmd.is_empty() { push_invalid(mut diags, "probe", "must be a non-empty string") }
+                            else { probe_val = .Some(ProbeConfig { command: cmd, timeout: .None }) }
+                        } else if doc.kind(p_id) == yaml.NodeKind.Map {
+                            let cmd = yaml_str_field(doc, p_id, "command") ?? ""
+                            if cmd.is_empty() { push_invalid(mut diags, "probe.command", "must be a non-empty string") }
+                            let to: Option<u64> = .None
+                            if doc.get(p_id, "timeout").is_some() {
+                                match yaml_u64_field(doc, p_id, "timeout") {
+                                    .Some(t) => if t == 0u64 { push_invalid(mut diags, "probe.timeout", "must be a positive integer") } else { to = .Some(t) }
+                                    .None => push_invalid(mut diags, "probe.timeout", "must be a positive integer")
+                                }
+                            }
+                            if !cmd.is_empty() { probe_val = .Some(ProbeConfig { command: cmd, timeout: to }) }
+                        } else {
+                            push_invalid(mut diags, "probe", "must be a string or object")
+                        }
+                    }
+                    .None => ()
+                }
+
+                // fork
+                match doc.get(rid, "fork") {
+                    .Some(f_id) => {
+                        if doc.kind(f_id) != yaml.NodeKind.Map {
+                            push_invalid(mut diags, "fork", "must be an object")
+                        } else {
+                            let repo = yaml_str_field(doc, f_id, "repo") ?? ""
+                            let upstream = yaml_str_field(doc, f_id, "upstream") ?? ""
+                            if repo.is_empty() { push_invalid(mut diags, "fork.repo", "must be a non-empty string") }
+                            if upstream.is_empty() { push_invalid(mut diags, "fork.upstream", "must be a non-empty string") }
+                            let tag = match doc.get(f_id, "tag") {
+                                .Some(_) => {
+                                    let t = yaml_str_field(doc, f_id, "tag") ?? ""
+                                    if t.is_empty() || !t.contains("{version}") {
+                                        push_invalid(mut diags, "fork.tag", "must contain {version}")
+                                    }
+                                    t
+                                }
+                                .None => "v{version}"
+                            }
+                            let install = match doc.get(f_id, "install") {
+                                .Some(_) => {
+                                    let iv = yaml_str_field(doc, f_id, "install") ?? ""
+                                    if iv != "package" && iv != "none" {
+                                        push_invalid(mut diags, "fork.install", "must be package | none")
+                                    }
+                                    iv
+                                }
+                                .None => "package"
+                            }
+                            let track: Option<str> = match doc.get(f_id, "track") {
+                                .Some(_) => {
+                                    let tr = yaml_str_field(doc, f_id, "track") ?? ""
+                                    if tr.is_empty() { push_invalid(mut diags, "fork.track", "must be a non-empty string"); .None } else { .Some(tr) }
+                                }
+                                .None => .None
+                            }
+                            let dir: Option<str> = match doc.get(f_id, "dir") {
+                                .Some(_) => {
+                                    let dr = yaml_str_field(doc, f_id, "dir") ?? ""
+                                    if dr.is_empty() { push_invalid(mut diags, "fork.dir", "must be a non-empty string"); .None } else { .Some(dr) }
+                                }
+                                .None => .None
+                            }
+                            let build: Option<str> = match doc.get(f_id, "build") {
+                                .Some(_) => {
+                                    let bd = yaml_str_field(doc, f_id, "build") ?? ""
+                                    if bd.is_empty() { push_invalid(mut diags, "fork.build", "must be a non-empty string"); .None } else { .Some(bd) }
+                                }
+                                .None => .None
+                            }
+                            let to: Option<u64> = .None
+                            if doc.get(f_id, "timeout").is_some() {
+                                match yaml_u64_field(doc, f_id, "timeout") {
+                                    .Some(t) => if t == 0u64 { push_invalid(mut diags, "fork.timeout", "must be a positive integer") } else { to = .Some(t) }
+                                    .None => push_invalid(mut diags, "fork.timeout", "must be a positive integer")
+                                }
+                            }
+                            fork_val = .Some(ForkConfig { repo, upstream, tag, track, dir, install, build, timeout: to })
+                        }
+                    }
+                    .None => ()
+                }
+
+                // watch
+                match doc.get(rid, "watch") {
+                    .Some(w_id) => {
+                        if doc.kind(w_id) != yaml.NodeKind.Map {
+                            push_invalid(mut diags, "watch", "must be an object")
+                        } else {
+                            let upstream: Option<str> = match doc.get(w_id, "upstream") {
+                                .Some(_) => {
+                                    let u = yaml_str_field(doc, w_id, "upstream") ?? ""
+                                    if u.is_empty() { push_invalid(mut diags, "watch.upstream", "must be a non-empty string"); .None } else { .Some(u) }
+                                }
+                                .None => .None
+                            }
+                            let tag = match doc.get(w_id, "tag") {
+                                .Some(_) => {
+                                    let t = yaml_str_field(doc, w_id, "tag") ?? ""
+                                    if t.is_empty() || !t.contains("{version}") {
+                                        push_invalid(mut diags, "watch.tag", "must contain {version}")
+                                    }
+                                    t
+                                }
+                                .None => "v{version}"
+                            }
+                            let track: Option<str> = match doc.get(w_id, "track") {
+                                .Some(_) => {
+                                    let tr = yaml_str_field(doc, w_id, "track") ?? ""
+                                    if tr.is_empty() { push_invalid(mut diags, "watch.track", "must be a non-empty string"); .None } else { .Some(tr) }
+                                }
+                                .None => .None
+                            }
+                            if track.is_some() && upstream.is_none() {
+                                push_invalid(mut diags, "watch.track", "requires `watch.upstream` to be set")
+                            }
+                            let dir: Option<str> = match doc.get(w_id, "dir") {
+                                .Some(_) => {
+                                    let d = yaml_str_field(doc, w_id, "dir") ?? ""
+                                    if d.is_empty() || has_path_traversal(d) {
+                                        push_invalid(mut diags, "watch.dir", "must be a relative path without \"..\"")
+                                        .None
+                                    } else { .Some(d) }
+                                }
+                                .None => .None
+                            }
+                            let include = yaml_str_list(doc, w_id, "include", "watch.include", mut diags)
+                            let exclude = yaml_str_list(doc, w_id, "exclude", "watch.exclude", mut diags)
+                            let local_targets = yaml_str_list(doc, w_id, "localTargets", "watch.localTargets", mut diags)
+                            match local_targets {
+                                .Some(lts) => {
+                                    let li: u64 = 0u64
+                                    while li < lts.len() {
+                                        if has_path_traversal(lts[li]) {
+                                            push_invalid(mut diags, "watch.localTargets.${li}", "must be a relative path without \"..\"")
+                                        }
+                                        li += 1u64
+                                    }
+                                }
+                                .None => ()
+                            }
+                            watch_val = .Some(WatchConfig { upstream, tag, track, dir, include, exclude, local_targets })
+                        }
+                    }
+                    .None => ()
+                }
+
+                // Ecosystem version & range schema checks
+                if is_ecosystem(eco_val) {
+                    let lbl = scheme_label(eco_val)
+                    if !ver_val.is_empty() && !scheme_valid(eco_val, ver_val) {
+                        push_invalid(mut diags, "rootstock.verified", "must be a valid ${lbl} version (e.g. \"${scheme_example_version(eco_val)}\")")
+                    }
+                    let vi: u64 = 0u64
+                    while vi < variants_val.len() {
+                        if !scheme_valid_range(eco_val, variants_val[vi].range) {
+                            push_invalid(mut diags, "variants.${vi}.range", "must be a valid ${lbl} range (e.g. \"${scheme_example_range(eco_val)}\")")
+                        }
+                        vi += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if diags.len() > before_schema { schema_ok = false }
+
+    // Body section checks
+    let sections = parse_sections(sp.body)
+    for req in required_sections() {
+        match find_section(sections.view_of(), req) {
+            .None => diags.push(Diagnostic {
+                severity: "error"
+                code: "body/missing-section"
+                message: "missing required section \"## ${req}\""
+                path: .Some(req.clone())
+            })
+            .Some(sec) => if sec.content.is_empty() {
+                diags.push(Diagnostic {
+                    severity: "warning"
+                    code: "body/empty-section"
+                    message: "section \"## ${req}\" is empty; agents rely on it during sync"
+                    path: .Some(req.clone())
+                })
+            }
+        }
+    }
+
+    if !schema_ok {
+        return ParseResult { graft: .None, diagnostics: diags, ok: false }
+    }
+
+    let fm = GraftFrontmatter {
+        id: id_val
+        rootstock: Rootstock { package: pkg_val, ecosystem: eco_val, verified: ver_val }
+        mechanism: mech_val
+        targets: targets_val
+        variants: variants_val
+        generator: gen_val
+        probe: probe_val
+        fork: fork_val
+        watch: watch_val
+        status: status_val
+    }
+
+    match directory_name {
+        .Some(dn) => if dn != fm.id {
+            diags.push(Diagnostic {
+                severity: "error"
+                code: "frontmatter/id-mismatch"
+                message: "id \"${fm.id}\" must match its directory name \"${dn}\""
+                path: .Some("id")
+            })
+        }
+        .None => ()
+    }
+
+    if has_oracle {
+        diags.push(Diagnostic {
+            severity: "warning"
+            code: "frontmatter/oracle-ignored"
+            message: "`oracle` is no longer used: Graft runs no runtime check, and verifying behavior is the agent's job. Move the check into the project's tests (and say how to run it under Invariants), then remove the block."
+            path: .Some("oracle")
+        })
+    }
+
+    if !is_ecosystem(fm.rootstock.ecosystem) {
+        diags.push(Diagnostic {
+            severity: "error"
+            code: "frontmatter/unknown-ecosystem"
+            message: "unknown ecosystem \"${fm.rootstock.ecosystem}\" (expected npm | cargo | go | pypi)"
+            path: .Some("rootstock.ecosystem")
+        })
+    } else {
+        // Check variant overlaps, duplicate modules, and verified coverage
+        let vlen = fm.variants.len()
+        let i: u64 = 0u64
+        while i < vlen {
+            let j = i + 1u64
+            while j < vlen {
+                if scheme_intersects(fm.rootstock.ecosystem, fm.variants[i].range, fm.variants[j].range) {
+                    diags.push(Diagnostic {
+                        severity: "error"
+                        code: "variants/overlap"
+                        message: "variant ranges \"${fm.variants[i].range}\" (variants.${i}) and \"${fm.variants[j].range}\" (variants.${j}) overlap; a version must select exactly one variant"
+                        path: .Some("variants.${i}")
+                    })
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        let seen = Set.new<str>()
+        let mi: u64 = 0u64
+        while mi < vlen {
+            let m = fm.variants[mi].module.clone()
+            if !seen.insert(m.clone()) {
+                diags.push(Diagnostic {
+                    severity: "error"
+                    code: "variants/duplicate-module"
+                    message: "variant module \"${m}\" is listed more than once"
+                    path: .Some("variants.${mi}.module")
+                })
+            }
+            mi += 1u64
+        }
+        if vlen > 0u64 {
+            let covered = false
+            for v in fm.variants {
+                if scheme_satisfies(fm.rootstock.ecosystem, fm.rootstock.verified, v.range) {
+                    covered = true
+                    break
+                }
+            }
+            if !covered {
+                diags.push(Diagnostic {
+                    severity: "warning"
+                    code: "variants/verified-uncovered"
+                    message: "verified version ${fm.rootstock.verified} is not covered by any variant range"
+                    path: .Some("rootstock.verified")
+                })
+            }
+        }
+    }
+
+    if fm.mechanism == "fork" && fm.fork.is_none() {
+        diags.push(Diagnostic {
+            severity: "error"
+            code: "frontmatter/fork-missing"
+            message: "mechanism \"fork\" needs a `fork:` block ({ repo, upstream, tag })"
+            path: .Some("fork")
+        })
+    }
+
+    if fm.mechanism != "watch" && fm.variants.is_empty() {
+        diags.push(Diagnostic {
+            severity: "error"
+            code: "frontmatter/variants-missing"
+            message: "mechanism \"${fm.mechanism}\" requires at least one entry in `variants`"
+            path: .Some("variants")
+        })
+    }
+
+    let has_err = false
+    for d in diags {
+        if d.severity == "error" { has_err = true; break }
+    }
+    ParseResult {
+        graft: .Some(ParsedGraft { frontmatter: fm, body: sp.body, sections })
+        diagnostics: diags
+        ok: !has_err
+    }
+}
+
+pub fn select_variant(variants: [VariantRef], version: str, ecosystem: str) -> Option<VariantRef> {
+    for v in variants {
+        if scheme_satisfies(ecosystem, version, v.range) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+pub fn render_graft_template(fm: GraftFrontmatter, date: str) -> str {
+    let y = "id: ${yaml_format_scalar(fm.id)}\n"
+    y.push("rootstock:\n")
+    y.push("  package: ${yaml_format_scalar(fm.rootstock.package)}\n")
+    if fm.rootstock.ecosystem != DEFAULT_ECOSYSTEM {
+        y.push("  ecosystem: ${yaml_format_scalar(fm.rootstock.ecosystem)}\n")
+    }
+    y.push("  verified: ${yaml_format_scalar(fm.rootstock.verified)}\n")
+    y.push("mechanism: ${yaml_format_scalar(fm.mechanism)}\n")
+    match fm.targets {
+        .Some(ts) => if !ts.is_empty() {
+            y.push("targets:\n")
+            for t in ts { y.push("  - ${yaml_format_scalar(t)}\n") }
+        }
+        .None => ()
+    }
+    if !fm.variants.is_empty() {
+        y.push("variants:\n")
+        for v in fm.variants {
+            y.push("  - range: ${yaml_format_scalar(v.range)}\n")
+            y.push("    module: ${yaml_format_scalar(v.module)}\n")
+        }
+    }
+    match fm.fork {
+        .Some(fk) => {
+            y.push("fork:\n")
+            y.push("  repo: ${yaml_format_scalar(fk.repo)}\n")
+            y.push("  upstream: ${yaml_format_scalar(fk.upstream)}\n")
+            if fk.track.is_none() || fk.tag != "v{version}" {
+                y.push("  tag: ${yaml_format_scalar(fk.tag)}\n")
+            }
+            if fk.install != "package" {
+                y.push("  install: ${yaml_format_scalar(fk.install)}\n")
+            }
+            match fk.track { .Some(tr) => y.push("  track: ${yaml_format_scalar(tr)}\n"), .None => () }
+            match fk.dir { .Some(dr) => y.push("  dir: ${yaml_format_scalar(dr)}\n"), .None => () }
+            match fk.build { .Some(bd) => y.push("  build: ${yaml_format_scalar(bd)}\n"), .None => () }
+        }
+        .None => ()
+    }
+    match fm.watch {
+        .Some(w) => {
+            y.push("watch:\n")
+            match w.upstream { .Some(u) => y.push("  upstream: ${yaml_format_scalar(u)}\n"), .None => () }
+            if w.upstream.is_some() && w.tag != "v{version}" {
+                y.push("  tag: ${yaml_format_scalar(w.tag)}\n")
+            }
+            match w.track { .Some(tr) => y.push("  track: ${yaml_format_scalar(tr)}\n"), .None => () }
+            match w.dir { .Some(dr) => y.push("  dir: ${yaml_format_scalar(dr)}\n"), .None => () }
+            match w.include {
+                .Some(inc) => if !inc.is_empty() {
+                    y.push("  include:\n")
+                    for item in inc { y.push("  - ${yaml_format_scalar(item)}\n") }
+                }
+                .None => ()
+            }
+            match w.exclude {
+                .Some(exc) => if !exc.is_empty() {
+                    y.push("  exclude:\n")
+                    for item in exc { y.push("  - ${yaml_format_scalar(item)}\n") }
+                }
+                .None => ()
+            }
+            match w.local_targets {
+                .Some(lts) => if !lts.is_empty() {
+                    y.push("  localTargets:\n")
+                    for item in lts { y.push("  - ${yaml_format_scalar(item)}\n") }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    y.push("status: ${yaml_format_scalar(fm.status)}\n")
+
+    let out = "---\n${y}---\n\n"
+    out.push("## Why\n\n")
+    out.push("<!-- What this modification enables, and why upstream does not (or will not) do it.\n")
+    out.push("     Link the upstream issue/PR if one exists. -->\n\n")
+    out.push("## Invariants\n\n")
+    out.push("<!-- Observable behaviors that must hold. One bullet each. Whoever changes the graft (usually\n")
+    out.push("     an agent) verifies exactly these, with the project's own tests: say which tests cover them.\n")
+    out.push("     Example: \"- Every request sent by the client carries an `x-trace-id` header.\" -->\n\n")
+    out.push("## Where to look\n\n")
+    out.push("<!-- Describe the upstream area by *behavior*, not file path, so an agent can re-locate it\n")
+    out.push("     after a refactor. Example: \"The function that builds outgoing request headers right\n")
+    out.push("     before the request is dispatched.\" -->\n\n")
+    out.push("## Anchors\n\n")
+    out.push("<!-- For each anchor a variant matches on: what it is, and why it was chosen over\n")
+    out.push("     alternatives (prefer stable exported symbols and public strings over code shape). -->\n\n")
+    out.push("## History\n\n")
+    out.push("- ${date}: Graft created against ${fm.rootstock.package}@${fm.rootstock.verified}.\n")
+    out
+}

@@ -40,28 +40,27 @@ Coding agents can do the fixing, but nothing triggers them and nothing tells the
 ## 4. Architecture
 
 ```
+workspace.blood / package.lock                 Blood workspace + locked official packages (yaml, toml, semver, diff, git, tar, zip, regex, walk, verify)
 packages/
-  spec/             @graftsync/spec           graft.md schema (zod), parser, validator, comment-preserving editor
-  core/             @graftsync/core           project loading, adapter interface, upstream sources, command runner,
-                                              scoped diffs, sync, replay, outdated, record/update, init/add, applyInstalled
-  adapters/patch/   @graftsync/adapter-patch  the patch mechanism and its appliers
-  adapters/fork/    @graftsync/adapter-fork   the fork mechanism: rebase a fork's commits per upstream tag; build and
-                                              pack, or (repo mode) verify the rebased checkout in place
-  adapters/watch/   @graftsync/adapter-watch  the watch mechanism: track upstream commits/diffs (git or published
-                                              artifacts) into clean-room reimplementations or behavioral ports (#131)
-  cli/              @graftsync/cli            the `graft` command, for people, CI and agents
-  skill/            @graftsync/skill          SKILL.md teaching agents the sync loop through the CLI
-  action/           (private)                 composite GitHub Action, plain ESM .mjs, no build step; used from main
-  kody/             (private)                 Kody package (@brandontroberts/sync-fork): subscribes to `follow.published`, syncs forked Kody community packages natively in Kody Cloud (workerd) over Git Smart HTTP v1 with Kody Merge Requests & protected-main fallback, plus optional Execution Context delegation for testCommand/agentCommand (#109)
-tools/cjs-to-esm/                             converter used as the generator for the dogfood grafts
-examples/angular-tr/                          a drop-in repo-mode setup for a real fork, tested against it (§6)
-.grafts/                                      this repo's own grafts (dogfood, §10)
+  spec/             graft_spec (Blood, caps: [])        graft.md schema, parser, validator, semver + PEP 440 schemes, comment-preserving YAML editor
+  patchfile/        graft_patchfile (Blood, caps: [])   zero-fuzz unified patch parser, anchor matcher, apply/reverse, hunk utilities, three-way merge
+  core/             graft_core (Blood)                  project loading, upstream sources (npm/Cargo/Go/PyPI), pure-Blood tar/gzip/zip/SRI,
+                                                        all mechanisms (patch + 9 appliers, fork + repo mode, watch), scoped diffs, sync
+                                                        transaction/rollback (pkg/verify model-checked), replay, outdated, capture, init/add
+  wasm/             graft_wasm (Blood, caps: [])        freestanding wasm32-unknown-unknown build -> packages/kody/wasm/graft_kody.wasm (zero imports)
+  cli/              graft_cli (Blood)                   standalone native `graft` CLI (dist/graft) for people, CI and agents
+  skill/            @graftsync/skill                    SKILL.md teaching agents the sync loop through the CLI
+  action/           (private, ESM .mjs)                 composite GitHub Action, plain ESM .mjs, no build step; invokes dist/graft (or dist/bin.js fallback)
+  kody/             (private, TS + WASM)                Kody package (@brandontroberts/sync-fork): subscribes to `follow.published`, syncs forked Kody community packages natively in Kody Cloud (workerd) over Git Smart HTTP v1 using freestanding wasm/graft_kody.wasm, plus optional Execution Context delegation for testCommand/agentCommand (#109)
+tools/cjs-to-esm/                                       converter used as the generator for the dogfood grafts
+examples/angular-tr/                                    a drop-in repo-mode setup for a real fork, tested against it (§6)
+.grafts/                                                this repo's own grafts (dogfood, §10)
 ```
 
 Rules:
-- **Logic lives in core and adapters.** The CLI is a thin front-end, and the Action and agents drive Graft through it.
-- **ESM only:** packages export only `import` conditions.
-- **Requirements:** Node `^22.22.2 || ^24.15.0 || >=26` (or Bun `>=1.4.0` for running the CLI), TypeScript 7 (`tsc -b`), vitest.
+- **Logic lives in Blood `core` and pure packages (`spec`, `patchfile`, `wasm`).** The CLI is a thin native front-end, the Action and agents drive Graft through it, and Kody Cloud invokes the pure spec/patch/merge engine via freestanding WASM.
+- **Capability-free pure packages (`caps: []`):** `graft_spec`, `graft_patchfile`, and `graft_wasm` carry `caps: []` so the compiler statically enforces zero ambient I/O and guarantees freestanding WASM compilation.
+- **Requirements:** Blood `v0.0.22` (+ `lld` on Linux), Node `^22.22.2 || ^24.15.0 || >=26` (or Bun `>=1.4.0`), vitest.
 
 ## 5. The graft format
 
@@ -289,7 +288,8 @@ Graft keeps three of its own CommonJS dependencies converted to native ESM, as r
 | npm packages only | `rootstock.ecosystem`: npm, cargo, go, pypi (#26) | The format and sync loop were never npm-specific; only the pristine source, versions, installed copy and appliers were. Each new ecosystem lands behind the `Ecosystem` interface without touching `MechanismAdapter` |
 | Forks as dependencies only | Repo mode: forks that are the product, verified in place with one permanent variant (`@worktree` / `@verified`) | Translated docs sites and the like are long-lived forks with no consumer to install into (angular-tr) |
 | The oracle: a per-graft command, run by sync, as the only proof | Removed (0.2). Sync checks fit (anchors, apply, install); the agent verifies the Invariants with the project's own tests | Projects already have verification tests, and a separate oracle duplicated them heavily (the blog's needed Playwright, a build and a dev server). Behavior belongs to the project's tests and CI; Graft's job is the mechanical part |
-| Publish with provenance, tags per package | Branch-based distribution on `latest` (single zero-dependency Rolldown-bundled CLI + Action + skill) stamped with UTC timestamps (`YYYYMMDDTHHMMSSZ`, `0.0.0-<timestamp>`) instead of npm / Changesets | Zero npm registry dependency or token/OIDC maintenance; instant git installs with no transitive deps; Action on `@latest` / `@<timestamp>` automatically runs its bundled CLI |
+| Publish with provenance, tags per package | Branch-based distribution on `latest` (standalone native Blood CLI `dist/graft` + thin zero-dependency `dist/bin.js` launcher + freestanding `dist/graft_kody.wasm` + Action + skill) stamped with UTC timestamps (`YYYYMMDDTHHMMSSZ`, `0.0.0-<timestamp>`) instead of npm / Changesets | Zero npm registry dependency or token/OIDC maintenance; instant git installs with no transitive deps; Action on `@latest` / `@<timestamp>` automatically runs the native CLI |
+| TypeScript/Node core, adapters, and CLI (`tsc -b`, Rolldown bundle) | Full cutover to [Blood](https://blood-lang.org) `v0.0.22` (#133): `packages/{spec,patchfile,core,wasm,cli}` compiled to native `dist/graft` (4.7 MB) + freestanding `wasm32-unknown-unknown` (`packages/kody/wasm/graft_kody.wasm`, 0 imports), with thin JS/TS retained only for host runtimes (`packages/action`, `packages/kody`, `evals/`, `tools/`) | Measured CLI speedups on dogfood grafts: `--version` 341.5 ms → 5.7 ms (60×), `status` 695.4 ms → 33.6 ms (20.7×), `check` 699.2 ms → 52.0 ms (13.4×); statically enforced purity (`caps: []`) on spec/patchfile/wasm; built-in `pkg/verify` finite-state model checking + property testing of sync rollback/range invariants; 100% JSON parity with the TS baseline |
 
 ## 12. Milestones
 
@@ -299,7 +299,8 @@ Graft keeps three of its own CommonJS dependencies converted to native ESM, as r
 | M1: first mechanism with a design partner | `patch` done and dogfooded on pacote/semver/yaml and tested on real `ms` projects across pnpm, npm 10/12, yarn 1/4 (PnP and node-modules), bun and upm. **Design partner pending (#5)** |
 | M2: deterministic pass in CI | Done: CLI, reports, `graft check` in CI, the Action, its first real run (#3, which produced #17) |
 | M3: agent path | CLI commands, skill and Action hand-off done. **Real-agent evaluation pending (#4)** |
-| M4: second, unrelated mechanism | Done: `fork` (#15) with repo mode (#16), through the same adapter interface plus optional hooks. Spec reviewed and brought in line with the code; **freezing v1 is the open decision (#6)** |
+| M4: second, unrelated mechanism | Done: `fork` (#15) with repo mode (#16) and `watch` (#131), through the same adapter invariants. Spec reviewed and brought in line with the code; **freezing v1 is the open decision (#6)** |
+| Blood native & WASM cutover | Done (#133): full rewrite of `spec`, `patchfile`, `core`, adapters (`patch`, `fork`, `watch`), `wasm` (freestanding `workerd` module), and `cli` in Blood `v0.0.22`, verified with 27 Blood tests (`pkg/verify` model checking + properties + real-git/CLI tests), 110 Vitest tests (Kody WASM, Action, release dist, eval harness, tools), 8/8 offline evals, 3/3 dogfood grafts, and 100% JSON differential parity |
 
 ## 13. Success metrics (unchanged)
 
@@ -317,7 +318,7 @@ Graft keeps three of its own CommonJS dependencies converted to native ESM, as r
 
 ## 15. Open work
 
-**Released:** `0.3.5` is on npm (`@graftsync/*`, tag `v0.3.5`). #1, #3, #15, #16, #18, #58–#104 are done. Live-validated across all four ecosystems: `openclaw/openclaw` (215 workspaces, 16 pnpm 12 patches) and `vitest-dev/vitest` (42 workspaces, 4 pinned pnpm 11 patches); `BurntSushi/ripgrep` (10 Cargo workspace crates: `anyhow`, `serde` + transitive lockstep siblings `serde_core`/`serde_derive`, `cargo check --workspace`, rollback), `papercomputeco/tapes-crates`, and `papercomputeco/tapesctl` (transitive `netsock -> libproc` `[patch.crates-io]`, `cargo package --workspace --locked`, `graft capture`); `caddyserver/caddy` (`cobra`, 3-sibling OTel discovery, rollback), `junegunn/fzf` (`golang.org/x/term`, `go build`/`go test`, `graft capture`), and `spf13/cobra` (`pflag`, `go-md2man/v2`, `go.yaml.in/yaml/v3`, `go test ./...`); and `pallets/flask` (`uv`, `click`, `werkzeug`, 494 `pytest` tests, `graft capture`, rollback). Included since `0.3.3`: obsolete-graft detection (#97/#98), npm 12+ `npm view --json` array unwrapping (#99), customizable Action `pr-title` (#100/#101), npm Trusted Publishing via OIDC (#102, `0.3.4`), and skipping `.git` directories and files in `graft capture` (#103/#104, `0.3.5`).
+**Latest:** Full Blood cutover (#133) complete and verified across Blood native CLI (`dist/graft`), freestanding WASM (`packages/kody/wasm/graft_kody.wasm`), GitHub Action, Kody Cloud tests, release packaging, offline eval suite, and all 3 dogfood grafts. Earlier releases through `0.3.5` and live-validations across all four ecosystems (`openclaw`, `vitest`, `ripgrep`, `tapes-crates`, `tapesctl`, `caddy`, `fzf`, `cobra`, `flask`) established the baseline parity contract.
 
 - **#4:** real-agent evaluation (needs agent and API credentials). The Vitest-based eval harness is built under [`evals/`](../evals) (`pnpm test:eval`): 8 self-contained offline cases (deterministic shift, anchor refactor, silent-drift trap, likely-upstreamed, impossible/conflicted invariant, removed-file move, fork package rebase, and repo-mode conflict + clean-merge breakages), plus opt-in real-world cases (`GRAFT_EVAL_REAL=1`: `angular-tr` onto `v22.3.0-next.3` and published npm `ms` `2.1.1` → `2.1.3`), using the Action's `GRAFT_*` agent-command contract, independent fit + hidden invariant grading, rule-violation checks, and JSON/Markdown scorecards. Running it against real coding agents with API credentials remains open.
 - **#5:** a design partner. angular-tr is ready to pitch (`examples/angular-tr`, 0.1.1); contacting its maintainer is the owner's call.
@@ -330,6 +331,7 @@ Graft keeps three of its own CommonJS dependencies converted to native ESM, as r
   - the Action's Claude Code `agent-command` example is untested;
   - repo mode fetches the whole upstream (angular/angular: ~680 MB, ~1 min) on every Action run; a cache or a partial clone would help;
   - the angular-tr example's `check-pages.mjs` doesn't run the docs build (it needs a full install).
+  - multi-platform native release binaries (`linux-arm64`, `macos-arm64`, `windows-x86_64`) can be added to `release.yml` as follow-up work (currently `release.yml` builds `linux-x86_64` on `ubuntu-latest`).
 - **Open questions carried over:**
   - Can one graft target several packages, or is that two grafts? (Today: one package per graft, one patch graft per package.)
   - Should upstream-authored migration notes feed the agent?
@@ -341,15 +343,16 @@ Agents working on Graft itself: see [`AGENTS.md`](../AGENTS.md) (commands, rules
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm build                                   # tsc -b
-pnpm test                                    # vitest (unit, CLI, Action with real git, yarn/PnP fixtures)
-node packages/cli/dist/bin.js check          # the dogfood grafts must be applied
-node packages/cli/dist/bin.js sync --quiet   # and green
+pnpm typecheck                               # blood check --all-errors && tsc --noEmit
+pnpm build                                   # Blood native CLI (dist/graft) + freestanding WASM + tsc --noEmit
+pnpm test                                    # blood test (27 tests incl. pkg/verify) + vitest (Kody WASM, Action, dist, evals, tools)
+./dist/graft check                           # the dogfood grafts must be applied
+./dist/graft sync --quiet                    # and green
 pnpm test:grafts                             # and still behave like the pristine packages
-pnpm lint                                    # oxlint, warnings fail
+pnpm lint                                    # blood lint && oxlint --deny-warnings
 pnpm format:check                            # oxfmt; `pnpm format` rewrites
 ```
 
-- **CI** (`.github/workflows/ci.yml`) runs the build, tests and graft checks on Node 22, 24 and 26, runs the test suite and dogfood CLI checks (`check`, `sync --quiet`) under Bun (≥ 1.4; `pnpm test:grafts` stays on Node because Bun lacks `node:module` `registerHooks`), and runs lint and format once on Node 24.
-- **Releases** publish the single bundled CLI (+ Action and skill) to the `latest` branch with a UTC timestamp tag (`YYYYMMDDTHHMMSSZ`, `package.json` version `0.0.0-<timestamp>`) via `tools/release/build-dist.mjs` and `tools/release/publish-branch.mjs`. Run **Release** manually (`gh workflow run release.yml`, with optional `dry_run`): it builds, bundles with Rolldown, writes `SHA256SUMS.txt`, smoke-tests `dist/bin.js --version` and `dist/bin.js check`, attests SLSA build provenance via `actions/attest@v4`, fast-forwards `latest`, tags `<timestamp>`, and creates the GitHub release with verification links and checksums. See [`development.md`](development.md#releasing). `tools/package-readme` rewrites the root README's relative links and images to the source commit on GitHub.
+- **CI** (`.github/workflows/ci.yml`) installs Blood `v0.0.22` + `lld` via `.github/actions/setup-blood`, runs the build, Blood tests, Vitest suites, evals, and dogfood checks on Node 22, 24 and 26, runs Vitest and native CLI dogfood checks under Bun (≥ 1.4; `pnpm test:grafts` stays on Node because Bun lacks `node:module` `registerHooks`), and runs typecheck, lint and format once on Node 24.
+- **Releases** publish the standalone native Blood CLI (`dist/graft`) + thin zero-dependency `dist/bin.js` launcher (+ freestanding `dist/graft_kody.wasm`, Action, and skill) to the `latest` branch with a UTC timestamp tag (`YYYYMMDDTHHMMSSZ`, `package.json` version `0.0.0-<timestamp>`) via `tools/release/build-dist.mjs` and `tools/release/publish-branch.mjs`. Run **Release** manually (`gh workflow run release.yml`, with optional `dry_run`): it builds `dist/graft` and `packages/kody/wasm/graft_kody.wasm`, writes `SHA256SUMS.txt`, smoke-tests `dist/bin.js --version` and `dist/bin.js check`, attests SLSA build provenance via `actions/attest@v4`, fast-forwards `latest`, tags `<timestamp>`, and creates the GitHub release with verification links and checksums. See [`development.md`](development.md#releasing). `tools/package-readme` rewrites the root README's relative links and images to the source commit on GitHub.
 - **Dogfood:** `pnpm install` applies the dogfood patches through pnpm. Don't edit a variant by hand; regenerate with the generator, or add a new variant with `graft variant add`.

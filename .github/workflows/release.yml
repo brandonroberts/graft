@@ -1,6 +1,7 @@
-# Builds the single bundled Graft CLI (+ GitHub Action and skill), generates a Sigstore-signed
-# SLSA build provenance attestation, and publishes to the `latest` branch tagged with its UTC
-# timestamp (YYYYMMDDTHHMMSSZ).
+# Builds the standalone native Blood Graft CLI (+ thin dist/bin.js launcher, freestanding Kody
+# WASM artifact, GitHub Action, and skill), generates a Sigstore-signed SLSA build provenance
+# attestation, and publishes to the `latest` branch tagged with its UTC timestamp
+# (YYYYMMDDTHHMMSSZ).
 # Manual only: run it from the Actions tab (or `gh workflow run release.yml`) on main.
 name: Release
 
@@ -27,6 +28,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - uses: ./.github/actions/setup-blood
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
@@ -45,6 +47,8 @@ jobs:
           (
             cd .dist-branch
             sha256sum \
+              dist/graft \
+              dist/graft_kody.wasm \
               dist/bin.js \
               dist/SKILL.md \
               package.json \
@@ -53,14 +57,14 @@ jobs:
               packages/action/src/*.mjs
           ) > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Smoke-test bundled CLI
+      - name: Smoke-test distributed CLI
         env:
           TIMESTAMP: ${{ steps.build.outputs.timestamp }}
         run: |
           got="$(node .dist-branch/dist/bin.js --version)"
           expected="0.0.0-$TIMESTAMP"
           if [ "$got" != "$expected" ]; then
-            echo "::error::Expected bundled CLI version $expected, got $got"
+            echo "::error::Expected distributed CLI version $expected, got $got"
             exit 1
           fi
           node .dist-branch/dist/bin.js check
@@ -107,7 +111,7 @@ jobs:
           Verify an installed copy with the GitHub CLI:
 
           \`\`\`sh
-          gh attestation verify node_modules/@graftsync/cli/dist/bin.js -R ${GITHUB_REPOSITORY}
+          gh attestation verify node_modules/@graftsync/cli/dist/graft -R ${GITHUB_REPOSITORY}
           \`\`\`
 
           <details>

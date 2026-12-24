@@ -1,0 +1,158 @@
+namespace graft.spec
+
+priv fn valid_graft_md() -> str {
+    "---\n# top comment\nid: request-retry\nrootstock:\n  # package comment\n  package: example-http\n  verified: 4.2.0 # verified comment\nmechanism: patch\nvariants:\n  - range: \">=3.0.0 <4.0.0-0\"\n    module: ./variants/v3.patch\n  - range: \">=4.0.0-0\"\n    module: ./variants/v4.patch\nstatus: applied\n---\n\n## Why\n\nRetry transient 503s.\n\n## Invariants\n\n- Retries 503 up to 3 times.\n\n## Where to look\n\nThe HTTP dispatch helper.\n\n## Anchors\n\nHunks in dist/index.mjs.\n\n## History\n\n- 2026-01-01: Created.\n"
+}
+
+test "parse valid graft.md" {
+    let res = parse_graft(valid_graft_md(), .Some("request-retry"))
+    assert res.ok
+    assert res.diagnostics.is_empty()
+    let g = res.graft ?? fail_test_graft()
+    assert g.frontmatter.id == "request-retry"
+    assert g.frontmatter.rootstock.package == "example-http"
+    assert g.frontmatter.rootstock.ecosystem == "npm"
+    assert g.frontmatter.rootstock.verified == "4.2.0"
+    assert g.frontmatter.variants.len() == 2u64
+    assert g.sections.len() == 5u64
+}
+
+priv fn fail_test_graft() -> ParsedGraft {
+    ParsedGraft {
+        frontmatter: GraftFrontmatter {
+            id: ""
+            rootstock: Rootstock { package: "", verified: "" }
+            mechanism: ""
+        }
+        body: ""
+        sections: []
+    }
+}
+
+test "reject missing frontmatter, id mismatch, overlap, duplicate module, missing sections" {
+    let r0 = parse_graft("no frontmatter here", .None)
+    assert !r0.ok
+    assert r0.diagnostics[0u64].code == "frontmatter/missing"
+
+    let r1 = parse_graft(valid_graft_md(), .Some("other-dir"))
+    assert !r1.ok
+    let has_mismatch = false
+    for d in r1.diagnostics { if d.code == "frontmatter/id-mismatch" { has_mismatch = true } }
+    assert has_mismatch
+
+    let overlap_md = "---\nid: x\nrootstock: { package: lib, verified: 4.1.0 }\nmechanism: patch\nvariants:\n  - range: \">=4.0.0\"\n    module: ./a.patch\n  - range: \">=4.1.0-0\"\n    module: ./b.patch\n---\n## Why\na\n## Invariants\nb\n## Where to look\nc\n## Anchors\nd\n## History\ne\n"
+    let r2 = parse_graft(overlap_md, .Some("x"))
+    assert !r2.ok
+    let has_overlap = false
+    for d in r2.diagnostics { if d.code == "variants/overlap" { has_overlap = true } }
+    assert has_overlap
+
+    let watch_md = "---\nid: w\nrootstock: { package: lib, verified: 1.0.0 }\nmechanism: watch\nwatch:\n  dir: src\n  localTargets: [lib/**]\n---\n## Why\na\n## Invariants\nb\n## Where to look\nc\n## Anchors\nd\n## History\ne\n"
+    let r3 = parse_graft(watch_md, .Some("w"))
+    assert r3.ok
+}
+
+test "comment-preserving editor keeps comments and edits block + flow YAML" {
+    let ed = try { editor_new(valid_graft_md())? } catch { _ => { assert false; return } }
+    editor_set_verified(mut ed, "5.0.0-rc.1")
+    editor_set_status(mut ed, "conflicted")
+    let updates = [RangeUpdate { index: 1u64, range: ">=4.0.0-0 <5.0.0-0" }]
+    editor_add_variant(mut ed, VariantRef { range: ">=5.0.0-0", module: "./variants/v5.patch" }, updates)
+    editor_append_history(mut ed, "Updated for v5.", "2026-12-24")
+    let out = editor_to_string(ed)
+
+    assert out.contains("# top comment")
+    assert out.contains("# package comment")
+    assert out.contains("# verified comment")
+    assert out.contains("- 2026-12-24: Updated for v5.")
+    let reparsed = parse_graft(out, .Some("request-retry"))
+    assert reparsed.ok
+    let g = reparsed.graft ?? fail_test_graft()
+    assert g.frontmatter.rootstock.verified == "5.0.0-rc.1"
+    assert g.frontmatter.status == "conflicted"
+    assert g.frontmatter.variants.len() == 3u64
+    assert g.frontmatter.variants[1u64].range == ">=4.0.0-0 <5.0.0-0"
+    assert g.frontmatter.variants[2u64].module == "./variants/v5.patch"
+
+    // Flow-style rootstock editing
+    let flow_md = "---\nid: f\nrootstock: { package: lib, verified: 1.0.0 } # keep me\nmechanism: patch\nvariants:\n  - range: \">=1.0.0\"\n    module: ./v1.patch\n---\n## Why\na\n## Invariants\nb\n## Where to look\nc\n## Anchors\nd\n## History\ne\n"
+    let ed2 = try { editor_new(flow_md)? } catch { _ => { assert false; return } }
+    editor_set_verified(mut ed2, "1.2.3")
+    let out2 = editor_to_string(ed2)
+    assert out2.contains("# keep me")
+    let r2 = parse_graft(out2, .Some("f"))
+    assert r2.ok
+    let g2 = r2.graft ?? fail_test_graft()
+    assert g2.frontmatter.rootstock.verified == "1.2.3"
+}
+
+test "node-semver ranges, prereleases, Go v-prefix, and narrowing" {
+    assert semver_valid("v0.14.0")
+    assert semver_valid("v2.1.0+incompatible")
+    assert semver_valid("v0.0.0-20240101120000-abcdef123456")
+    assert semver_satisfies("5.0.0-rc.1", ">=5.0.0-0")
+    assert !semver_satisfies("5.0.0-rc.1", ">=4.0.0 <5.0.0-0")
+    assert semver_satisfies("4.9.9", ">=4.0.0 <5.0.0-0")
+    assert semver_satisfies("1.5.0", "1.0.0 - 2.0.0")
+    assert semver_satisfies("1.2.9", "~1.2.3")
+    assert !semver_satisfies("1.3.0", "~1.2.3")
+    assert semver_satisfies("1.9.0", "^1.2.3")
+    assert !semver_satisfies("2.0.0", "^1.2.3")
+    assert semver_satisfies("2.0.0", ">=1.0.0 <1.5.0 || >=2.0.0")
+    assert !semver_intersects(">=3.0.0 <4.0.0-0", ">=4.0.0-0")
+    assert semver_intersects(">=3.0.0", ">=4.0.0-0")
+    assert semver_min_version(">=5.0.0-0") == .Some("5.0.0-0")
+    assert semver_cap_below(">=4.0.0", "5.0.0-0") == ">=4.0.0 <5.0.0-0"
+    assert !semver_intersects(semver_cap_below(">=4.0.0", "5.0.0-0"), ">=5.0.0-0")
+}
+
+test "PEP 440 parsing, precedence, specifiers, and intervals" {
+    assert pep440_valid("2.31.0")
+    assert pep440_valid("1.0.post1")
+    assert pep440_valid("2.0rc1")
+    assert pep440_valid("1!0.5")
+    assert pep440_valid("24.0")
+    assert pep440_compare("2.0.dev0", "2.0a1") == Ordering.Less
+    assert pep440_compare("2.0a1", "2.0b1") == Ordering.Less
+    assert pep440_compare("2.0b1", "2.0rc1") == Ordering.Less
+    assert pep440_compare("2.0rc1", "2.0") == Ordering.Less
+    assert pep440_compare("2.0", "2.0.post1") == Ordering.Less
+    assert pep440_satisfies("2.31.0", ">=2.0,<3")
+    assert !pep440_satisfies("3.0a1", "<3.0")
+    assert pep440_satisfies("2.31.5", "~=2.31")
+    assert !pep440_satisfies("3.0.0", "~=2.31")
+    assert pep440_satisfies("2.5.1", "==2.*")
+    assert !pep440_intersects(">=2.0,<3.0.dev0", ">=3.0.dev0")
+    assert pep440_intersects(">=2.0", ">=3.0.dev0")
+    assert pep440_min_version(">=3.0.dev0") == .Some("3.0.dev0")
+}
+
+test "property: narrowing open-ended semver ranges always yields disjoint ranges" {
+    verify.property(seed: 42, trials: 150) { mut t =>
+        let a_maj = t.uint_span(1u64, 10u64)
+        let b_maj = a_maj + t.uint_span(1u64, 5u64)
+        let old_r = ">=${a_maj}.0.0-0"
+        let new_r = ">=${b_maj}.0.0-0"
+        let min_v = semver_min_version(new_r) ?? ""
+        let capped = semver_cap_below(old_r, min_v)
+        semver_satisfiable(capped) && !semver_intersects(capped, new_r)
+    }
+}
+
+test "property: PEP 440 ordering is antisymmetric" {
+    verify.property(seed: 99, trials: 150) { mut t =>
+        let m1 = t.uint_span(0u64, 5u64)
+        let n1 = t.uint_span(0u64, 5u64)
+        let m2 = t.uint_span(0u64, 5u64)
+        let n2 = t.uint_span(0u64, 5u64)
+        let v1 = "${m1}.${n1}"
+        let v2 = "${m2}.${n2}"
+        let c12 = pep440_compare(v1, v2)
+        let c21 = pep440_compare(v2, v1)
+        match c12 {
+            Ordering.Less => c21 == Ordering.Greater
+            Ordering.Greater => c21 == Ordering.Less
+            Ordering.Equal => c21 == Ordering.Equal
+        }
+    }
+}

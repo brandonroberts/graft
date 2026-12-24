@@ -727,3 +727,19 @@ it.
   `.dist-info` and `.data` (rewritten or relocated by installers), `__pycache__` and `.pyc` files
   are not compared. Installers may hardlink site-packages files from their cache (uv on Linux),
   so an edit there can reach the cache too; `graft apply` replaces the installed copy.
+
+## 11. CLI environment variables and distribution
+
+- **`GRAFT_VERSION`:** optional override for the version string reported by `graft --version` /
+  `graft -V`. Used by timestamp-stamped distribution wrappers (`dist/bin.js`) to report the
+  snapshot version (`0.0.0-<YYYYMMDDTHHMMSSZ>`) while invoking the compiled native `dist/graft`
+  binary directly.
+- **`GRAFT_SKILL_PATH`:** optional path to `SKILL.md` consulted by `graft init --agent` before
+  searching next to the `graft` binary (`<bin-dir>/SKILL.md`, `<bin-dir>/../SKILL.md`,
+  `<bin-dir>/../packages/skill/SKILL.md`).
+- **Reference implementation:** Graft's core (`packages/spec`, `packages/patchfile`,
+  `packages/core`, `packages/cli`) is implemented in Blood (`v0.0.22`), with pure packages
+  (`graft_spec`, `graft_patchfile`, `graft_wasm`) statically capability-free (`caps: []`) and
+  compiled both to the native CLI binary (`dist/graft`) and to a freestanding zero-import
+  `wasm32-unknown-unknown` module (`packages/kody/wasm/graft_kody.wasm`) for edge runtimes.
+

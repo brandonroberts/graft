@@ -1,0 +1,172 @@
+// Graft frontmatter schema types, constants, and validation helpers (docs/spec.md §2–§4).
+namespace graft.spec
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GraftStatus {
+    Applied
+    Conflicted
+    Upstreamed
+    Obsolete
+}
+
+pub fn status_from_str(s: str) -> Option<GraftStatus> {
+    match s {
+        "applied" => .Some(GraftStatus.Applied)
+        "conflicted" => .Some(GraftStatus.Conflicted)
+        "upstreamed" => .Some(GraftStatus.Upstreamed)
+        "obsolete" => .Some(GraftStatus.Obsolete)
+        _ => .None
+    }
+}
+
+pub fn status_to_str(s: GraftStatus) -> str {
+    match s {
+        GraftStatus.Applied => "applied"
+        GraftStatus.Conflicted => "conflicted"
+        GraftStatus.Upstreamed => "upstreamed"
+        GraftStatus.Obsolete => "obsolete"
+    }
+}
+
+pub fn status_is_active(s: GraftStatus) -> bool {
+    s == GraftStatus.Applied || s == GraftStatus.Conflicted
+}
+
+pub fn is_valid_graft_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    let first = id.byte(0u64)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    let i: u64 = 1u64
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn has_path_traversal(p: str) -> bool {
+    let norm = p.replace("\\", "/")
+    if norm.starts_with("/") { return true }
+    let segs = norm.split("/")
+    for seg in segs {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Rootstock {
+    pub package: str
+    pub ecosystem: str = "npm"
+    pub verified: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VariantRef {
+    pub range: str
+    pub module: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ForkConfig {
+    pub repo: str
+    pub upstream: str
+    pub tag: str = "v{version}"
+    @std.Json(omit_empty: true)
+    pub track: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub dir: Option<str> = .None
+    pub install: str = "package"
+    @std.Json(omit_empty: true)
+    pub build: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub timeout: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchConfig {
+    @std.Json(omit_empty: true)
+    pub upstream: Option<str> = .None
+    pub tag: str = "v{version}"
+    @std.Json(omit_empty: true)
+    pub track: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub dir: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub include: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub exclude: Option<Vec<str>> = .None
+    @std.Json(rename: "localTargets", omit_empty: true)
+    pub local_targets: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GeneratorConfig {
+    pub command: str
+    @std.Json(omit_empty: true)
+    pub timeout: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbeConfig {
+    pub command: str
+    @std.Json(omit_empty: true)
+    pub timeout: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GraftFrontmatter {
+    pub id: str
+    pub rootstock: Rootstock
+    pub mechanism: str
+    @std.Json(omit_empty: true)
+    pub targets: Option<Vec<str>> = .None
+    pub variants: Vec<VariantRef> = []
+    @std.Json(omit_empty: true)
+    pub generator: Option<GeneratorConfig> = .None
+    @std.Json(omit_empty: true)
+    pub probe: Option<ProbeConfig> = .None
+    @std.Json(omit_empty: true)
+    pub fork: Option<ForkConfig> = .None
+    @std.Json(omit_empty: true)
+    pub watch: Option<WatchConfig> = .None
+    pub status: str = "applied"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Section {
+    pub title: str
+    pub content: str
+    pub line: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    pub severity: str // "error" | "warning"
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty: true)
+    pub path: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedGraft {
+    pub frontmatter: GraftFrontmatter
+    pub body: str
+    pub sections: Vec<Section>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParseResult {
+    @std.Json(omit_empty: true)
+    pub graft: Option<ParsedGraft> = .None
+    pub diagnostics: Vec<Diagnostic>
+    pub ok: bool
+}
+
+pub fn required_sections() -> Vec<str> {
+    ["Why", "Invariants", "Where to look", "Anchors", "History"]
+}

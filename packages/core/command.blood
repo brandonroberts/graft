@@ -1,0 +1,339 @@
+namespace graft.core;
+
+/// Result of running a subprocess or shell command.
+@derive(Eq, Show)
+pub struct CommandResult {
+    pub passed: bool
+    pub exit_code: Option<i64>
+    pub stdout: str
+    pub stderr: str
+    pub output: str
+    pub duration_ms: u64
+    pub timed_out: bool
+}
+
+/// Build an environment list starting from the inherited environment and overlaying `overrides`.
+pub fn build_env_overrides(overrides: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
+    if overrides.len() == 0u64 {
+        return .None
+    }
+    let inherited = std.sys.Env.vars_bytes()
+    let out: Vec<str> = Vec.new()
+    for entry in inherited {
+        let k = try { std.bytes.to_str(entry.key.view_of())? } catch { _ => "" }
+        let v = try { std.bytes.to_str(entry.value.view_of())? } catch { _ => "" }
+        if k.len() == 0u64 { continue }
+        let overridden = false
+        for pair in overrides {
+            if pair.0 == k {
+                overridden = true
+                break
+            }
+        }
+        if !overridden {
+            out.push("${k}=${v}")
+        }
+    }
+    for pair in overrides {
+        out.push("${pair.0}=${pair.1}")
+    }
+    .Some(out)
+}
+
+/// Execute `program` directly with `args` (no shell). Returns a structured `CommandResult`.
+pub fn exec_file(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env_overrides: [(str, str)],
+    timeout_ms: u64,
+    merge_stderr: bool,
+) -> CommandResult needs { std.sys.Process, std.sys.Env } {
+    let env = build_env_overrides(env_overrides)
+    let timeout_ns = timeout_ms * 1_000_000u64
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env,
+        stdout: std.sys.Stream.Capture,
+        stderr: if merge_stderr { std.sys.Stream.MergeStdout } else { std.sys.Stream.Capture },
+        timeout_ns,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? } catch { e => {
+        let is_timeout = e.kind == std.sys.IoKind.TimedOut
+        let msg = if is_timeout { "\n[graft] command timed out\n" } else { "\n[graft] failed to start ${program}: ${e}\n" }
+        return CommandResult {
+            passed: false,
+            exit_code: .None,
+            stdout: "",
+            stderr: msg.clone(),
+            output: msg,
+            duration_ms: 0u64,
+            timed_out: is_timeout,
+        }
+    } }
+    let code_opt: Option<i64> = match res.status {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        std.sys.Exit.Signal { number } => .Some(128i64 + number.to_i64()),
+        std.sys.Exit.Unknown => .None,
+    }
+    let passed = !res.timed_out && match res.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    let combined = if merge_stderr {
+        res.stdout.clone()
+    } else if res.stderr.len() == 0u64 {
+        res.stdout.clone()
+    } else if res.stdout.len() == 0u64 {
+        res.stderr.clone()
+    } else {
+        "${res.stdout}${res.stderr}"
+    }
+    let out_final = if res.timed_out { "${combined}\n[graft] command timed out\n" } else { combined }
+    CommandResult {
+        passed,
+        exit_code: code_opt,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        output: out_final,
+        duration_ms: res.elapsed_ms,
+        timed_out: res.timed_out,
+    }
+}
+
+/// Run a shell command via `/bin/sh -c <command>` with merged stdout/stderr and optional truncation.
+pub fn run_shell(
+    command: str,
+    cwd: str,
+    env_overrides: [(str, str)],
+    timeout_ms: u64,
+    max_output: u64,
+) -> CommandResult needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = Vec.new()
+    args.push("-c")
+    args.push(command.clone())
+    let r = exec_file("/bin/sh", args, cwd, env_overrides, timeout_ms, true)
+    if max_output > 0u64 && r.output.len() > max_output {
+        let start = r.output.len() - max_output
+        let trunc = "[…truncated…]\n${r.output[start..r.output.len()]}"
+        return CommandResult {
+            passed: r.passed,
+            exit_code: r.exit_code,
+            stdout: r.stdout,
+            stderr: r.stderr,
+            output: trunc,
+            duration_ms: r.duration_ms,
+            timed_out: r.timed_out,
+        }
+    }
+    r
+}
+
+/// Run a tool binary and fail with `GraftError` on non-zero exit.
+pub fn run_tool(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env_overrides: [(str, str)],
+    timeout_ms: u64,
+    err_code: str,
+) -> CommandResult needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let r = exec_file(program.clone(), args, cwd, env_overrides, timeout_ms, false)
+    if !r.passed {
+        let detail = if r.stderr.len() > 0u64 { r.stderr.clone() } else { r.stdout.clone() }
+        let trimmed = last_nonempty_lines(detail, 3u64)
+        fail graft_error(err_code, "${program} failed: ${trimmed}")
+    }
+    r
+}
+
+/// Single-quote a string safely for POSIX sh when needed.
+pub fn shell_quote(s: str) -> str {
+    let safe = s.len() > 0u64
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '@' || c == '%' || c == '+' || c == '=' || c == ':'
+            || c == ',' || c == '.' || c == '/' || c == '-'
+        if !ok {
+            safe = false
+            break
+        }
+        i += 1u64
+    }
+    if safe {
+        return s.clone()
+    }
+    shell_quote_always(s)
+}
+
+/// Always single-quote a string for POSIX sh.
+pub fn shell_quote_always(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    let j = 0u64
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(c)
+        }
+        j += 1u64
+    }
+    out.push_byte('\'')
+    out.into_str_lossy()
+}
+
+/// Strip ANSI CSI terminal escape sequences (`ESC [ ... @-~`).
+pub fn strip_ansi(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 27u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == '[' {
+            i += 2u64
+            while i < s.len() && ((s.byte(i) >= '0' && s.byte(i) <= '?') || (s.byte(i) >= ' ' && s.byte(i) <= '/')) {
+                i += 1u64
+            }
+            if i < s.len() && s.byte(i) >= '@' && s.byte(i) <= '~' {
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Normalize bare CR (`\r` not followed by `\n`) to `\n`.
+priv fn normalize_bare_cr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\r' && (i + 1u64 >= s.len() || s.byte(i + 1u64) != '\n') {
+            out.push_byte('\n')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// The last 80 lines (at most 8,000 characters) of command output without terminal escapes.
+pub fn output_tail(raw: str) -> Option<str> {
+    let plain = trim_end_ws(normalize_bare_cr(strip_ansi(raw)))
+    if plain.len() == 0u64 {
+        return .None
+    }
+    let lines = split_lines_vec(plain)
+    let start = if lines.len() > 80u64 { lines.len() - 80u64 } else { 0u64 }
+    let joined = ""
+    let i = start
+    while i < lines.len() {
+        if i > start {
+            joined = "${joined}\n${lines[i]}"
+        } else {
+            joined = lines[i].clone()
+        }
+        i += 1u64
+    }
+    if joined.len() > 8000u64 {
+        let cut = joined.len() - 8000u64
+        return .Some(joined[cut..joined.len()].clone())
+    }
+    .Some(joined)
+}
+
+/// Extract a single-line error summary from failed command output.
+pub fn error_summary(raw: str) -> str {
+    let lines = split_lines_vec(strip_ansi(raw))
+    let clean: Vec<str> = Vec.new()
+    for l in lines {
+        let t = trim_ws(l.clone())
+        if t.len() > 0u64 {
+            clean.push(t)
+        }
+    }
+    let last_err: Option<str> = .None
+    for l in clean {
+        if contains_str(l.clone(), "Error:") || contains_str(l.clone(), "error:") || contains_str(l.clone(), "Error [") || contains_str(l.clone(), "error[") {
+            last_err = .Some(l.clone())
+        }
+    }
+    match last_err {
+        .Some(e) => {
+            if e.len() > 500u64 { return e[0u64..500u64].clone() }
+            return e
+        }
+        .None => {}
+    }
+    let filtered: Vec<str> = Vec.new()
+    for l in clean {
+        if is_stack_noise(l.clone()) { continue }
+        filtered.push(l.clone())
+    }
+    let start = if filtered.len() > 3u64 { filtered.len() - 3u64 } else { 0u64 }
+    let out = ""
+    let i = start
+    while i < filtered.len() {
+        if i > start {
+            out = "${out} / ${filtered[i]}"
+        } else {
+            out = filtered[i].clone()
+        }
+        i += 1u64
+    }
+    if out.len() > 500u64 {
+        return out[0u64..500u64].clone()
+    }
+    out
+}
+
+priv fn is_stack_noise(l: str) -> bool {
+    if starts_with_str(l.clone(), "at ") || starts_with_str(l.clone(), "Node.js v") || starts_with_str(l.clone(), "throw ") || starts_with_str(l.clone(), "file://") {
+        return true
+    }
+    if l.len() > 0u64 {
+        let all_carets = true
+        let i = 0u64
+        while i < l.len() {
+            if l.byte(i) != '^' {
+                all_carets = false
+                break
+            }
+            i += 1u64
+        }
+        if all_carets { return true }
+    }
+    false
+}
+
+pub fn last_nonempty_lines(raw: str, max_lines: u64) -> str {
+    let lines = split_lines_vec(strip_ansi(raw))
+    let clean: Vec<str> = Vec.new()
+    for l in lines {
+        let t = trim_ws(l.clone())
+        if t.len() > 0u64 && !starts_with_str(t.clone(), "npm notice") && !starts_with_str(t.clone(), "npm warn") {
+            clean.push(t)
+        }
+    }
+    let start = if clean.len() > max_lines { clean.len() - max_lines } else { 0u64 }
+    let out = ""
+    let i = start
+    while i < clean.len() {
+        if i > start {
+            out = "${out} ${clean[i]}"
+        } else {
+            out = clean[i].clone()
+        }
+        i += 1u64
+    }
+    out
+}
