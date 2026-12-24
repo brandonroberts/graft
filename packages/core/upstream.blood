@@ -1,0 +1,2039 @@
+namespace graft.core;
+
+// Upstream package resolution, installed-copy lookup, version discovery, and sibling
+// detection across all 4 ecosystems: npm, cargo, go, and pypi.
+
+@derive(Eq, Show)
+pub struct InstalledPackage {
+    pub version: str
+    pub dir: str
+    pub pnp: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct PackageVersions {
+    pub versions: Vec<str>
+    pub dist_tags: Map<str, str>
+}
+
+pub fn normalize_ecosystem_version(ecosystem: str, v: str) -> str {
+    if ecosystem == "go" {
+        return go_version(v)
+    }
+    v.clone()
+}
+
+pub fn go_version(v: str) -> str {
+    if starts_with_str(v.clone(), "v") { v.clone() } else { "v${v}" }
+}
+
+/// PEP 503 normalized project name (`Typing_Extensions` -> `typing-extensions`).
+pub fn pypi_name(name: str) -> str {
+    let lower = to_lower_ascii(name)
+    let out = std.bytes.Bytes.new()
+    let prev_dash = false
+    let i = 0u64
+    while i < lower.len() {
+        let c = lower.byte(i)
+        if c == '-' || c == '_' || c == '.' {
+            if !prev_dash {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_dash = false
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn wheel_dist_name(name: str) -> str {
+    replace_all_str(pypi_name(name), "-", "_")
+}
+
+pub fn channel_tags(versions: [str], ecosystem: str) -> Map<str, str> {
+    let valid: Vec<str> = Vec.new()
+    for v in versions {
+        if graft.spec.scheme_valid(ecosystem.clone(), v.clone()) {
+            valid.push(v.clone())
+        }
+    }
+    // Sort ascending by scheme_compare
+    let i = 1u64
+    while i < valid.len() {
+        let key = valid[i].clone()
+        let j = i
+        while j > 0u64 && graft.spec.scheme_compare(ecosystem.clone(), valid[j - 1u64].clone(), key.clone()) == std.Ordering.Greater {
+            valid[j] = valid[j - 1u64].clone()
+            j -= 1u64
+        }
+        valid[j] = key
+        i += 1u64
+    }
+    let tags: Map<str, str> = Map.new()
+    let latest: Option<str> = .None
+    let next: Option<str> = .None
+    for v in valid {
+        if graft.spec.scheme_is_prerelease(ecosystem.clone(), v.clone()) {
+            next = .Some(v.clone())
+        } else {
+            latest = .Some(v.clone())
+        }
+    }
+    match latest {
+        .Some(v) => tags.insert("latest", move v),
+        .None => {}
+    }
+    match next {
+        .Some(v) => tags.insert("next", move v),
+        .None => {}
+    }
+    tags
+}
+
+/// Fetch HTTPS/HTTP text via `curl` (delegating TLS to system libcurl).
+pub fn fetch_url_text(url: str) -> str needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("-fsSL")
+    args.push("-A")
+    args.push("graft (https://github.com/brandonroberts/graft)")
+    args.push(url.clone())
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = exec_file("curl", args, ".", empty_env.view_of(), 60_000u64, false)
+    if !r.passed {
+        let detail = last_nonempty_lines(if r.stderr.len() > 0u64 { r.stderr } else { r.stdout }, 2u64)
+        fail graft_error("upstream/fetch", "GET ${url} failed: ${detail}")
+    }
+    r.stdout
+}
+
+/// Download a URL to `dest_file` via `curl`.
+pub fn fetch_url_to_file(url: str, dest_file: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    make_dir_all(path_dirname(dest_file.clone()))?
+    let args: Vec<str> = Vec.new()
+    args.push("-fsSL")
+    args.push("-A")
+    args.push("graft (https://github.com/brandonroberts/graft)")
+    args.push("-o")
+    args.push(dest_file.clone())
+    args.push(url.clone())
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = exec_file("curl", args, ".", empty_env.view_of(), 120_000u64, false)
+    if !r.passed {
+        let detail = last_nonempty_lines(if r.stderr.len() > 0u64 { r.stderr } else { r.stdout }, 2u64)
+        fail graft_error("upstream/fetch", "GET ${url} failed: ${detail}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Ecosystem Dispatch
+// ---------------------------------------------------------------------------
+
+pub fn upstream_install_spec(project: Project, ecosystem: str, pkg: str, version: str) -> str {
+    if ecosystem == "npm" {
+        return npm_install_spec(project, pkg, version)
+    }
+    if ecosystem == "cargo" {
+        return "${pkg}@${version}"
+    }
+    if ecosystem == "go" {
+        return "${pkg}@${go_version(version)}"
+    }
+    if ecosystem == "pypi" {
+        return "${pkg}==${version}"
+    }
+    "${pkg}@${version}"
+}
+
+pub fn upstream_installed(
+    project: Project,
+    ecosystem: str,
+    pkg: str,
+    from_dir: Option<str>,
+    allow_ambiguous: bool,
+) -> Option<InstalledPackage> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if ecosystem == "npm" {
+        return npm_installed(project, pkg, from_dir, allow_ambiguous)?
+    }
+    if ecosystem == "cargo" {
+        return cargo_installed(project, pkg)?
+    }
+    if ecosystem == "go" {
+        return go_installed(project, pkg)?
+    }
+    if ecosystem == "pypi" {
+        return pypi_installed(project, pkg)?
+    }
+    fail graft_error("ecosystem/unknown", "unknown ecosystem \"${ecosystem}\" (expected npm | cargo | go | pypi)")
+}
+
+pub fn project_installed_version(
+    project: Project,
+    pkg: str,
+    ecosystem: str,
+    from_dir: Option<str>,
+    allow_ambiguous: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    match upstream_installed(project, ecosystem, pkg, from_dir, allow_ambiguous)? {
+        .Some(ip) => .Some(ip.version),
+        .None => .None,
+    }
+}
+
+pub fn project_current_version(project: Project, g: Graft) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if is_standalone_graft(g.clone()) {
+        return .Some(g.frontmatter.rootstock.verified.clone())
+    }
+    let eco = graft_ecosystem(g.clone())
+    project_installed_version(project, g.frontmatter.rootstock.package.clone(), eco, .None, false)?
+}
+
+pub fn upstream_installed_copies(
+    project: Project,
+    ecosystem: str,
+    pkg: str,
+    from_dir: Option<str>,
+) -> Vec<InstalledPackage> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let primary = match upstream_installed(project.clone(), ecosystem.clone(), pkg.clone(), from_dir.clone(), false)? {
+        .Some(p) => p,
+        .None => return Vec.new(),
+    }
+    if ecosystem != "npm" {
+        let out: Vec<InstalledPackage> = Vec.new()
+        out.push(primary)
+        return out
+    }
+    let rf = npm_resolve_from(project.config, project.root.clone())
+    let roots: Vec<str> = Vec.new()
+    roots.push(project.root.clone())
+    match rf.lookup_str(pkg.clone()) {
+        .Some(d) => roots.push(d),
+        .None => {}
+    }
+    match from_dir {
+        .Some(d) => roots.push(d.clone()),
+        .None => {}
+    }
+    npm_merge_installed_copies(primary, roots.view_of(), pkg)
+}
+
+pub fn upstream_resolve(
+    project: Project,
+    ecosystem: str,
+    pkg: str,
+    version: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    if ecosystem == "npm" {
+        return npm_resolve(project, pkg, version)?
+    }
+    if ecosystem == "cargo" {
+        return cargo_resolve(project, pkg, version)?
+    }
+    if ecosystem == "go" {
+        return go_resolve(pkg, version)?
+    }
+    if ecosystem == "pypi" {
+        return pypi_resolve(project, pkg, version)?
+    }
+    fail graft_error("ecosystem/unknown", "unknown ecosystem \"${ecosystem}\" (expected npm | cargo | go | pypi)")
+}
+
+pub fn upstream_versions(
+    project: Project,
+    ecosystem: str,
+    pkg: str,
+) -> PackageVersions needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { GraftError } {
+    if ecosystem == "npm" {
+        return npm_versions(project, pkg)?
+    }
+    if ecosystem == "cargo" {
+        return cargo_versions(project, pkg)?
+    }
+    if ecosystem == "go" {
+        return go_versions(pkg)?
+    }
+    if ecosystem == "pypi" {
+        return pypi_versions(project, pkg)?
+    }
+    fail graft_error("ecosystem/unknown", "unknown ecosystem \"${ecosystem}\" (expected npm | cargo | go | pypi)")
+}
+
+pub fn ecosystem_find_siblings(
+    project: Project,
+    ecosystem: str,
+    pkg: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if ecosystem == "npm" {
+        return find_npm_siblings(project, pkg)?
+    }
+    if ecosystem == "cargo" {
+        return find_cargo_siblings(project, pkg)?
+    }
+    if ecosystem == "go" {
+        return find_go_siblings(project, pkg)?
+    }
+    if ecosystem == "pypi" {
+        return find_pypi_siblings(project, pkg)?
+    }
+    Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// npm Ecosystem (node_modules, pnpm store, Yarn PnP, registry clients, cooldown)
+// ---------------------------------------------------------------------------
+
+pub fn npm_spec_for(project: Project, pkg: str, version: str) -> str {
+    let specs = npm_upstream_specs(project.config)
+    match specs.lookup_str(pkg.clone()) {
+        .None => "${pkg}@${version}",
+        .Some(tpl) => {
+            let spec = replace_all_str(tpl, "{version}", version)
+            if starts_with_str(spec.clone(), "file:") {
+                let p = spec[5u64..spec.len()].clone()
+                return "file:${path_resolve_from(project.grafts_dir.clone(), p)}"
+            }
+            spec
+        }
+    }
+}
+
+pub fn npm_install_spec(project: Project, pkg: str, version: str) -> str {
+    let spec = npm_spec_for(project, pkg.clone(), version)
+    if starts_with_str(spec.clone(), "file:") {
+        return "${pkg}@${spec}"
+    }
+    spec
+}
+
+/// Walk up from `from` looking for `.pnp.cjs`.
+pub fn find_pnp_runtime(from: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = resolve_abs(from)
+    loop {
+        let cand = path_join(dir.clone(), ".pnp.cjs")
+        if file_exists(cand.clone()) { return .Some(cand) }
+        let parent = path_dirname(dir.clone())
+        if parent == dir { return .None }
+        dir = parent
+    }
+}
+
+priv const PNP_PROBE_SCRIPT: str = "const fs=require('fs'),path=require('path');const {pkg,issuer,dir:given,files}=JSON.parse(process.argv[1]);let dir=given;if(!dir){try{dir=require('pnpapi').resolveToUnqualified(pkg,issuer);}catch{dir=null;}}if(!dir){process.stdout.write('null');process.exit(0);}const read=(f)=>{try{return fs.readFileSync(path.join(dir,f),'utf8');}catch{return null;}};const out={dir,version:JSON.parse(read('package.json')||'{}').version||null,files:{}};for(const f of files)out.files[f]=read(f);process.stdout.write(JSON.stringify(out));";
+
+@derive(Eq, Show)
+priv struct PnpProbeResult {
+    dir: str
+    version: Option<str>
+    files: Map<str, Option<str>>
+}
+
+@derive(std.Json)
+priv struct PnpProbeQuery {
+    @std.Json(omit_empty: true)
+    pkg: Option<str> = .None
+    @std.Json(omit_empty: true)
+    issuer: Option<str> = .None
+    @std.Json(omit_empty: true)
+    dir: Option<str> = .None
+    files: Vec<str>
+}
+
+priv fn probe_pnp(
+    runtime: str,
+    pkg_opt: Option<str>,
+    issuer_opt: Option<str>,
+    dir_opt: Option<str>,
+    files: [str],
+) -> Option<PnpProbeResult> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let f_vec: Vec<str> = Vec.new()
+    for f in files { f_vec.push(f.clone()) }
+    let q = PnpProbeQuery {
+        pkg: pkg_opt.clone(),
+        issuer: issuer_opt.clone(),
+        dir: dir_opt.clone(),
+        files: f_vec,
+    }
+    let payload = std.json.encode(q)
+
+    let args: Vec<str> = Vec.new()
+    args.push("-r")
+    args.push(runtime.clone())
+    args.push("-e")
+    args.push(PNP_PROBE_SCRIPT.clone())
+    args.push(payload)
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = exec_file("node", args, path_dirname(runtime), empty_env.view_of(), 60_000u64, false)
+    if !r.passed {
+        fail graft_error("pnp/probe", "PnP probe failed: ${last_nonempty_lines(r.stderr, 2u64)}")
+    }
+    let val = parse_json_value(trim_ws(r.stdout))?
+    match val {
+        std.json.Value.Null => return .None,
+        std.json.Value.Object { .. } => {
+            let dir = match json_obj_get(val.clone(), "dir") {
+                .Some(v) => match json_as_str(v) { .Some(s) => s, .None => return .None },
+                .None => return .None,
+            }
+            let ver: Option<str> = match json_obj_get(val.clone(), "version") {
+                .Some(v) => json_as_str(v),
+                .None => .None,
+            }
+            let fmap: Map<str, Option<str>> = Map.new()
+            match json_obj_get(val, "files") {
+                .Some(fv) => {
+                    match fv {
+                        std.json.Value.Object { keys, values } => {
+                            let i = 0u64
+                            while i < keys.len() {
+                                let k = keys[i].clone()
+                                let v_opt = json_as_str(values[i].clone())
+                                fmap.insert(move k, move v_opt)
+                                i += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+            return .Some(PnpProbeResult { dir, version: ver, files: fmap })
+        }
+        _ => .None,
+    }
+}
+
+/// Read files of an installed package (plain directory or Yarn Plug'n'Play zip cache).
+pub fn read_installed_files(
+    installed: InstalledPackage,
+    files: [str],
+) -> Map<str, Option<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let out: Map<str, Option<str>> = Map.new()
+    match installed.pnp {
+        .None => {
+            for f in files {
+                let full = path_join(installed.dir.clone(), f.clone())
+                let content: Option<str> = if file_exists(full.clone()) { read_text_opt(full) } else { .None }
+                let k = f.clone()
+                out.insert(move k, move content)
+            }
+            return out
+        }
+        .Some(pnp_path) => {
+            let probe = match probe_pnp(pnp_path.clone(), .None, .None, .Some(installed.dir.clone()), files)? {
+                .Some(p) => p,
+                .None => fail graft_error("pnp/read", "could not read ${installed.dir} through the Plug'n'Play runtime ${pnp_path}"),
+            }
+            for f in files {
+                let val: Option<str> = match probe.files.lookup_str(f.clone()) {
+                    .Some(opt) => opt,
+                    .None => .None,
+                }
+                let k = f.clone()
+                out.insert(move k, move val)
+            }
+            return out
+        }
+    }
+}
+
+/// Active versions of `pkg` in `<storeDir>/lock.yaml`'s `packages:` section.
+pub fn active_pnpm_lock_versions(store_dir: str, pkg: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let lock_file = path_join(store_dir, "lock.yaml")
+    let text = match read_text_opt(lock_file) { .Some(t) => t, .None => return .None }
+    let prefix = "${pkg}@"
+    let versions: Vec<str> = Vec.new()
+    let in_packages = false
+    for line in split_lines_vec(text) {
+        if !in_packages {
+            if line == "packages:" { in_packages = true }
+            continue
+        }
+        if line.len() > 0u64 && line.byte(0u64) != ' ' && line.byte(0u64) != '\t' {
+            break
+        }
+        if !starts_with_str(line.clone(), "  ") || (line.len() > 2u64 && line.byte(2u64) == ' ') {
+            continue
+        }
+        let key = trim_ws(line[2u64..line.len()].clone())
+        if ends_with_str(key.clone(), ":") {
+            key = trim_ws(key[0u64..(key.len() - 1u64)].clone())
+        }
+        if key.len() >= 2u64 {
+            let f = key.byte(0u64)
+            let l = key.byte(key.len() - 1u64)
+            if (f == '\'' && l == '\'') || (f == '"' && l == '"') {
+                key = key[1u64..(key.len() - 1u64)].clone()
+            }
+        }
+        if starts_with_str(key.clone(), "/") {
+            key = key[1u64..key.len()].clone()
+        }
+        if !starts_with_str(key.clone(), prefix.clone()) { continue }
+        let rest = key[prefix.len()..key.len()].clone()
+        // Split at first '_' or '('
+        let cut = rest.len()
+        let i = 0u64
+        while i < rest.len() {
+            let c = rest.byte(i)
+            if c == '_' || c == '(' { cut = i; break }
+            i += 1u64
+        }
+        let ver = rest[0u64..cut].clone()
+        if ver.len() > 0u64 && !vec_contains_str(versions.view_of(), ver.clone()) {
+            versions.push(ver)
+        }
+    }
+    if versions.len() == 0u64 { return .None }
+    .Some(versions)
+}
+
+priv fn find_in_pnpm_store(pkg: str, from: str, allow_ambiguous: bool) -> Option<InstalledPackage> needs { std.sys.Fs } fails { GraftError } {
+    let dir = resolve_abs(from)
+    let pnpm_dir_opt: Option<str> = .None
+    loop {
+        let cand = path_join(path_join(dir.clone(), "node_modules"), ".pnpm")
+        if is_dir(cand.clone()) {
+            pnpm_dir_opt = .Some(cand)
+            break
+        }
+        let parent = path_dirname(dir.clone())
+        if parent == dir { break }
+        dir = parent
+    }
+    let pnpm_dir = match pnpm_dir_opt { .Some(d) => d, .None => return .None }
+    let active = active_pnpm_lock_versions(pnpm_dir.clone(), pkg.clone())
+    let prefix = "${replace_all_str(pkg.clone(), "/", "+")}@"
+    let entries = list_dir_names(pnpm_dir.clone())
+    let by_ver: Map<str, str> = Map.new()
+    let ver_list: Vec<str> = Vec.new()
+    for entry in entries {
+        if !starts_with_str(entry.clone(), prefix.clone()) { continue }
+        let pkg_dir = path_join(path_join(path_join(pnpm_dir.clone(), entry.clone()), "node_modules"), pkg.clone())
+        let pkg_json = path_join(pkg_dir.clone(), "package.json")
+        if !file_exists(pkg_json.clone()) { continue }
+        let text = match read_text_opt(pkg_json) { .Some(t) => t, .None => continue }
+        let val = try { parse_json_value(text)? } catch { _ => continue }
+        let name_ok = match json_obj_get(val.clone(), "name") {
+            .Some(nv) => match json_as_str(nv) { .Some(n) => n == pkg, .None => true },
+            .None => true,
+        }
+        if !name_ok { continue }
+        let ver = match json_obj_get(val, "version") {
+            .Some(vv) => match json_as_str(vv) { .Some(v) => v, .None => continue },
+            .None => continue,
+        }
+        let active_ok = match active {
+            .Some(ref_vers) => vec_contains_str(ref_vers.view_of(), ver.clone()),
+            .None => true,
+        }
+        if !active_ok { continue }
+        if !by_ver.contains_str(ver.clone()) {
+            let real = realpath_or(pkg_dir)
+            let vk = ver.clone()
+            by_ver.insert(move vk, move real)
+            ver_list.push(ver)
+        }
+    }
+    if ver_list.len() == 0u64 { return .None }
+    if ver_list.len() > 1u64 {
+        if allow_ambiguous { return .None }
+        let sorted = sort_strs(ver_list)
+        fail graft_error("upstream/ambiguous-installed", "multiple versions of ${pkg} are installed in pnpm's store (${join_strs(sorted.view_of(), ", ")}); set resolveFrom[\"${pkg}\"] in .grafts/config.json to the directory that resolves the copy you want")
+    }
+    let only_ver = ver_list[0u64].clone()
+    let only_dir = match by_ver.lookup_str(only_ver.clone()) { .Some(d) => d, .None => return .None }
+    .Some(InstalledPackage { version: only_ver, dir: only_dir })
+}
+
+pub fn find_direct_installed_npm(pkg: str, from: str) -> Option<InstalledPackage> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match find_pnp_runtime(from.clone()) {
+        .Some(pnp) => {
+            let empty_files: Vec<str> = Vec.new()
+            let issuer = "${resolve_abs(from.clone())}/"
+            let probe = try { probe_pnp(pnp.clone(), .Some(pkg.clone()), .Some(issuer), .None, empty_files.view_of())? } catch { _ => .None }
+            match probe {
+                .Some(p) => {
+                    match p.version {
+                        .Some(v) => return .Some(InstalledPackage { version: v, dir: p.dir, pnp: .Some(pnp) }),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let dir = resolve_abs(from)
+    loop {
+        let pkg_dir = path_join(path_join(dir.clone(), "node_modules"), pkg.clone())
+        let cand = path_join(pkg_dir.clone(), "package.json")
+        if file_exists(cand.clone()) {
+            match read_text_opt(cand) {
+                .Some(text) => {
+                    let val_opt: Option<std.json.Value> = try { .Some(parse_json_value(text)?) } catch { _ => .None }
+                    match val_opt {
+                        .Some(val) => {
+                            match json_obj_get(val, "version") {
+                                .Some(vv) => {
+                                    match json_as_str(vv) {
+                                        .Some(v) => return .Some(InstalledPackage { version: v, dir: realpath_or(pkg_dir) }),
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        let parent = path_dirname(dir.clone())
+        if parent == dir { break }
+        dir = parent
+    }
+    .None
+}
+
+pub fn npm_installed(
+    project: Project,
+    pkg: str,
+    from_dir: Option<str>,
+    allow_ambiguous: bool,
+) -> Option<InstalledPackage> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let rf = npm_resolve_from(project.config, project.root.clone())
+    let roots: Vec<str> = Vec.new()
+    match from_dir {
+        .Some(d) => {
+            let r = resolve_abs(d)
+            if !vec_contains_str(roots.view_of(), r.clone()) { roots.push(r) }
+        }
+        .None => {}
+    }
+    match rf.lookup_str(pkg.clone()) {
+        .Some(d) => {
+            let r = resolve_abs(d)
+            if !vec_contains_str(roots.view_of(), r.clone()) { roots.push(r) }
+        }
+        .None => {}
+    }
+    let pr = resolve_abs(project.root.clone())
+    if !vec_contains_str(roots.view_of(), pr.clone()) { roots.push(pr) }
+    for dir in roots {
+        match find_direct_installed_npm(pkg.clone(), dir.clone()) {
+            .Some(ip) => return .Some(ip),
+            .None => {}
+        }
+    }
+    let fallback_root = if roots.len() > 0u64 { roots[0u64].clone() } else { project.root }
+    find_in_pnpm_store(pkg, fallback_root, allow_ambiguous)?
+}
+
+pub fn find_npm_installed_copies(roots: [str], pkg: str, max_depth: u64) -> Vec<InstalledPackage> needs { std.sys.Fs } {
+    let out: Vec<InstalledPackage> = Vec.new()
+    let seen_copies: Vec<str> = Vec.new()
+    let visited_nm: Vec<str> = Vec.new()
+    for root in roots {
+        let nm = path_join(resolve_abs(root.clone()), "node_modules")
+        visit_node_modules_copies(nm, pkg.clone(), 0u64, max_depth, mut seen_copies, mut visited_nm, mut out)
+    }
+    out
+}
+
+priv fn visit_node_modules_copies(
+    nm: str,
+    pkg: str,
+    depth: u64,
+    max_depth: u64,
+    mut seen_copies: Vec<str>,
+    mut visited_nm: Vec<str>,
+    mut out: Vec<InstalledPackage>,
+) needs { std.sys.Fs } {
+    if depth > max_depth || !is_dir(nm.clone()) { return }
+    let real_nm = realpath_or(nm.clone())
+    if vec_contains_str(visited_nm.view_of(), real_nm.clone()) { return }
+    visited_nm.push(real_nm)
+
+    let cand_dir = path_join(nm.clone(), pkg.clone())
+    let cand_json = path_join(cand_dir.clone(), "package.json")
+    if file_exists(cand_json.clone()) {
+        match read_text_opt(cand_json) {
+            .Some(text) => {
+                let val_opt: Option<std.json.Value> = try { .Some(parse_json_value(text)?) } catch { _ => .None }
+                match val_opt {
+                    .Some(val) => {
+                        match json_obj_get(val, "version") {
+                            .Some(vv) => {
+                                match json_as_str(vv) {
+                                    .Some(v) => {
+                                        let real_d = realpath_or(cand_dir)
+                                        if !vec_contains_str(seen_copies.view_of(), real_d.clone()) {
+                                            seen_copies.push(real_d.clone())
+                                            out.push(InstalledPackage { version: v, dir: real_d })
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let entries = list_dir_names(nm.clone())
+    for name in entries {
+        if starts_with_str(name.clone(), ".") { continue }
+        if starts_with_str(name.clone(), "@") {
+            let scope_dir = path_join(nm.clone(), name.clone())
+            let sub_names = list_dir_names(scope_dir.clone())
+            for sub in sub_names {
+                let child_nm = path_join(path_join(scope_dir.clone(), sub.clone()), "node_modules")
+                visit_node_modules_copies(child_nm, pkg.clone(), depth + 1u64, max_depth, mut seen_copies, mut visited_nm, mut out)
+            }
+        } else {
+            let child_nm = path_join(path_join(nm.clone(), name.clone()), "node_modules")
+            visit_node_modules_copies(child_nm, pkg.clone(), depth + 1u64, max_depth, mut seen_copies, mut visited_nm, mut out)
+        }
+    }
+}
+
+pub fn npm_merge_installed_copies(primary: InstalledPackage, roots: [str], pkg: str) -> Vec<InstalledPackage> needs { std.sys.Fs } {
+    let out: Vec<InstalledPackage> = Vec.new()
+    out.push(primary.clone())
+    match primary.pnp {
+        .Some(_) => return out,
+        .None => {}
+    }
+    let primary_real = realpath_or(primary.dir)
+    let copies = find_npm_installed_copies(roots, pkg, 12u64)
+    let seen: Vec<str> = Vec.new()
+    seen.push(primary_real)
+    for copy in copies {
+        let real = realpath_or(copy.dir.clone())
+        if vec_contains_str(seen.view_of(), real.clone()) { continue }
+        seen.push(real)
+        out.push(copy.clone())
+    }
+    out
+}
+
+priv fn run_npm_registry_client(client: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("COREPACK_ENABLE_STRICT", "0"))
+    env.push(("npm_config_force", "true"))
+    env.push(("npm_config_min_release_age", "0"))
+    env.push(("npm_config_minimum_release_age", "0"))
+    env.push(("npm_config_update_notifier", "false"))
+    env.push(("npm_config_fund", "false"))
+    env.push(("PNPM_CONFIG_MINIMUM_RELEASE_AGE", "0"))
+    env.push(("PNPM_CONFIG_UPDATE_NOTIFIER", "false"))
+    let r = exec_file(client.clone(), args, cwd, env.view_of(), 300_000u64, false)
+    if !r.passed {
+        let detail = last_nonempty_lines(if r.stderr.len() > 0u64 { r.stderr } else { r.stdout }, 3u64)
+        fail graft_error("upstream/fetch", "${client} failed: ${detail}")
+    }
+    r.stdout
+}
+
+priv fn parse_client_json(stdout: str, label: str) -> std.json.Value fails { GraftError } {
+    let b_pos = index_of_str(stdout.clone(), "[", 0u64)
+    let o_pos = index_of_str(stdout.clone(), "{", 0u64)
+    let start: Option<u64> = match b_pos {
+        .Some(bi) => match o_pos {
+            .Some(oi) => .Some(if bi < oi { bi } else { oi }),
+            .None => .Some(bi),
+        },
+        .None => o_pos,
+    }
+    let idx = match start {
+        .Some(i) => i,
+        .None => fail graft_error("upstream/fetch", "${label} returned no JSON output"),
+    }
+    parse_json_value(stdout[idx..stdout.len()].clone())?
+}
+
+pub fn npm_resolve(project: Project, pkg: str, version: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let spec = npm_spec_for(project.clone(), pkg.clone(), version.clone())
+    if starts_with_str(spec.clone(), "file:") {
+        let p = spec[5u64..spec.len()].clone()
+        if is_dir(p.clone()) { return p }
+    }
+    let dest = path_join(path_join(project.cache_dir.clone(), "upstream"), "${replace_all_str(pkg.clone(), "/", "+")}@${version}")
+    if file_exists(path_join(dest.clone(), "package.json")) {
+        return dest
+    }
+    make_dir_all(path_dirname(dest.clone()))?
+    let pid = std.sys.Process.pid()
+    let rand = try { std.sys.Random.bytes(4u64)? } catch { _ => Vec.new() }
+    let tmp = "${dest}.tmp-${pid}-${bytes_to_hex(rand.view_of())}"
+    let client = npm_registry_client(project.config.clone())?
+
+    let result = try {
+        let tgz_file = ""
+        if starts_with_str(spec.clone(), "file:") {
+            let local_path = spec[5u64..spec.len()].clone()
+            if !is_file(local_path.clone()) {
+                fail graft_error("upstream/fetch", "local tarball not found: ${local_path}")
+            }
+            tgz_file = local_path
+        } else if client == "npm" {
+            let tgz_dir = path_join(tmp.clone(), "tgz")
+            make_dir_all(tgz_dir.clone())?
+            let args: Vec<str> = Vec.new()
+            args.push("pack")
+            args.push(spec.clone())
+            args.push("--json")
+            args.push("--ignore-scripts")
+            args.push("--pack-destination")
+            args.push(tgz_dir.clone())
+            let _ = run_npm_registry_client("npm", args, project.root.clone())?
+            let names = list_dir_names(tgz_dir.clone())
+            let found_tgz = ""
+            for n in names {
+                if ends_with_str(n.clone(), ".tgz") {
+                    found_tgz = path_join(tgz_dir.clone(), n.clone())
+                    break
+                }
+            }
+            if found_tgz.len() == 0u64 {
+                fail graft_error("upstream/fetch", "npm pack wrote no tarball")
+            }
+            tgz_file = found_tgz
+        } else {
+            let args: Vec<str> = Vec.new()
+            let sub = if client == "bun" { "info" } else { "view" }
+            args.push(sub.clone())
+            args.push(spec.clone())
+            args.push("dist")
+            args.push("--json")
+            let raw_out = run_npm_registry_client(client.clone(), args, project.root.clone())?
+            let parsed = parse_client_json(raw_out, "${client} ${sub}")?
+            let entry = match parsed {
+                std.json.Value.List { items } => {
+                    if items.len() == 0u64 { fail graft_error("upstream/fetch", "${client} ${sub} returned empty array for dist") }
+                    items[items.len() - 1u64].clone()
+                }
+                _ => parsed,
+            }
+            let tarball_url = match json_obj_get(entry.clone(), "tarball") {
+                .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" },
+                .None => "",
+            }
+            if !starts_with_str(tarball_url.clone(), "http://") && !starts_with_str(tarball_url.clone(), "https://") {
+                fail graft_error("upstream/fetch", "${client} ${sub} returned no valid dist.tarball URL")
+            }
+            let integrity: Option<str> = match json_obj_get(entry, "integrity") {
+                .Some(v) => json_as_str(v),
+                .None => .None,
+            }
+            let dl_path = path_join(path_join(tmp.clone(), "tgz"), "package.tgz")
+            fetch_url_to_file(tarball_url, dl_path.clone())?
+            let bytes = read_bytes_or_err(dl_path.clone())?
+            verify_tarball_sri(bytes.view_of(), integrity)?
+            tgz_file = dl_path
+        }
+
+        let out_dir = path_join(tmp.clone(), "package")
+        extract_tgz(tgz_file, out_dir.clone(), 1u64)?
+        if !file_exists(path_join(out_dir.clone(), "package.json")) {
+            fail graft_error("upstream/fetch", "the tarball has no package.json")
+        }
+        remove_tree_quiet(dest.clone())
+        try { std.sys.Fs.rename(out_dir.clone(), dest.clone())? } catch { _ => {
+            copy_tree(out_dir, dest.clone())?
+        } }
+        remove_tree_quiet(tmp.clone())
+        dest.clone()
+    } catch { e => {
+        remove_tree_quiet(tmp)
+        fail graft_error("upstream/fetch", "could not fetch ${spec}: ${e.message}")
+    } }
+    result
+}
+
+/// Release-age cooldown settings from `.npmrc` and `pnpm-workspace.yaml`.
+@derive(Eq, Show)
+pub struct NpmReleaseAgePolicy {
+    pub npm_secs: Option<u64> = .None
+    pub npm_exclude: Vec<str>
+    pub pnpm_secs: Option<u64> = .None
+    pub pnpm_exclude: Vec<str>
+}
+
+pub fn matches_release_age_exclude(pattern_raw: str, pkg: str, version: str) -> bool {
+    let pat = trim_ws(pattern_raw)
+    if pat.len() == 0u64 { return false }
+    let has_ver = match index_of_str(pat.clone(), "@", 1u64) { .Some(_) => true, .None => false }
+    let target = if has_ver { "${pkg}@${version}" } else { pkg }
+    if !contains_str(pat.clone(), "*") {
+        return target == pat
+    }
+    // Simple wildcard matching (`*` matches any char sequence)
+    wildcard_match_any(pat, target)
+}
+
+priv fn wildcard_match_any(pat: str, txt: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let tb = std.bytes.of_str(txt)
+    wildcard_any_rec(pb.view_of(), 0u64, tb.view_of(), 0u64)
+}
+
+priv fn wildcard_any_rec(p: [u8], pi: u64, t: [u8], ti: u64) -> bool {
+    let i = pi
+    let j = ti
+    while i < p.len() {
+        if p[i] == '*' {
+            while i < p.len() && p[i] == '*' { i += 1u64 }
+            let k = j
+            while k <= t.len() {
+                if wildcard_any_rec(p, i, t, k) { return true }
+                k += 1u64
+            }
+            return false
+        }
+        if j >= t.len() || p[i] != t[j] { return false }
+        i += 1u64
+        j += 1u64
+    }
+    j == t.len()
+}
+
+pub fn read_npm_release_age_policy(root: str) -> NpmReleaseAgePolicy needs { std.sys.Fs, std.sys.Env } {
+    let npm_secs: Option<u64> = .None
+    let npm_exclude: Vec<str> = Vec.new()
+    let pnpm_secs: Option<u64> = .None
+    let pnpm_exclude: Vec<str> = Vec.new()
+
+    match std.sys.Env.var("npm_config_min_release_age") {
+        .Some(raw) => {
+            match parse_u64_str(raw) {
+                .Some(days) => { if days > 0u64 { npm_secs = .Some(days * 86_400u64) } }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let boundaries = ["pnpm-workspace.yaml", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb", ".git"]
+    let dir = resolve_abs(root)
+    loop {
+        let npmrc = path_join(dir.clone(), ".npmrc")
+        if file_exists(npmrc.clone()) {
+            match read_text_opt(npmrc) {
+                .Some(text) => {
+                    for raw_line in split_lines_vec(text) {
+                        let line = trim_ws(raw_line.clone())
+                        if line.len() == 0u64 || starts_with_str(line.clone(), "#") || starts_with_str(line.clone(), ";") { continue }
+                        match index_of_str(line.clone(), "=", 0u64) {
+                            .Some(eq) => {
+                                let k = trim_ws(line[0u64..eq].clone())
+                                let v_raw = trim_ws(line[(eq + 1u64)..line.len()].clone())
+                                let v = unquote_simple(strip_inline_comment(v_raw))
+                                if k == "min-release-age" {
+                                    let is_none = match npm_secs { .None => true, .Some(_) => false }
+                                    if is_none {
+                                        if v == "0" || v == "false" {
+                                            npm_secs = .Some(0u64)
+                                        } else {
+                                            match parse_u64_str(v) {
+                                                .Some(d) => { npm_secs = .Some(d * 86_400u64) }
+                                                .None => {}
+                                            }
+                                        }
+                                    }
+                                } else if k == "min-release-age-exclude" || k == "min-release-age-exclude[]" {
+                                    if v.len() > 0u64 { npm_exclude.push(v) }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let ws = path_join(dir.clone(), "pnpm-workspace.yaml")
+        let pnpm_none = match pnpm_secs { .None => true, .Some(_) => false }
+        if pnpm_none && file_exists(ws.clone()) {
+            match read_text_opt(ws) {
+                .Some(text) => {
+                    match yaml_read_top_scalar(text.clone(), "minimumReleaseAge") {
+                        .Some(s) => {
+                            match parse_u64_str(s) {
+                                .Some(mins) => { if mins > 0u64 { pnpm_secs = .Some(mins * 60u64) } }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    let ex = yaml_read_str_list(text, "minimumReleaseAgeExclude")
+                    for item in ex { pnpm_exclude.push(item.clone()) }
+                }
+                .None => {}
+            }
+        }
+        let at_boundary = false
+        for b in boundaries {
+            if file_exists(path_join(dir.clone(), b.clone())) {
+                at_boundary = true
+                break
+            }
+        }
+        let parent = path_dirname(dir.clone())
+        if at_boundary || parent == dir { break }
+        dir = parent
+    }
+    NpmReleaseAgePolicy { npm_secs, npm_exclude, pnpm_secs, pnpm_exclude }
+}
+
+priv fn strip_inline_comment(s: str) -> str {
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c == '#' || c == ';') && i > 0u64 && is_ws_byte(s.byte(i - 1u64)) {
+            return trim_ws(s[0u64..i].clone())
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+priv fn unquote_simple(s: str) -> str {
+    if s.len() >= 2u64 {
+        let f = s.byte(0u64)
+        let l = s.byte(s.len() - 1u64)
+        if (f == '\'' && l == '\'') || (f == '"' && l == '"') {
+            return s[1u64..(s.len() - 1u64)].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Parse an RFC 3339 / ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SS...Z` to Unix seconds (approximate exact UTC).
+priv fn parse_iso_utc_secs(s: str) -> Option<i64> {
+    if s.len() < 19u64 { return .None }
+    let year = match parse_u64_str(s[0u64..4u64].clone()) { .Some(v) => v.to_i64(), .None => return .None }
+    let month = match parse_u64_str(s[5u64..7u64].clone()) { .Some(v) => v.to_i64(), .None => return .None }
+    let day = match parse_u64_str(s[8u64..10u64].clone()) { .Some(v) => v.to_i64(), .None => return .None }
+    let hour = match parse_u64_str(s[11u64..13u64].clone()) { .Some(v) => v.to_i64(), .None => return .None }
+    let min = match parse_u64_str(s[14u64..16u64].clone()) { .Some(v) => v.to_i64(), .None => return .None }
+    let sec = match parse_u64_str(s[17u64..19u64].clone()) { .Some(v) => v.to_i64(), .None => return .None }
+    // Civil date to days since 1970-01-01 (Howard Hinnant algorithm)
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    .Some(days * 86400i64 + hour * 3600i64 + min * 60i64 + sec)
+}
+
+pub fn npm_versions(project: Project, pkg: str) -> PackageVersions needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { GraftError } {
+    let client = npm_registry_client(project.config)?
+    let policy = read_npm_release_age_policy(project.root.clone())
+    let has_cooldown = match policy.npm_secs { .Some(s) => s > 0u64, .None => false }
+        || match policy.pnpm_secs { .Some(s) => s > 0u64, .None => false }
+    let sub = if client == "bun" { "info" } else { "view" }
+    let args: Vec<str> = Vec.new()
+    args.push(sub.clone())
+    args.push(pkg.clone())
+    args.push("versions")
+    args.push("dist-tags")
+    if has_cooldown { args.push("time") }
+    args.push("--json")
+    let raw_out = try { run_npm_registry_client(client.clone(), args, project.root)? } catch { e => {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${e.message}")
+    } }
+    let parsed = try { parse_client_json(raw_out, "${client} ${sub}")? } catch { e => {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${e.message}")
+    } }
+    let entry = match parsed {
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 {
+                fail graft_error("upstream/versions", "could not read versions of ${pkg}: empty JSON array")
+            }
+            items[items.len() - 1u64].clone()
+        }
+        _ => parsed,
+    }
+    let versions: Vec<str> = Vec.new()
+    match json_obj_get(entry.clone(), "versions") {
+        .Some(std.json.Value.Str { value }) => versions.push(value.clone()),
+        .Some(v) => {
+            match json_as_str_vec(v) {
+                .Some(xs) => { for x in xs { versions.push(x.clone()) } }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let dist_tags: Map<str, str> = match json_obj_get(entry.clone(), "dist-tags") {
+        .Some(v) => match json_as_str_map(v) { .Some(m) => m, .None => Map.new() },
+        .None => Map.new(),
+    }
+    if versions.len() == 0u64 && dist_tags.len() == 0u64 {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${client} ${sub} returned no versions or dist-tags")
+    }
+    if !has_cooldown {
+        return PackageVersions { versions, dist_tags }
+    }
+    let time_map: Map<str, str> = match json_obj_get(entry, "time") {
+        .Some(v) => match json_as_str_map(v) { .Some(m) => m, .None => Map.new() },
+        .None => Map.new(),
+    }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let filtered_vers: Vec<str> = Vec.new()
+    for v in versions {
+        if is_version_eligible_cooldown(pkg.clone(), v.clone(), policy.clone(), time_map.clone(), now_secs) {
+            filtered_vers.push(v.clone())
+        }
+    }
+    let filtered_tags: Map<str, str> = Map.new()
+    for pair in dist_tags.entries() {
+        let tag = pair.0.clone()
+        let v = pair.1.clone()
+        if is_version_eligible_cooldown(pkg.clone(), v.clone(), policy.clone(), time_map.clone(), now_secs) {
+            filtered_tags.insert(move tag, move v)
+        } else if tag == "latest" {
+            // Fall back to highest eligible stable version <= latest
+            let best: Option<str> = .None
+            for cand in filtered_vers {
+                if !graft.spec.semver_valid(cand.clone()) || graft.spec.semver_is_prerelease(cand.clone()) { continue }
+                if graft.spec.semver_valid(v.clone()) && graft.spec.semver_compare(cand.clone(), v.clone()) == std.Ordering.Greater { continue }
+                let better = match best {
+                    .None => true,
+                    .Some(b) => graft.spec.semver_compare(cand.clone(), b) == std.Ordering.Greater,
+                }
+                if better { best = .Some(cand.clone()) }
+            }
+            match best {
+                .Some(b) => filtered_tags.insert("latest", move b),
+                .None => {}
+            }
+        }
+    }
+    PackageVersions { versions: filtered_vers, dist_tags: filtered_tags }
+}
+
+priv fn is_version_eligible_cooldown(
+    pkg: str,
+    ver: str,
+    policy: NpmReleaseAgePolicy,
+    time_map: Map<str, str>,
+    now_secs: i64,
+) -> bool {
+    let pnpm_ex = false
+    for pat in policy.pnpm_exclude {
+        if matches_release_age_exclude(pat.clone(), pkg.clone(), ver.clone()) { pnpm_ex = true; break }
+    }
+    let npm_ex = false
+    for pat in policy.npm_exclude {
+        if matches_release_age_exclude(pat.clone(), pkg.clone(), ver.clone()) { npm_ex = true; break }
+    }
+    let cooldown: u64 = match policy.pnpm_secs {
+        .Some(ps) => if pnpm_ex { 0u64 } else { ps },
+        .None => if npm_ex { 0u64 } else { match policy.npm_secs { .Some(ns) => ns, .None => 0u64 } },
+    }
+    if cooldown == 0u64 { return true }
+    let raw_time = match time_map.lookup_str(ver) { .Some(t) => t, .None => return true }
+    let pub_secs = match parse_iso_utc_secs(raw_time) { .Some(s) => s, .None => return true }
+    now_secs - pub_secs >= cooldown.to_i64()
+}
+
+priv fn npm_declared_deps_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let file = path_join(dir, "package.json")
+    let text = match read_text_opt(file) { .Some(t) => t, .None => return Vec.new() }
+    let val = try { parse_json_value(text)? } catch { _ => return Vec.new() }
+    let out: Vec<str> = Vec.new()
+    let fields = ["dependencies", "devDependencies", "optionalDependencies"]
+    for f in fields {
+        match json_obj_get(val.clone(), f.clone()) {
+            .Some(obj) => {
+                for k in json_obj_keys(obj) {
+                    if !vec_contains_str(out.view_of(), k.clone()) { out.push(k.clone()) }
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn npm_repo_key_of(installed: InstalledPackage) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let files = ["package.json"]
+    let read_map = try { read_installed_files(installed, files)? } catch { _ => return .None }
+    let text = match read_map.lookup_str("package.json") {
+        .Some(.Some(t)) => t,
+        _ => return .None,
+    }
+    let val = try { parse_json_value(text)? } catch { _ => return .None }
+    let repo_val = match json_obj_get(val, "repository") { .Some(v) => v, .None => return .None }
+    let raw: Option<str> = match repo_val {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        std.json.Value.Object { .. } => match json_obj_get(repo_val, "url") {
+            .Some(u) => json_as_str(u),
+            .None => .None,
+        },
+        _ => .None,
+    }
+    repository_key(raw)
+}
+
+pub fn find_npm_siblings(project: Project, pkg: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let root_pkg = match npm_installed(project.clone(), pkg.clone(), .None, false)? {
+        .Some(ip) => ip,
+        .None => return Vec.new(),
+    }
+    let key = match npm_repo_key_of(root_pkg.clone()) {
+        .Some(k) => k,
+        .None => return Vec.new(),
+    }
+    let rf = npm_resolve_from(project.config.clone(), project.root.clone())
+    let from_dir = rf.lookup_str(pkg.clone())
+    let from_names: Vec<str> = match from_dir {
+        .Some(d) => npm_declared_deps_in(d.clone()),
+        .None => Vec.new(),
+    }
+    let all_names = npm_declared_deps_in(project.root.clone())
+    for n in from_names {
+        if !vec_contains_str(all_names.view_of(), n.clone()) { all_names.push(n.clone()) }
+    }
+    let sorted = sort_strs(all_names)
+    let siblings: Vec<str> = Vec.new()
+    for name in sorted {
+        if name == pkg { continue }
+        let lookup_from: Option<str> = if vec_contains_str(from_names.view_of(), name.clone()) {
+            from_dir.clone()
+        } else {
+            .None
+        }
+        let inst = match npm_installed(project.clone(), name.clone(), lookup_from, true)? {
+            .Some(ip) => ip,
+            .None => continue,
+        }
+        if inst.version != root_pkg.version { continue }
+        match npm_repo_key_of(inst) {
+            .Some(ok) => { if ok == key { siblings.push(name.clone()) } }
+            .None => {}
+        }
+    }
+    siblings
+}
+
+// ---------------------------------------------------------------------------
+// Cargo Ecosystem
+// ---------------------------------------------------------------------------
+
+pub fn cargo_manifest(project: Project) -> str {
+    let rel = match config_eco_str(project.config, "cargo", "manifest") {
+        .Some(m) => m,
+        .None => "Cargo.toml",
+    }
+    path_resolve_from(project.root, rel)
+}
+
+@derive(Eq, Show)
+pub struct CargoDepInfo {
+    pub name: str
+    pub req: str
+    pub kind: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct CargoPackageInfo {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub source: Option<str>
+    pub manifest_path: str
+    pub repository: Option<str>
+    pub dependencies: Vec<CargoDepInfo>
+}
+
+@derive(Eq, Show)
+pub struct CargoMetadataInfo {
+    pub packages: Vec<CargoPackageInfo>
+    pub workspace_members: Vec<str>
+    pub workspace_root: str
+}
+
+pub fn cargo_metadata(manifest: str) -> CargoMetadataInfo needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("metadata")
+    args.push("--format-version")
+    args.push("1")
+    args.push("--manifest-path")
+    args.push(manifest.clone())
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = run_tool("cargo", args, path_dirname(manifest), empty_env.view_of(), 120_000u64, "cargo/metadata")?
+    let val = parse_json_value(r.stdout)?
+    let ws_root = match json_obj_get(val.clone(), "workspace_root") {
+        .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    let ws_members = match json_obj_get(val.clone(), "workspace_members") {
+        .Some(v) => match json_as_str_vec(v) { .Some(xs) => xs, .None => Vec.new() },
+        .None => Vec.new(),
+    }
+    let packages: Vec<CargoPackageInfo> = Vec.new()
+    match json_obj_get(val, "packages") {
+        .Some(std.json.Value.List { items }) => {
+            let i = 0u64
+            while i < items.len() {
+                let p = items[i].clone()
+                let id = match json_obj_get(p.clone(), "id") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+                let name = match json_obj_get(p.clone(), "name") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+                let version = match json_obj_get(p.clone(), "version") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+                let source: Option<str> = match json_obj_get(p.clone(), "source") { .Some(v) => json_as_str(v), .None => .None }
+                let manifest_path = match json_obj_get(p.clone(), "manifest_path") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+                let repository: Option<str> = match json_obj_get(p.clone(), "repository") { .Some(v) => json_as_str(v), .None => .None }
+                let deps: Vec<CargoDepInfo> = Vec.new()
+                match json_obj_get(p, "dependencies") {
+                    .Some(std.json.Value.List { items: ditems }) => {
+                        let j = 0u64
+                        while j < ditems.len() {
+                            let d = ditems[j].clone()
+                            let dn = match json_obj_get(d.clone(), "name") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+                            let dr = match json_obj_get(d.clone(), "req") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+                            let dk: Option<str> = match json_obj_get(d, "kind") { .Some(v) => json_as_str(v), .None => .None }
+                            deps.push(CargoDepInfo { name: dn, req: dr, kind: dk })
+                            j += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+                packages.push(CargoPackageInfo { id, name, version, source, manifest_path, repository, dependencies: deps })
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    CargoMetadataInfo { packages, workspace_members: ws_members, workspace_root: ws_root }
+}
+
+pub fn pick_cargo_package(packages: [CargoPackageInfo], pkg: str) -> Option<CargoPackageInfo> {
+    let best: Option<CargoPackageInfo> = .None
+    for p in packages {
+        if p.name != pkg { continue }
+        match p.source {
+            .None => return .Some(p.clone()),
+            .Some(_) => {
+                let take = match best {
+                    .None => true,
+                    .Some(b) => graft.spec.semver_compare(p.version.clone(), b.version) == std.Ordering.Greater,
+                }
+                if take { best = .Some(p.clone()) }
+            }
+        }
+    }
+    best
+}
+
+pub fn cargo_installed(project: Project, pkg: str) -> Option<InstalledPackage> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let manifest = cargo_manifest(project)
+    if !file_exists(manifest.clone()) { return .None }
+    let meta = cargo_metadata(manifest)?
+    match pick_cargo_package(meta.packages.view_of(), pkg) {
+        .Some(p) => .Some(InstalledPackage { version: p.version, dir: path_dirname(p.manifest_path) }),
+        .None => .None,
+    }
+}
+
+pub fn cargo_sparse_index_path(name: str) -> str {
+    let n = to_lower_ascii(name)
+    if n.len() <= 2u64 { return "${n.len()}/${n}" }
+    if n.len() == 3u64 { return "3/${n[0u64..1u64]}/${n}" }
+    "${n[0u64..2u64]}/${n[2u64..4u64]}/${n}"
+}
+
+pub fn cargo_resolve(project: Project, pkg: str, version: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let dest = path_join(path_join(path_join(project.cache_dir.clone(), "upstream"), "cargo"), "${pkg}@${version}")
+    if file_exists(path_join(dest.clone(), "Cargo.toml")) {
+        return dest
+    }
+    make_dir_all(path_dirname(dest.clone()))?
+    let pid = std.sys.Process.pid()
+    let rand = try { std.sys.Random.bytes(4u64)? } catch { _ => Vec.new() }
+    let tmp = "${dest}.tmp-${pid}-${bytes_to_hex(rand.view_of())}"
+    let res = try {
+        let probe = path_join(tmp.clone(), ".probe")
+        make_dir_all(path_join(probe.clone(), "src"))?
+        let manifest = path_join(probe.clone(), "Cargo.toml")
+        let toml_text = "[package]\nname = \"graft-fetch\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\n${std.json.encode(pkg.clone())} = ${std.json.encode("=${version}")}\n"
+        write_text_atomic(manifest.clone(), toml_text)?
+        write_text_atomic(path_join(path_join(probe.clone(), "src"), "lib.rs"), "")?
+        let fetch_args: Vec<str> = Vec.new()
+        fetch_args.push("fetch")
+        fetch_args.push("--manifest-path")
+        fetch_args.push(manifest.clone())
+        let empty_env: Vec<(str, str)> = Vec.new()
+        let _ = run_tool("cargo", fetch_args, probe.clone(), empty_env.view_of(), 180_000u64, "upstream/fetch")?
+        let meta = cargo_metadata(manifest)?
+        let found: Option<CargoPackageInfo> = .None
+        for p in meta.packages {
+            let has_src = match p.source { .Some(_) => true, .None => false }
+            if p.name == pkg && p.version == version && has_src {
+                found = .Some(p.clone())
+                break
+            }
+        }
+        let fp = match found {
+            .Some(p) => p,
+            .None => fail graft_error("upstream/fetch", "cargo fetched no ${pkg}@${version}"),
+        }
+        let dir = path_dirname(fp.manifest_path)
+        let index_dir = path_dirname(dir.clone())
+        let registry_dir = path_dirname(path_dirname(index_dir.clone()))
+        let crate_file = path_join(path_join(path_join(registry_dir, "cache"), path_basename(index_dir)), "${path_basename(dir)}.crate")
+        if !file_exists(crate_file.clone()) {
+            fail graft_error("upstream/fetch", "cargo's registry cache has no ${path_basename(crate_file.clone())} (expected ${crate_file})")
+        }
+        let out_dir = path_join(tmp.clone(), "extracted")
+        extract_tgz(crate_file, out_dir.clone(), 1u64)?
+        remove_tree_quiet(dest.clone())
+        try { std.sys.Fs.rename(out_dir.clone(), dest.clone())? } catch { _ => copy_tree(out_dir, dest.clone())? }
+        remove_tree_quiet(tmp.clone())
+        dest.clone()
+    } catch { e => {
+        remove_tree_quiet(tmp)
+        fail graft_error("upstream/fetch", "could not fetch ${pkg}@${version} from the Cargo registry: ${e.message}")
+    } }
+    res
+}
+
+pub fn cargo_versions(project: Project, pkg: str) -> PackageVersions needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let base_raw = match config_eco_str(project.config, "cargo", "index") {
+        .Some(u) => u,
+        .None => "https://index.crates.io",
+    }
+    let base = base_raw
+    while ends_with_str(base.clone(), "/") { base = base[0u64..(base.len() - 1u64)].clone() }
+    let text = try { fetch_url_text("${base}/${cargo_sparse_index_path(pkg.clone())}")? } catch { e => {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${e.message}")
+    } }
+    let versions: Vec<str> = Vec.new()
+    for line in split_lines_vec(text) {
+        let t = trim_ws(line.clone())
+        if t.len() == 0u64 { continue }
+        let val = try { parse_json_value(t)? } catch { _ => continue }
+        let yanked = match json_obj_get(val.clone(), "yanked") {
+            .Some(v) => match json_as_bool(v) { .Some(b) => b, .None => false },
+            .None => false,
+        }
+        if yanked { continue }
+        match json_obj_get(val, "vers") {
+            .Some(v) => match json_as_str(v) { .Some(s) => versions.push(s), .None => {} },
+            .None => {}
+        }
+    }
+    let tags = channel_tags(versions.view_of(), "cargo")
+    PackageVersions { versions, dist_tags: tags }
+}
+
+pub fn find_cargo_siblings(project: Project, pkg: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let manifest = cargo_manifest(project)
+    if !file_exists(manifest.clone()) { return Vec.new() }
+    let meta = cargo_metadata(manifest)?
+    let root_p = match pick_cargo_package(meta.packages.view_of(), pkg.clone()) {
+        .Some(p) => p,
+        .None => return Vec.new(),
+    }
+    let key = match repository_key(root_p.repository.clone()) {
+        .Some(k) => k,
+        .None => return Vec.new(),
+    }
+    let declared: Vec<str> = Vec.new()
+    for p in meta.packages {
+        let is_member = if meta.workspace_members.len() > 0u64 {
+            vec_contains_str(meta.workspace_members.view_of(), p.id.clone())
+        } else {
+            match p.source { .None => true, .Some(_) => false }
+        }
+        if !is_member { continue }
+        for d in p.dependencies {
+            if d.name != pkg && !vec_contains_str(declared.view_of(), d.name.clone()) {
+                declared.push(d.name.clone())
+            }
+        }
+    }
+    let found_names: Vec<str> = Vec.new()
+    let queue: Vec<CargoPackageInfo> = Vec.new()
+    queue.push(root_p.clone())
+    let visited: Vec<str> = Vec.new()
+    visited.push(root_p.name.clone())
+
+    for name in declared {
+        match pick_cargo_package(meta.packages.view_of(), name.clone()) {
+            .Some(other) => {
+                if other.version == root_p.version {
+                    match repository_key(other.repository.clone()) {
+                        .Some(ok) => {
+                            if ok == key {
+                                found_names.push(name.clone())
+                                visited.push(name.clone())
+                                queue.push(other)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let exact_req = "=${root_p.version}"
+    let qi = 0u64
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1u64
+        for d in cur.dependencies {
+            let is_dev = match d.kind { .Some(k) => k == "dev", .None => false }
+            if is_dev || d.req != exact_req || vec_contains_str(visited.view_of(), d.name.clone()) { continue }
+            match pick_cargo_package(meta.packages.view_of(), d.name.clone()) {
+                .Some(other) => {
+                    if other.version == root_p.version {
+                        match repository_key(other.repository.clone()) {
+                            .Some(ok) => {
+                                if ok == key {
+                                    visited.push(d.name.clone())
+                                    found_names.push(d.name.clone())
+                                    queue.push(other)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    sort_strs(found_names)
+}
+
+// ---------------------------------------------------------------------------
+// Go Ecosystem
+// ---------------------------------------------------------------------------
+
+pub fn go_module_dir(project: Project) -> str {
+    let rel = match config_eco_str(project.config, "go", "module") {
+        .Some(m) => m,
+        .None => ".",
+    }
+    path_resolve_from(project.root, rel)
+}
+
+@derive(Eq, Show)
+pub struct GoModuleInfo {
+    pub path: str
+    pub version: Option<str>
+    pub dir: Option<str>
+    pub is_main: bool
+    pub indirect: bool
+    pub replace_path: Option<str>
+    pub replace_dir: Option<str>
+}
+
+priv fn parse_go_module_json(val: std.json.Value) -> GoModuleInfo {
+    let mp = match json_obj_get(val.clone(), "Path") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+    let ver: Option<str> = match json_obj_get(val.clone(), "Version") { .Some(v) => json_as_str(v), .None => .None }
+    let dir: Option<str> = match json_obj_get(val.clone(), "Dir") { .Some(v) => json_as_str(v), .None => .None }
+    let is_main = match json_obj_get(val.clone(), "Main") { .Some(v) => match json_as_bool(v) { .Some(b) => b, .None => false }, .None => false }
+    let indirect = match json_obj_get(val.clone(), "Indirect") { .Some(v) => match json_as_bool(v) { .Some(b) => b, .None => false }, .None => false }
+    let rep_path: Option<str> = .None
+    let rep_dir: Option<str> = .None
+    match json_obj_get(val, "Replace") {
+        .Some(rv) => {
+            rep_path = match json_obj_get(rv.clone(), "Path") { .Some(v) => json_as_str(v), .None => .None }
+            rep_dir = match json_obj_get(rv, "Dir") { .Some(v) => json_as_str(v), .None => .None }
+        }
+        .None => {}
+    }
+    GoModuleInfo { path: mp, version: ver, dir, is_main, indirect, replace_path: rep_path, replace_dir: rep_dir }
+}
+
+pub fn go_list_module(module_dir: str, mod_name: str) -> Option<GoModuleInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if !file_exists(path_join(module_dir.clone(), "go.mod")) { return .None }
+    let args: Vec<str> = Vec.new()
+    args.push("list")
+    args.push("-m")
+    args.push("-json")
+    args.push(mod_name.clone())
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = exec_file("go", args, module_dir, empty_env.view_of(), 60_000u64, false)
+    if !r.passed {
+        let msg = to_lower_ascii("${r.stderr} ${r.stdout}")
+        if contains_str(msg.clone(), "not a known dependency") || contains_str(msg.clone(), "no required module") || contains_str(msg.clone(), "not in the main module") || contains_str(msg, "matched no packages") {
+            return .None
+        }
+        fail graft_error("go/list", "go list failed: ${last_nonempty_lines(r.stderr, 3u64)}")
+    }
+    let val = parse_json_value(r.stdout)?
+    .Some(parse_go_module_json(val))
+}
+
+priv fn go_outside_module(args: Vec<str>, err_code: str) -> CommandResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let tmp = make_temp_dir("graft-go-")?
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("GO111MODULE", "on"))
+    let r = try { run_tool("go", args, tmp.clone(), env.view_of(), 180_000u64, err_code)? } catch { e => {
+        remove_tree_quiet(tmp)
+        fail e
+    } }
+    remove_tree_quiet(tmp)
+    r
+}
+
+pub fn go_resolve(pkg: str, version: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let v = go_version(version)
+    let args: Vec<str> = Vec.new()
+    args.push("mod")
+    args.push("download")
+    args.push("-json")
+    args.push("${pkg}@${v}")
+    let r = try { go_outside_module(args, "upstream/fetch")? } catch { e => {
+        fail graft_error("upstream/fetch", "could not fetch ${pkg}@${v}: ${e.message}")
+    } }
+    let val = try { parse_json_value(r.stdout)? } catch { e => {
+        fail graft_error("upstream/fetch", "could not fetch ${pkg}@${v}: ${e.message}")
+    } }
+    match json_obj_get(val.clone(), "Error") {
+        .Some(ev) => match json_as_str(ev) {
+            .Some(es) => { if es.len() > 0u64 { fail graft_error("upstream/fetch", "could not fetch ${pkg}@${v}: ${es}") } }
+            .None => {}
+        },
+        .None => {}
+    }
+    let dir = match json_obj_get(val, "Dir") {
+        .Some(dv) => match json_as_str(dv) { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if dir.len() == 0u64 || !file_exists(dir.clone()) {
+        fail graft_error("upstream/fetch", "could not fetch ${pkg}@${v}: the go command reported no module directory")
+    }
+    dir
+}
+
+pub fn go_installed(project: Project, pkg: str) -> Option<InstalledPackage> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let m = match go_list_module(go_module_dir(project), pkg.clone())? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ver = match m.version { .Some(v) => v, .None => return .None }
+    let dir = match m.replace_dir {
+        .Some(d) => d,
+        .None => match m.dir {
+            .Some(d) => d,
+            .None => "",
+        },
+    }
+    .Some(InstalledPackage { version: ver, dir })
+}
+
+pub fn go_versions(pkg: str) -> PackageVersions needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("list")
+    args.push("-m")
+    args.push("-versions")
+    args.push("-json")
+    args.push(pkg.clone())
+    let r = try { go_outside_module(args, "upstream/versions")? } catch { e => {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${e.message}")
+    } }
+    let val = try { parse_json_value(r.stdout)? } catch { e => {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${e.message}")
+    } }
+    let versions = match json_obj_get(val, "Versions") {
+        .Some(v) => match json_as_str_vec(v) { .Some(xs) => xs, .None => Vec.new() },
+        .None => Vec.new(),
+    }
+    let tags = channel_tags(versions.view_of(), "go")
+    PackageVersions { versions, dist_tags: tags }
+}
+
+pub fn go_repo_key(mod_path: str) -> Option<str> {
+    let raw_parts = split_by_byte(trim_ws(mod_path), '/')
+    let parts: Vec<str> = Vec.new()
+    for p in raw_parts {
+        if p.len() > 0u64 { parts.push(p.clone()) }
+    }
+    if parts.len() < 2u64 { return .None }
+    let last = parts[parts.len() - 1u64].clone()
+    if last.len() >= 2u64 && last.byte(0u64) == 'v' {
+        match parse_u64_str(last[1u64..last.len()].clone()) {
+            .Some(_) => { let _ = try { parts.pop()? } catch { _ => "" } }
+            .None => {}
+        }
+    }
+    if parts.len() < 2u64 { return .None }
+    let host = to_lower_ascii(parts[0u64].clone())
+    let three_seg = host == "github.com" || host == "gitlab.com" || host == "bitbucket.org" || host == "codeberg.org" || host == "git.sr.ht" || host == "gitea.com" || (host == "golang.org" && parts[1u64] == "x")
+    if three_seg {
+        if parts.len() < 3u64 { return .None }
+        return .Some(to_lower_ascii("${parts[0u64]}/${parts[1u64]}/${parts[2u64]}"))
+    }
+    .Some(to_lower_ascii("${parts[0u64]}/${parts[1u64]}"))
+}
+
+priv fn parse_go_json_stream(stdout: str) -> Vec<GoModuleInfo> {
+    let out: Vec<GoModuleInfo> = Vec.new()
+    let depth = 0u64
+    let in_str = false
+    let esc = false
+    let start: Option<u64> = .None
+    let i = 0u64
+    while i < stdout.len() {
+        let ch = stdout.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if ch == '\\' { esc = true }
+            else if ch == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if ch == '"' {
+            in_str = true
+            i += 1u64
+            continue
+        }
+        if ch == '{' {
+            if depth == 0u64 { start = .Some(i) }
+            depth += 1u64
+        } else if ch == '}' {
+            if depth > 0u64 { depth -= 1u64 }
+            if depth == 0u64 {
+                match start {
+                    .Some(s) => {
+                        let chunk = stdout[s..(i + 1u64)].clone()
+                        let v_opt: Option<std.json.Value> = try { .Some(parse_json_value(chunk)?) } catch { _ => .None }
+                        match v_opt {
+                            .Some(val) => out.push(parse_go_module_json(val)),
+                            .None => {}
+                        }
+                        start = .None
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn find_go_siblings(project: Project, mod_name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let dir = go_module_dir(project)
+    if !file_exists(path_join(dir.clone(), "go.mod")) { return Vec.new() }
+    let key = match go_repo_key(mod_name.clone()) { .Some(k) => k, .None => return Vec.new() }
+    let args: Vec<str> = Vec.new()
+    args.push("list")
+    args.push("-m")
+    args.push("-json")
+    args.push("all")
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = run_tool("go", args, dir, empty_env.view_of(), 60_000u64, "go/list")?
+    let mods = parse_go_json_stream(r.stdout)
+    let root_ver: Option<str> = .None
+    for m in mods {
+        if m.path == mod_name { root_ver = m.version.clone(); break }
+    }
+    let rv = match root_ver { .Some(v) => v, .None => return Vec.new() }
+    let out: Vec<str> = Vec.new()
+    for m in mods {
+        if m.is_main || m.indirect || m.path == mod_name { continue }
+        let mv = match m.version { .Some(v) => v, .None => continue }
+        if mv != rv { continue }
+        match go_repo_key(m.path.clone()) {
+            .Some(k) => { if k == key { out.push(m.path.clone()) } }
+            .None => {}
+        }
+    }
+    sort_strs(out)
+}
+
+// ---------------------------------------------------------------------------
+// PyPI Ecosystem (Python importlib.metadata, pip download, pkg/zip wheels)
+// ---------------------------------------------------------------------------
+
+pub fn python_for(project: Project) -> str needs { std.sys.Fs } {
+    match config_eco_str(project.config, "pypi", "python") {
+        .Some(cfg) => {
+            if path_is_abs(cfg.clone()) || !contains_str(cfg.clone(), "/") { return cfg }
+            return path_resolve_from(project.root, cfg)
+        }
+        .None => {}
+    }
+    let v1 = path_join(project.root.clone(), ".venv/bin/python")
+    if file_exists(v1.clone()) { return v1 }
+    let v2 = path_join(project.root, ".venv/Scripts/python.exe")
+    if file_exists(v2.clone()) { return v2 }
+    "python3"
+}
+
+pub fn detect_python_tool(root: str) -> str needs { std.sys.Fs } {
+    if file_exists(path_join(root.clone(), "uv.lock")) { return "uv" }
+    if file_exists(path_join(root, "poetry.lock")) { return "poetry" }
+    "pip"
+}
+
+priv const PYPI_INSTALLED_SCRIPT: str = "import json,sys\nfrom importlib import metadata\ntry:\n d=metadata.distribution(sys.argv[1])\nexcept metadata.PackageNotFoundError:\n print('null')\n sys.exit(0)\nprint(json.dumps({'version':d.version,'dir':str(d.locate_file(''))}))\n";
+
+pub fn pypi_installed(project: Project, pkg: str) -> Option<InstalledPackage> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let py = python_for(project.clone())
+    let args: Vec<str> = Vec.new()
+    args.push("-c")
+    args.push(PYPI_INSTALLED_SCRIPT.clone())
+    args.push(pkg.clone())
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = run_tool(py, args, project.root, empty_env.view_of(), 60_000u64, "pypi/installed")?
+    let val = parse_json_value(trim_ws(r.stdout))?
+    match val {
+        std.json.Value.Null => .None,
+        std.json.Value.Object { .. } => {
+            let ver = match json_obj_get(val.clone(), "version") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => return .None }, .None => return .None }
+            let dir = match json_obj_get(val, "dir") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => return .None }, .None => return .None }
+            .Some(InstalledPackage { version: ver, dir })
+        }
+        _ => .None,
+    }
+}
+
+pub fn pypi_wheel_name(project: Project, pkg: str, version: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let dir = pypi_resolve(project, pkg, version)?
+    trim_ws(read_text_or_err("${dir}.wheel")?)
+}
+
+priv fn find_pip_python(project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let candidates = [python_for(project.clone()), "python3"]
+    let empty_env: Vec<(str, str)> = Vec.new()
+    for py in candidates {
+        let args: Vec<str> = Vec.new()
+        args.push("-m")
+        args.push("pip")
+        args.push("--version")
+        let r = exec_file(py.clone(), args, project.root.clone(), empty_env.view_of(), 30_000u64, false)
+        if r.passed { return py.clone() }
+    }
+    fail graft_error("upstream/fetch", "pip was not found (Graft uses `pip download` to fetch pristine wheels); install pip for python3")
+}
+
+pub fn pypi_resolve(project: Project, pkg: str, version: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let dest = path_join(path_join(path_join(project.cache_dir.clone(), "upstream"), "pypi"), "${pypi_name(pkg.clone())}@${version}")
+    if file_exists("${dest}.wheel") && is_dir(dest.clone()) {
+        return dest
+    }
+    let pid = std.sys.Process.pid()
+    let rand = try { std.sys.Random.bytes(4u64)? } catch { _ => Vec.new() }
+    let tmp = "${dest}.tmp-${pid}-${bytes_to_hex(rand.view_of())}"
+    let res = try {
+        let dl_dir = path_join(tmp.clone(), "dl")
+        make_dir_all(dl_dir.clone())?
+        let py = find_pip_python(project.clone())?
+        let args: Vec<str> = Vec.new()
+        args.push("-m")
+        args.push("pip")
+        args.push("download")
+        args.push("--no-deps")
+        args.push("--only-binary")
+        args.push(":all:")
+        args.push("--disable-pip-version-check")
+        args.push("--dest")
+        args.push(dl_dir.clone())
+        match config_eco_str(project.config, "pypi", "platform") {
+            .Some(plat) => {
+                args.push("--platform")
+                args.push(plat)
+            }
+            .None => {}
+        }
+        args.push("${pkg}==${version}")
+        let empty_env: Vec<(str, str)> = Vec.new()
+        let _ = run_tool(py, args, project.root, empty_env.view_of(), 180_000u64, "upstream/fetch")?
+        let names = list_dir_names(dl_dir.clone())
+        let wheel = ""
+        for n in names {
+            if ends_with_str(n.clone(), ".whl") {
+                wheel = n.clone()
+                break
+            }
+        }
+        if wheel.len() == 0u64 {
+            fail graft_error("upstream/fetch", "pip downloaded no wheel (Graft patches the wheel; a package with only an sdist needs the fork mechanism)")
+        }
+        let zip_bytes = read_bytes_or_err(path_join(dl_dir, wheel.clone()))?
+        let out_dir = path_join(tmp.clone(), "package")
+        extract_zip_bytes(zip_bytes.view_of(), out_dir.clone())?
+        remove_tree_quiet(dest.clone())
+        make_dir_all(path_dirname(dest.clone()))?
+        try { std.sys.Fs.rename(out_dir.clone(), dest.clone())? } catch { _ => copy_tree(out_dir, dest.clone())? }
+        write_text_atomic("${dest}.wheel", "${wheel}\n")?
+        remove_tree_quiet(tmp.clone())
+        dest.clone()
+    } catch { e => {
+        remove_tree_quiet(tmp)
+        fail graft_error("upstream/fetch", "could not fetch ${pkg}==${version}: ${e.message}")
+    } }
+    res
+}
+
+pub fn pypi_versions(project: Project, pkg: str) -> PackageVersions needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let base_raw = match config_eco_str(project.config, "pypi", "index") {
+        .Some(u) => u,
+        .None => "https://pypi.org/pypi",
+    }
+    let base = base_raw
+    while ends_with_str(base.clone(), "/") { base = base[0u64..(base.len() - 1u64)].clone() }
+    let text = try { fetch_url_text("${base}/${pkg}/json")? } catch { e => {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${e.message}")
+    } }
+    let val = try { parse_json_value(text)? } catch { e => {
+        fail graft_error("upstream/versions", "could not read versions of ${pkg}: ${e.message}")
+    } }
+    let versions: Vec<str> = Vec.new()
+    match json_obj_get(val, "releases") {
+        .Some(std.json.Value.Object { keys, values }) => {
+            let i = 0u64
+            while i < keys.len() {
+                let v = keys[i].clone()
+                if graft.spec.pep440_valid(v.clone()) {
+                    match values[i] {
+                        std.json.Value.List { items } => {
+                            if items.len() > 0u64 {
+                                let all_yanked = true
+                                let j = 0u64
+                                while j < items.len() {
+                                    let y = match json_obj_get(items[j].clone(), "yanked") {
+                                        .Some(yv) => match json_as_bool(yv) { .Some(b) => b, .None => false },
+                                        .None => false,
+                                    }
+                                    if !y { all_yanked = false; break }
+                                    j += 1u64
+                                }
+                                if !all_yanked { versions.push(v) }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    let tags = channel_tags(versions.view_of(), "pypi")
+    PackageVersions { versions, dist_tags: tags }
+}
+
+pub fn find_pypi_siblings(project: Project, pkg: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    // Parse declared names from requirements.txt / pyproject.toml
+    let declared: Vec<str> = Vec.new()
+    let req_rel = match config_eco_str(project.config.clone(), "pypi", "requirements") {
+        .Some(r) => r,
+        .None => "requirements.txt",
+    }
+    let req_file = path_resolve_from(project.root.clone(), req_rel)
+    match read_text_opt(req_file) {
+        .Some(text) => {
+            for line in split_lines_vec(text) {
+                match extract_pypi_req_name(line.clone()) {
+                    .Some(n) => { if !vec_contains_str(declared.view_of(), n.clone()) { declared.push(n) } }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let root_norm = pypi_name(pkg.clone())
+    let query_names: Vec<str> = Vec.new()
+    for n in declared {
+        if n != root_norm { query_names.push(n.clone()) }
+    }
+    if query_names.len() == 0u64 { return Vec.new() }
+    let script = "import json,sys\nfrom importlib import metadata\nout={}\nfor name in sys.argv[1:]:\n try:\n  d=metadata.distribution(name)\n except metadata.PackageNotFoundError:\n  continue\n m=d.metadata\n out[name]={'version':d.version,'urls':m.get_all('Project-URL') or [],'home':m.get('Home-page')}\nprint(json.dumps(out))\n"
+    let args: Vec<str> = Vec.new()
+    args.push("-c")
+    args.push(script)
+    args.push(pkg.clone())
+    for n in sort_strs(query_names.clone()) { args.push(n.clone()) }
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = run_tool(python_for(project.clone()), args, project.root, empty_env.view_of(), 60_000u64, "pypi/installed")?
+    let infos = parse_json_value(trim_ws(r.stdout))?
+    let root_info = match json_obj_get(infos.clone(), pkg.clone()) { .Some(v) => v, .None => return Vec.new() }
+    let root_ver = match json_obj_get(root_info.clone(), "version") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => return Vec.new() }, .None => return Vec.new() }
+    let root_key = match pypi_repo_key_from_json(root_info) { .Some(k) => k, .None => return Vec.new() }
+    let out: Vec<str> = Vec.new()
+    for name in sort_strs(query_names) {
+        let info = match json_obj_get(infos.clone(), name.clone()) { .Some(v) => v, .None => continue }
+        let ver = match json_obj_get(info.clone(), "version") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => continue }, .None => continue }
+        if ver != root_ver { continue }
+        match pypi_repo_key_from_json(info) {
+            .Some(k) => { if k == root_key { out.push(name.clone()) } }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn extract_pypi_req_name(raw_line: str) -> Option<str> {
+    let line = strip_inline_comment(trim_ws(raw_line))
+    if line.len() == 0u64 || starts_with_str(line.clone(), "#") || starts_with_str(line.clone(), "-") { return .None }
+    if ends_with_str(line.clone(), ".whl") {
+        let base = path_basename(line)
+        let segs = split_by_byte(base, '-')
+        if segs.len() > 0u64 && segs[0u64].len() > 0u64 {
+            return .Some(pypi_name(segs[0u64].clone()))
+        }
+        return .None
+    }
+    let i = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { break }
+        i += 1u64
+    }
+    if i == 0u64 { return .None }
+    .Some(pypi_name(line[0u64..i].clone()))
+}
+
+priv fn pypi_repo_key_from_json(info: std.json.Value) -> Option<str> {
+    let urls = match json_obj_get(info.clone(), "urls") {
+        .Some(v) => match json_as_str_vec(v) { .Some(xs) => xs, .None => Vec.new() },
+        .None => Vec.new(),
+    }
+    let repo_labels = ["repository", "source", "source code", "code", "github", "gitlab", "git", "scm"]
+    for u in urls {
+        match index_of_str(u.clone(), ",", 0u64) {
+            .Some(c) => {
+                let lbl = to_lower_ascii(trim_ws(u[0u64..c].clone()))
+                let val = trim_ws(u[(c + 1u64)..u.len()].clone())
+                if vec_contains_str(repo_labels, lbl) && val.len() > 0u64 {
+                    return repository_key(.Some(val))
+                }
+            }
+            .None => {}
+        }
+    }
+    match json_obj_get(info, "home") {
+        .Some(v) => match json_as_str(v) {
+            .Some(h) => {
+                let t = trim_ws(h)
+                if t.len() > 0u64 && to_lower_ascii(t.clone()) != "unknown" {
+                    return repository_key(.Some(t))
+                }
+                .None
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}

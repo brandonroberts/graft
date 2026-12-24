@@ -171,12 +171,12 @@ test('ms parses fortnight and fn units with whitespace trimming', () => {
 `,
     );
 
-    execFileSync(process.execPath, [CLI_BIN, 'apply', 'ms-fortnight', '--root', root], {
+    execFileSync(CLI_BIN, ['apply', 'ms-fortnight', '--root', root], {
       cwd: root,
       encoding: 'utf8',
       stdio: 'pipe',
     });
-    execFileSync(process.execPath, [CLI_BIN, 'check', 'ms-fortnight', '--root', root], {
+    execFileSync(CLI_BIN, ['check', 'ms-fortnight', '--root', root], {
       cwd: root,
       encoding: 'utf8',
       stdio: 'pipe',

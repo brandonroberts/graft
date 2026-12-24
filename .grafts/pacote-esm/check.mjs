@@ -26,11 +26,11 @@ if (mode === 'esm') {
     assert.equal(ns[key], cjs[key], `named ${key} !== require('pacote').${key}`);
   }
 }
-const local = path.join(repoRoot, 'packages/spec');
+const local = path.join(repoRoot, 'packages/action');
 // Directory specs need an Arborist constructor (pacote's own requirement), so extract/tarball
 // use a local tarball built with pacote's own `tar` dependency.
 const work = mkdtempSync(path.join(os.tmpdir(), 'pacote-check-'));
-const tgz = path.join(work, 'spec.tgz');
+const tgz = path.join(work, 'action.tgz');
 createRequire(path.join(dir, 'package.json'))('tar').c({ gzip: true, file: tgz, cwd: local, prefix: 'package', sync: true }, ['package.json']);
 process.on('exit', () => rmSync(work, { recursive: true, force: true }));
 
@@ -41,7 +41,7 @@ await run('pacote-esm', [
     assert.equal(typeof pacote.tarball.file, 'function');
   }],
   ['deep requires keep working', () => assert.equal(typeof require('pacote/lib/fetcher.js').get, 'function')],
-  ['manifest(file:) works', async () => assert.equal((await pacote.manifest(`file:${local}`)).name, '@graftsync/spec')],
+  ['manifest(file:) works', async () => assert.equal((await pacote.manifest(`file:${local}`)).name, '@graftsync/action')],
   ['extract(file:.tgz) writes the package', async () => {
     const dest = path.join(work, 'out');
     const result = await pacote.extract(`file:${tgz}`, dest);
@@ -55,7 +55,7 @@ await run('pacote-esm', [
   }],
   ['the pacote CLI still runs as a program', () => {
     const out = execFileSync(process.execPath, [path.join(dir, 'bin/index.js'), 'manifest', `file:${local}`], { encoding: 'utf8' });
-    assert.match(out, /@graftsync\/spec/);
+    assert.match(out, /@graftsync\/action/);
   }],
   ['nothing from pacote loaded as CommonJS', () => `${assertNoCommonJS(formats, dir)} modules, all ESM`],
 ]);

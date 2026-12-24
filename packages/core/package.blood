@@ -1,0 +1,20 @@
+Package {
+    name: "graft_core"
+    version: "0.4.0"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "graft_spec", source: .Path { path: "../spec" } }
+        Dep { name: "graft_patchfile", source: .Path { path: "../patchfile" } }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

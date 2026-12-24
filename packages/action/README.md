@@ -65,7 +65,7 @@ jobs:
           tags: latest         # only stable releases (see below)
 ```
 
-Use **`@latest`** to follow the distribution branch, or **pin to a UTC timestamp tag** (e.g. `@20261203T204500Z`, or that tag's commit SHA). The `latest` branch and timestamp tags ship the matching zero-dependency bundled CLI (`dist/bin.js`) alongside the action, so when `graft-command` is omitted the action runs that bundled CLI automatically — no project dependency on `@graftsync/cli` required. On `@main` (or when `dist/bin.js` isn't present), omitted `graft-command` falls back to `npx --no-install graft`.
+Use **`@latest`** to follow the distribution branch, or **pin to a UTC timestamp tag** (e.g. `@20261203T204500Z`, or that tag's commit SHA). The `latest` branch and timestamp tags ship the compiled native Blood CLI (`dist/graft`) alongside the zero-dependency `dist/bin.js` launcher and action, so when `graft-command` is omitted the action runs `dist/graft` (falling back to `dist/bin.js`) automatically — no project dependency on `@graftsync/cli` required. On `@main` (or when neither binary is present), omitted `graft-command` falls back to `npx --no-install graft`.
 
 **Bun projects** (Bun ≥ 1.4) can run the CLI under Bun by setting `graft-command` (GitHub-hosted runners already include `node` and `npm`, which the action harness and registry fetches still use):
 

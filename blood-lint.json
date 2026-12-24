@@ -1,0 +1,3 @@
+{
+  "allow": ["clone_in_loop", "silent_catch", "empty_catch_swallow", "needless_clone", "swappable_str_params"]
+}

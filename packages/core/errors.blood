@@ -1,0 +1,16 @@
+namespace graft.core;
+
+/// Base error for tooling/config/operational failures (maps to CLI exit code 2).
+@derive(Eq, Show)
+pub struct GraftError {
+    pub code: str
+    pub message: str
+}
+
+pub fn graft_error(code: str, message: str) -> GraftError {
+    GraftError { code: code.clone(), message: message.clone() }
+}
+
+pub fn core_version() -> str {
+    "0.4.0"
+}

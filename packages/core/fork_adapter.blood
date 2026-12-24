@@ -1,0 +1,1774 @@
+// The fork mechanism: a graft whose modification lives as commits on a fork of the upstream
+// source repository, on top of an upstream release tag (package mode) or any upstream commit
+// (repo mode, `fork.install: none`).
+namespace graft.core;
+
+pub const FORK_WORKTREE: str = "@worktree";
+pub const FORK_VERIFIED: str = "@verified";
+
+@derive(Eq, Show)
+pub struct ForkVariant {
+    pub ref_name: str
+    pub base: str
+}
+
+@derive(Eq, Show)
+pub struct BinaryChange {
+    pub file: str
+    pub base_oid: Option<str>
+    pub ref_oid: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ModeChange {
+    pub file: str
+    pub executable: bool
+}
+
+@derive(Eq, Show)
+pub struct ForkChange {
+    pub variant: ForkVariant
+    pub patches: Vec<graft.patchfile.FilePatch>
+    pub binaries: Vec<BinaryChange>
+    pub modes: Vec<ModeChange>
+    pub ref_rev: str
+    pub base_tag: str
+}
+
+@derive(Eq, Show)
+priv struct GraftFileEntry {
+    rel: str
+    abs: str
+    executable: bool
+}
+
+@derive(Eq, Show)
+priv struct MaterializedTree {
+    root: str
+    pkg_dir: str
+    files: Vec<str>
+    target_rev: str
+    tmp_dir: str
+    repo_dir: str
+}
+
+// --- Git helpers for fork ------------------------------------------------------------------------
+
+priv fn fork_git(
+    cwd: str,
+    args: Vec<str>,
+    allow_fail: bool,
+    extra_env: [(str, str)],
+) -> CommandResult needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("GIT_TERMINAL_PROMPT", "0"))
+    for pair in extra_env {
+        env.push((pair.0.clone(), pair.1.clone()))
+    }
+    let r = exec_file("git", args.clone(), cwd, env.view_of(), 600_000u64, false)
+    if !r.passed && !allow_fail {
+        let detail = if r.stderr.len() > 0u64 { r.stderr.clone() } else { r.stdout.clone() }
+        let msg = last_nonempty_lines(detail, 3u64)
+        fail graft_error("fork/git", "git ${join_strs(args.view_of(), " ")} failed: ${msg}")
+    }
+    r
+}
+
+priv fn fork_is_url(url: str) -> bool {
+    match index_of_str(url.clone(), "://", 0u64) {
+        .Some(pos) => {
+            if pos > 0u64 {
+                let first = url.byte(0u64)
+                if (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') {
+                    return true
+                }
+            }
+        }
+        .None => {}
+    }
+    // scp-like: user@host:path
+    match index_of_str(url.clone(), "@", 0u64) {
+        .Some(at_pos) => {
+            if at_pos > 0u64 {
+                let before_at = url[0u64..at_pos].clone()
+                if !contains_str(before_at.clone(), "/") && !contains_str(before_at, " ") {
+                    match index_of_str(url.clone(), ":", at_pos + 1u64) {
+                        .Some(colon_pos) => {
+                            let host = url[(at_pos + 1u64)..colon_pos].clone()
+                            if host.len() > 0u64 && !contains_str(host.clone(), "/") && !contains_str(host, " ") {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn fork_remote_url(project: Project, url: str) -> str needs { std.sys.Fs } {
+    if fork_is_url(url.clone()) { return url.clone() }
+    path_resolve_from(project.root.clone(), url)
+}
+
+priv fn file_url_to_local_path(url: str) -> str {
+    if !starts_with_str(url.clone(), "file://") { return url.clone() }
+    let rest = url[7u64..url.len()].clone()
+    if starts_with_str(rest.clone(), "localhost/") {
+        return rest[9u64..rest.len()].clone()
+    }
+    rest
+}
+
+pub fn refuse_partial_clone(name: str, url: str, err_code: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let local = file_url_to_local_path(url)
+    if !path_is_abs(local.clone()) || !file_exists(local.clone()) { return }
+    let a1: Vec<str> = Vec.new()
+    a1.push("config"); a1.push("--get"); a1.push("extensions.partialClone")
+    let ext = trim_str(fork_git(local.clone(), a1, true, [])?.stdout)
+    let promisor = ext
+    if promisor.len() == 0u64 {
+        let a2: Vec<str> = Vec.new()
+        a2.push("config"); a2.push("--bool"); a2.push("--get-regexp"); a2.push("^remote\\..*\\.promisor$$")
+        let r2 = fork_git(local.clone(), a2, true, [])?
+        for line in split_lines_vec(r2.stdout) {
+            let t = trim_str(line)
+            if t.len() == 0u64 { continue }
+            match index_of_str(t.clone(), " ", 0u64) {
+                .Some(sp) => {
+                    let k = t[0u64..sp].clone()
+                    let v = trim_str(t[(sp + 1u64)..t.len()].clone())
+                    if v == "true" && starts_with_str(k.clone(), "remote.") && ends_with_str(k.clone(), ".promisor") {
+                        promisor = k[7u64..(k.len() - 9u64)].clone()
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if promisor.len() == 0u64 { return }
+    let a3: Vec<str> = Vec.new()
+    a3.push("config"); a3.push("--get"); a3.push("remote.${promisor}.partialCloneFilter")
+    let filter = trim_str(fork_git(local.clone(), a3, true, [])?.stdout)
+    let filter_note = if filter.len() > 0u64 { " (--filter=${filter})" } else { "" }
+    let extra_hint = if err_code == "fork/partial-clone" { ": with actions/checkout, drop `filter`" } else { "" }
+    fail graft_error(
+        err_code,
+        "the ${name} repository ${local} is a partial clone${filter_note}, so it is missing objects the cache clone needs, and git can't fetch them from it. Use a full clone (a shallow one is fine)${extra_hint}",
+    )
+}
+
+priv fn fork_ensure_repo(dir: str, fork_url: str, upstream_url: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if !file_exists(path_join(dir.clone(), ".git")) {
+        make_dir_all(dir.clone())?
+        let init_args: Vec<str> = Vec.new()
+        init_args.push("init"); init_args.push("--quiet")
+        let _ = fork_git(dir.clone(), init_args, false, [])?
+    }
+    let remotes: Vec<(str, str)> = Vec.new()
+    remotes.push(("fork", fork_url.clone()))
+    remotes.push(("upstream", upstream_url.clone()))
+    for pair in remotes {
+        refuse_partial_clone(pair.0.clone(), pair.1.clone(), "fork/partial-clone")?
+        let get_args: Vec<str> = Vec.new()
+        get_args.push("remote"); get_args.push("get-url"); get_args.push(pair.0.clone())
+        let has = fork_git(dir.clone(), get_args, true, [])?
+        if !has.passed {
+            let add_args: Vec<str> = Vec.new()
+            add_args.push("remote"); add_args.push("add"); add_args.push(pair.0.clone()); add_args.push(pair.1.clone())
+            let _ = fork_git(dir.clone(), add_args, false, [])?
+        } else if trim_str(has.stdout) != pair.1 {
+            let set_args: Vec<str> = Vec.new()
+            set_args.push("remote"); set_args.push("set-url"); set_args.push(pair.0.clone()); set_args.push(pair.1.clone())
+            let _ = fork_git(dir.clone(), set_args, false, [])?
+        }
+    }
+    let fu: Vec<str> = Vec.new()
+    fu.push("fetch"); fu.push("--quiet"); fu.push("--tags"); fu.push("--force"); fu.push("upstream")
+    let _ = fork_git(dir.clone(), fu, false, [])?
+    let ff: Vec<str> = Vec.new()
+    ff.push("fetch"); ff.push("--quiet"); ff.push("--force"); ff.push("fork")
+    ff.push("+refs/heads/*:refs/remotes/fork/*")
+    ff.push("+refs/tags/*:refs/fork-tags/*")
+    let _ = fork_git(dir, ff, false, [])?
+}
+
+priv fn fork_resolve_fork_ref(dir: str, ref_name: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let cands: Vec<str> = Vec.new()
+    cands.push("refs/remotes/fork/${ref_name}")
+    cands.push("refs/fork-tags/${ref_name}")
+    cands.push(ref_name.clone())
+    for c in cands {
+        let args: Vec<str> = Vec.new()
+        args.push("rev-parse"); args.push("--verify"); args.push("--quiet"); args.push("${c}^{commit}")
+        let r = fork_git(dir.clone(), args, true, [])?
+        let out = trim_str(r.stdout)
+        if r.passed && out.len() > 0u64 { return .Some(out) }
+    }
+    .None
+}
+
+priv fn fork_resolve_upstream_ref(dir: str, ref_name: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let cands: Vec<str> = Vec.new()
+    cands.push("refs/tags/${ref_name}")
+    cands.push("refs/remotes/upstream/${ref_name}")
+    cands.push(ref_name.clone())
+    for c in cands {
+        let args: Vec<str> = Vec.new()
+        args.push("rev-parse"); args.push("--verify"); args.push("--quiet"); args.push("${c}^{commit}")
+        let r = fork_git(dir.clone(), args, true, [])?
+        let out = trim_str(r.stdout)
+        if r.passed && out.len() > 0u64 { return .Some(out) }
+    }
+    .None
+}
+
+priv fn fork_resolve_tag(dir: str, tag: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("rev-parse"); args.push("--verify"); args.push("--quiet"); args.push("refs/tags/${tag}^{commit}")
+    let r = fork_git(dir, args, true, [])?
+    let out = trim_str(r.stdout)
+    if r.passed && out.len() > 0u64 { .Some(out) } else { .None }
+}
+
+priv fn fork_show_file(dir: str, rev: str, file: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("show"); args.push("${rev}:${file}")
+    let r = fork_git(dir, args, true, [])?
+    if r.passed { .Some(r.stdout) } else { .None }
+}
+
+priv fn fork_blob_id(dir: str, rev: str, file: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("rev-parse"); args.push("--verify"); args.push("--quiet"); args.push("${rev}:${file}")
+    let r = fork_git(dir, args, true, [])?
+    let out = trim_str(r.stdout)
+    if r.passed && out.len() > 0u64 { .Some(out) } else { .None }
+}
+
+/// Lossless raw bytes of `rev:file` from a git repo via temp file redirection.
+pub fn git_read_blob_bytes(dir: str, rev: str, file: str, allow_fail: bool, err_code: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let tmp = make_temp_dir("graft-blob-")?
+    let out_file = path_join(tmp.clone(), "blob.bin")
+    let spec = "${rev}:${file}"
+    let cmd = "git show ${shell_quote_always(spec.clone())} > ${shell_quote_always(out_file.clone())}"
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("GIT_TERMINAL_PROMPT", "0"))
+    let r = run_shell(cmd, dir, env.view_of(), 120_000u64, 0u64)
+    if !r.passed {
+        remove_tree_quiet(tmp)
+        if allow_fail { return .None }
+        fail graft_error(err_code, "git show ${spec} failed: ${last_nonempty_lines(r.output, 3u64)}")
+    }
+    let data = read_bytes_opt(out_file)
+    remove_tree_quiet(tmp)
+    data
+}
+
+priv fn split_nul_str(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+priv fn fork_diff(dir: str, from: str, to: str, sub: Option<str>) -> str needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("diff")
+    match sub {
+        .Some(sd) => { if sd.len() > 0u64 { args.push("--relative=${sd}") } }
+        .None => {}
+    }
+    args.push("--no-color"); args.push("--no-ext-diff"); args.push("--no-renames"); args.push("--full-index")
+    args.push(from.clone()); args.push(to.clone()); args.push("--"); args.push("."); args.push(":(top,exclude).grafts")
+    fork_git(dir, args, false, [])?.stdout
+}
+
+priv fn fork_binary_changes(dir: str, from: str, to: str, sub: Option<str>) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("diff")
+    match sub {
+        .Some(sd) => { if sd.len() > 0u64 { args.push("--relative=${sd}") } }
+        .None => {}
+    }
+    args.push("--numstat"); args.push("--no-renames"); args.push("-z")
+    args.push(from.clone()); args.push(to.clone()); args.push("--"); args.push("."); args.push(":(top,exclude).grafts")
+    let out = fork_git(dir, args, false, [])?.stdout
+    let res: Vec<str> = Vec.new()
+    for entry in split_nul_str(out) {
+        if starts_with_str(entry.clone(), "-\t-\t") && entry.len() > 4u64 {
+            res.push(entry[4u64..entry.len()].clone())
+        }
+    }
+    res
+}
+
+priv fn fork_mode_changes(dir: str, from: str, to: str, sub: Option<str>) -> Vec<ModeChange> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let args: Vec<str> = Vec.new()
+    args.push("diff")
+    match sub {
+        .Some(sd) => { if sd.len() > 0u64 { args.push("--relative=${sd}") } }
+        .None => {}
+    }
+    args.push("--raw"); args.push("--no-renames"); args.push("-z")
+    args.push(from.clone()); args.push(to.clone()); args.push("--"); args.push("."); args.push(":(top,exclude).grafts")
+    let parts = split_nul_str(fork_git(dir, args, false, [])?.stdout)
+    let out: Vec<ModeChange> = Vec.new()
+    let i = 0u64
+    while i + 1u64 < parts.len() {
+        let meta = parts[i].clone()
+        let file = parts[i + 1u64].clone()
+        i += 2u64
+        if meta.len() == 0u64 || file.len() == 0u64 { continue }
+        let trimmed = if starts_with_str(meta.clone(), ":") { meta[1u64..meta.len()].clone() } else { meta }
+        let cols = split_str(trimmed, " ")
+        if cols.len() < 5u64 { continue }
+        let old_mode = cols[0u64].clone()
+        let new_mode = cols[1u64].clone()
+        let status = cols[4u64].clone()
+        if status == "D" || (new_mode != "100644" && new_mode != "100755") { continue }
+        if new_mode != old_mode && (status != "A" || new_mode == "100755") {
+            out.push(ModeChange { file, executable: new_mode == "100755" })
+        }
+    }
+    out
+}
+
+priv fn fork_checkout(dir: str, rev: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let tmp = make_temp_dir("graft-fork-")?
+    let wt = path_join(tmp.clone(), "src")
+    let args: Vec<str> = Vec.new()
+    args.push("worktree"); args.push("add"); args.push("--quiet"); args.push("--detach"); args.push("--force")
+    args.push(wt.clone()); args.push(rev.clone())
+    let _ = try { fork_git(dir, args, false, [])? } catch { e => {
+        remove_tree_quiet(tmp)
+        fail e
+    } }
+    (wt, tmp)
+}
+
+pub fn fork_dispose_checkout(repo_dir_path: str, wt: str, tmp_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let a1: Vec<str> = Vec.new()
+    a1.push("worktree"); a1.push("remove"); a1.push("--force"); a1.push(wt.clone())
+    let _ = try { fork_git(repo_dir_path.clone(), a1, true, [])? } catch { _ => CommandResult { passed: false, exit_code: .None, stdout: "", stderr: "", output: "", duration_ms: 0u64, timed_out: false } }
+    remove_tree_quiet(tmp_dir)
+    let a2: Vec<str> = Vec.new()
+    a2.push("worktree"); a2.push("prune")
+    let _ = try { fork_git(repo_dir_path, a2, true, [])? } catch { _ => CommandResult { passed: false, exit_code: .None, stdout: "", stderr: "", output: "", duration_ms: 0u64, timed_out: false } }
+}
+
+priv fn fork_commit_to(wt: str, branch: str, message: str) -> str needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let a1: Vec<str> = Vec.new()
+    a1.push("add"); a1.push("-A")
+    let _ = fork_git(wt.clone(), a1, false, [])?
+    let a2: Vec<str> = Vec.new()
+    a2.push("-c"); a2.push("user.name=graft")
+    a2.push("-c"); a2.push("user.email=graft@localhost")
+    a2.push("-c"); a2.push("commit.gpgsign=false")
+    a2.push("commit"); a2.push("--quiet"); a2.push("--no-verify"); a2.push("--allow-empty")
+    a2.push("-m"); a2.push(message.clone())
+    let _ = fork_git(wt.clone(), a2, false, [])?
+    let a3: Vec<str> = Vec.new()
+    a3.push("rev-parse"); a3.push("HEAD")
+    let sha = trim_str(fork_git(wt.clone(), a3, false, [])?.stdout)
+    let a4: Vec<str> = Vec.new()
+    a4.push("branch"); a4.push("--force"); a4.push(branch.clone()); a4.push(sha.clone())
+    let _ = fork_git(wt, a4, false, [])?
+    sha
+}
+
+priv fn is_hex_str_len(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() < min_len || s.len() > max_len { return false }
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fork_merge_to_branch(
+    dir: str,
+    base: str,
+    ours: str,
+    theirs: str,
+    branch: str,
+    message: str,
+) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let a1: Vec<str> = Vec.new()
+    a1.push("merge-tree"); a1.push("--write-tree"); a1.push("--name-only"); a1.push("--no-messages")
+    a1.push("--merge-base=${base}"); a1.push(ours.clone()); a1.push(theirs.clone())
+    let r = fork_git(dir.clone(), a1, true, [])?
+    if !r.passed && contains_str(to_lower_ascii(r.stderr.clone()), "unknown option") && contains_str(to_lower_ascii(r.stderr.clone()), "merge-base") {
+        let ab: Vec<str> = Vec.new()
+        ab.push("rev-parse"); ab.push("${base}^{commit}")
+        let base_commit = trim_str(fork_git(dir.clone(), ab, false, [])?.stdout)
+        let ao: Vec<str> = Vec.new()
+        ao.push("-c"); ao.push("user.name=graft"); ao.push("-c"); ao.push("user.email=graft@localhost")
+        ao.push("commit-tree"); ao.push("${ours}^{tree}"); ao.push("-p"); ao.push(base_commit.clone()); ao.push("-m"); ao.push("ours")
+        let fake_ours = trim_str(fork_git(dir.clone(), ao, false, [])?.stdout)
+        let at: Vec<str> = Vec.new()
+        at.push("-c"); at.push("user.name=graft"); at.push("-c"); at.push("user.email=graft@localhost")
+        at.push("commit-tree"); at.push("${theirs}^{tree}"); at.push("-p"); at.push(base_commit); at.push("-m"); at.push("theirs")
+        let fake_theirs = trim_str(fork_git(dir.clone(), at, false, [])?.stdout)
+        let am: Vec<str> = Vec.new()
+        am.push("merge-tree"); am.push("--write-tree"); am.push("--name-only"); am.push("--no-messages")
+        am.push(fake_ours); am.push(fake_theirs)
+        r = fork_git(dir.clone(), am, true, [])?
+    }
+    let lines = split_lines_vec(r.stdout.clone())
+    let tree = if lines.len() > 0u64 { trim_str(lines[0u64].clone()) } else { "" }
+    if !is_hex_str_len(tree.clone(), 40u64, 64u64) {
+        let detail = if trim_str(r.stderr.clone()).len() > 0u64 { trim_str(r.stderr) } else { trim_str(r.stdout) }
+        fail graft_error("fork/git", "git merge-tree failed: ${detail}")
+    }
+    let conflicted: Vec<str> = Vec.new()
+    if !r.passed {
+        let i = 1u64
+        while i < lines.len() {
+            let f = trim_str(lines[i].clone())
+            if f.len() > 0u64 && !vec_contains_str(conflicted.view_of(), f.clone()) {
+                conflicted.push(f)
+            }
+            i += 1u64
+        }
+    }
+    let full = if conflicted.len() > 0u64 {
+        let bullets: Vec<str> = Vec.new()
+        for f in conflicted { bullets.push("- ${f}") }
+        "${message}\n\nConflicts (git markers left in place):\n${join_strs(bullets.view_of(), "\n")}\n"
+    } else {
+        message.clone()
+    }
+    let ac: Vec<str> = Vec.new()
+    ac.push("-c"); ac.push("user.name=graft"); ac.push("-c"); ac.push("user.email=graft@localhost")
+    ac.push("commit-tree"); ac.push(tree); ac.push("-p"); ac.push(ours.clone()); ac.push("-m"); ac.push(full)
+    let commit = trim_str(fork_git(dir.clone(), ac, false, [])?.stdout)
+    let au: Vec<str> = Vec.new()
+    au.push("update-ref"); au.push("refs/heads/${branch}"); au.push(commit)
+    let _ = fork_git(dir, au, false, [])?
+    conflicted
+}
+
+priv fn fork_replace_subtree(
+    dir: str,
+    branch: str,
+    prefix: str,
+    files: [GraftFileEntry],
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let tmp = make_temp_dir("graft-index-")?
+    let index = path_join(tmp.clone(), "index")
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("GIT_INDEX_FILE", index))
+    let res = try {
+        let a1: Vec<str> = Vec.new()
+        a1.push("read-tree"); a1.push("refs/heads/${branch}")
+        let _ = fork_git(dir.clone(), a1, false, env.view_of())?
+        let a2: Vec<str> = Vec.new()
+        a2.push("rm"); a2.push("-r"); a2.push("--cached"); a2.push("--quiet"); a2.push("--ignore-unmatch"); a2.push("--"); a2.push(prefix.clone())
+        let _ = fork_git(dir.clone(), a2, false, env.view_of())?
+        for f in files {
+            let ah: Vec<str> = Vec.new()
+            ah.push("hash-object"); ah.push("-w"); ah.push("--"); ah.push(f.abs.clone())
+            let oid = trim_str(fork_git(dir.clone(), ah, false, [])?.stdout)
+            let mode = if f.executable { "100755" } else { "100644" }
+            let au: Vec<str> = Vec.new()
+            au.push("update-index"); au.push("--add"); au.push("--cacheinfo"); au.push("${mode},${oid},${prefix}/${f.rel}")
+            let _ = fork_git(dir.clone(), au, false, env.view_of())?
+        }
+        let aw: Vec<str> = Vec.new()
+        aw.push("write-tree")
+        let tree = trim_str(fork_git(dir.clone(), aw, false, env.view_of())?.stdout)
+        let ap: Vec<str> = Vec.new()
+        ap.push("rev-parse"); ap.push("refs/heads/${branch}^")
+        let parent = trim_str(fork_git(dir.clone(), ap, false, [])?.stdout)
+        let al: Vec<str> = Vec.new()
+        al.push("log"); al.push("-1"); al.push("--format=%B"); al.push("refs/heads/${branch}")
+        let msg = trim_end_str(fork_git(dir.clone(), al, false, [])?.stdout)
+        let ac: Vec<str> = Vec.new()
+        ac.push("-c"); ac.push("user.name=graft"); ac.push("-c"); ac.push("user.email=graft@localhost")
+        ac.push("commit-tree"); ac.push(tree); ac.push("-p"); ac.push(parent); ac.push("-m"); ac.push(msg)
+        let commit = trim_str(fork_git(dir.clone(), ac, false, [])?.stdout)
+        let ur: Vec<str> = Vec.new()
+        ur.push("update-ref"); ur.push("refs/heads/${branch}"); ur.push(commit)
+        let _ = fork_git(dir, ur, false, [])?
+        true
+    } catch { e => {
+        remove_tree_quiet(tmp)
+        fail e
+    } }
+    let _ = res
+    remove_tree_quiet(tmp)
+}
+
+pub fn git_upstream_tags(dir: str, pattern: str, ecosystem: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let parts = split_str(pattern.clone(), "{version}")
+    let prefix = if parts.len() > 0u64 { parts[0u64].clone() } else { "" }
+    let suffix = if parts.len() > 1u64 { parts[1u64].clone() } else { "" }
+    let args: Vec<str> = Vec.new()
+    args.push("for-each-ref"); args.push("--format=%(refname:strip=2)"); args.push("refs/tags")
+    let out = fork_git(dir, args, false, [])?.stdout
+    let versions: Vec<str> = Vec.new()
+    for tag in split_lines_vec(out) {
+        let t = trim_str(tag)
+        if t.len() > prefix.len() + suffix.len() && starts_with_str(t.clone(), prefix.clone()) && ends_with_str(t.clone(), suffix.clone()) {
+            let v = t[prefix.len()..(t.len() - suffix.len())].clone()
+            if graft.spec.scheme_valid(ecosystem.clone(), v.clone()) {
+                versions.push(v)
+            }
+        }
+    }
+    // Insertion sort ascending by ecosystem version comparator
+    let i = 1u64
+    while i < versions.len() {
+        let key = versions[i].clone()
+        let j = i
+        while j > 0u64 && graft.spec.scheme_compare(ecosystem.clone(), versions[j - 1u64].clone(), key.clone()) == Ordering.Greater {
+            versions[j] = versions[j - 1u64].clone()
+            j -= 1u64
+        }
+        versions[j] = key
+        i += 1u64
+    }
+    versions
+}
+
+// --- Fork adapter logic --------------------------------------------------------------------------
+
+priv fn fork_config(g: Graft) -> graft.spec.ForkConfig fails { GraftError } {
+    let cfg = match g.frontmatter.fork {
+        .Some(c) => c.clone(),
+        .None => fail graft_error("fork/config", "graft \"${g.id}\": mechanism \"fork\" needs a `fork:` block ({ repo, upstream, tag })"),
+    }
+    let eco = graft_ecosystem(g.clone())
+    if cfg.install != "none" && eco != "npm" {
+        fail graft_error(
+            "fork/ecosystem",
+            "graft \"${g.id}\": the fork mechanism installs packages for npm only (rootstock.ecosystem is \"${eco}\"); use the patch mechanism, or `fork.install: none` (repo mode)",
+        )
+    }
+    cfg
+}
+
+priv fn fork_tag_for(cfg: graft.spec.ForkConfig, version: str) -> str {
+    replace_all_str(cfg.tag, "{version}", version)
+}
+
+/// Extract commit SHA from semver build metadata (e.g. `22.3.0-next.3+57905ca4e6`).
+pub fn version_commit_sha(version: str) -> Option<str> {
+    match index_of_str(version.clone(), "+", 0u64) {
+        .Some(pos) => {
+            let build = version[(pos + 1u64)..version.len()].clone()
+            if is_hex_str_len(build.clone(), 7u64, 40u64) { .Some(build) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+priv fn fork_target_label(cfg: graft.spec.ForkConfig, version: str) -> str {
+    match version_commit_sha(version.clone()) {
+        .Some(sha) => "commit ${sha}",
+        .None => fork_tag_for(cfg, version),
+    }
+}
+
+priv fn fork_in_pkg(cfg: graft.spec.ForkConfig, file: str) -> str {
+    match cfg.dir {
+        .Some(d) => {
+            let clean = trim_trailing_slashes(d)
+            if clean.len() > 0u64 { "${clean}/${file}" } else { file.clone() }
+        }
+        .None => file.clone(),
+    }
+}
+
+priv fn fork_repo_dir(project: Project, g: Graft) -> str {
+    path_join(path_join(project.cache_dir.clone(), "fork"), g.id.clone())
+}
+
+priv fn fork_is_standalone(g: Graft) -> bool {
+    match g.frontmatter.fork {
+        .Some(c) => c.install == "none",
+        .None => false,
+    }
+}
+
+priv fn fork_result_branch(g: Graft, version: str) -> str {
+    "graft/${g.id}/${version}"
+}
+
+priv fn fork_adopt_hint(cache: str, branch: str, upstream: str, merging: bool) -> str {
+    let short_up = if upstream.len() > 12u64 { upstream[0u64..12u64].clone() } else { upstream.clone() }
+    if merging {
+        "this checkout is already merging upstream ${short_up}, so take the result's tree into that merge: `git fetch ${cache} ${branch} && git read-tree -u --reset FETCH_HEAD`, then commit"
+    } else {
+        "adopt it as a merge of upstream: `git fetch ${cache} ${branch} && git merge --no-ff --no-commit -s ours --allow-unrelated-histories ${upstream} && git read-tree -u --reset FETCH_HEAD`, then commit"
+    }
+}
+
+priv fn fork_lives_in_fork(project: Project, g: Graft) -> bool needs { std.sys.Fs } fails { GraftError } {
+    let cfg = fork_config(g)?
+    let url = fork_remote_url(project.clone(), cfg.repo)
+    if !path_is_abs(url.clone()) { return false }
+    realpath_or(url) == realpath_or(project.root)
+}
+
+priv fn fork_merging_upstream(project: Project, g: Graft, upstream: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if !fork_lives_in_fork(project.clone(), g)? { return false }
+    let args: Vec<str> = Vec.new()
+    args.push("rev-parse"); args.push("-q"); args.push("--verify"); args.push("MERGE_HEAD")
+    let r = fork_git(project.root, args, true, [])?
+    r.passed && trim_str(r.stdout) == upstream
+}
+
+priv fn is_file_executable(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return false }
+    (st.mode & 73u16) != 0u16
+}
+
+priv fn collect_graft_files(grafts_dir: str) -> Vec<GraftFileEntry> needs { std.sys.Fs } {
+    let skip: Vec<str> = Vec.new()
+    skip.push(".cache"); skip.push(".report"); skip.push(".vendor")
+    let rels = walk_files_rel(grafts_dir.clone(), skip.view_of(), false)
+    let out: Vec<GraftFileEntry> = Vec.new()
+    for rel in rels {
+        let abs = path_join(grafts_dir.clone(), rel.clone())
+        let exe = is_file_executable(abs.clone())
+        out.push(GraftFileEntry { rel: rel.clone(), abs, executable: exe })
+    }
+    out
+}
+
+priv fn fork_snapshot_worktree(project: Project, g: Graft, dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    if !fork_lives_in_fork(project.clone(), g.clone())? {
+        fail graft_error("variant/invalid", "graft \"${g.id}\": \"${FORK_WORKTREE}\" needs the graft to live in the fork (fork.repo: \".\")")
+    }
+    let root = project.root.clone()
+    let tmp = make_temp_dir("graft-snapshot-")?
+    let index = path_join(tmp.clone(), "index")
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("GIT_INDEX_FILE", index))
+    let commit = try {
+        let ah: Vec<str> = Vec.new()
+        ah.push("rev-parse"); ah.push("--verify"); ah.push("--quiet"); ah.push("HEAD")
+        let head = trim_str(fork_git(root.clone(), ah, true, [])?.stdout)
+        if head.len() > 0u64 {
+            let ar: Vec<str> = Vec.new()
+            ar.push("read-tree"); ar.push(head.clone())
+            let _ = fork_git(root.clone(), ar, false, env.view_of())?
+        }
+        let aa: Vec<str> = Vec.new()
+        aa.push("add"); aa.push("-A"); aa.push("--"); aa.push("."); aa.push(":(top,exclude).grafts")
+        let _ = fork_git(root.clone(), aa, false, env.view_of())?
+        let aw: Vec<str> = Vec.new()
+        aw.push("write-tree")
+        let tree = trim_str(fork_git(root.clone(), aw, false, env.view_of())?.stdout)
+        let ac: Vec<str> = Vec.new()
+        ac.push("-c"); ac.push("user.name=graft"); ac.push("-c"); ac.push("user.email=graft@localhost")
+        ac.push("commit-tree"); ac.push(tree)
+        if head.len() > 0u64 { ac.push("-p"); ac.push(head) }
+        ac.push("-m"); ac.push("graft: working tree snapshot")
+        let c = trim_str(fork_git(root.clone(), ac, false, [])?.stdout)
+        let ref_path = "refs/graft/worktree/${g.id}"
+        let au: Vec<str> = Vec.new()
+        au.push("update-ref"); au.push(ref_path.clone()); au.push(c.clone())
+        let _ = fork_git(root, au, false, [])?
+        let af: Vec<str> = Vec.new()
+        af.push("fetch"); af.push("--quiet"); af.push("--force"); af.push("fork")
+        af.push("+${ref_path}:refs/graft-worktree/${g.id}")
+        let _ = fork_git(dir, af, false, [])?
+        c
+    } catch { e => {
+        remove_tree_quiet(tmp)
+        fail e
+    } }
+    remove_tree_quiet(tmp)
+    commit
+}
+
+priv fn fork_load_variant(g: Graft, variant: ResolvedVariant) -> ForkVariant needs { std.sys.Fs } fails { GraftError } {
+    let standalone = fork_is_standalone(g.clone())
+    if !file_exists(variant.path.clone()) {
+        fail graft_error("variant/not-found", "graft \"${g.id}\": variant ${variant.module} not found")
+    }
+    let text = read_text_or_err(variant.path)?
+    let val = try { parse_json_value(text)? } catch { e => {
+        fail graft_error("variant/invalid", "graft \"${g.id}\": ${variant.module} is not valid JSON: ${e.message}")
+    } }
+    let ref_val = match json_obj_get(val.clone(), "ref") {
+        .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if ref_val.len() == 0u64 || ref_val == "TODO" {
+        fail graft_error("variant/invalid", "graft \"${g.id}\": ${variant.module} must name the fork ref holding the modification (\"ref\")")
+    }
+    let base_val = match json_obj_get(val, "base") {
+        .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if !standalone && (ref_val == FORK_WORKTREE || base_val == FORK_VERIFIED) {
+        fail graft_error(
+            "variant/invalid",
+            "graft \"${g.id}\": ${variant.module}: \"${FORK_WORKTREE}\" and \"${FORK_VERIFIED}\" are for repo mode (fork.install: none)",
+        )
+    }
+    if base_val.len() == 0u64 || base_val == "TODO" || (!standalone && !graft.spec.scheme_valid("npm", base_val.clone())) {
+        let or_commit = if standalone { " (or commit)" } else { "" }
+        fail graft_error(
+            "variant/invalid",
+            "graft \"${g.id}\": ${variant.module} must give \"base\", the upstream version${or_commit} the fork's commits sit on",
+        )
+    }
+    ForkVariant { ref_name: ref_val, base: base_val }
+}
+
+priv fn fork_relative_to_verified(project: Project, g: Graft, version: str) -> bool needs { std.sys.Fs } fails { GraftError } {
+    if !fork_is_standalone(g.clone()) || !fork_lives_in_fork(project, g.clone())? { return false }
+    match project_select_variant(g.clone(), version) {
+        .Some(v) => {
+            let fv = try { fork_load_variant(g, v)? } catch { _ => return false }
+            fv.base == FORK_VERIFIED
+        }
+        .None => false,
+    }
+}
+
+priv fn fork_updated_graft_files(
+    project: Project,
+    g: Graft,
+    update: Option<GraftUpdate>,
+) -> (Vec<GraftFileEntry>, Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let upd = match update {
+        .Some(u) => u,
+        .None => return (collect_graft_files(project.grafts_dir.clone()), .None),
+    }
+    let tmp = make_temp_dir("graft-copy-")?
+    let res = try {
+        let rel_dir = path_relative(project.root.clone(), project.grafts_dir.clone())
+        let copy_grafts = path_join(tmp.clone(), rel_dir)
+        for f in collect_graft_files(project.grafts_dir.clone()) {
+            let dest = path_join(copy_grafts.clone(), f.rel.clone())
+            make_dir_all(path_dirname(dest.clone()))?
+            copy_file_atomic(f.abs.clone(), dest)?
+        }
+        let target_file = path_join(path_join(copy_grafts.clone(), g.id.clone()), GRAFT_FILE)
+        let original = read_text_or_err(target_file.clone())?
+        let doc = try { graft.spec.editor_new(original)? } catch { e => {
+            fail graft_error("graft/invalid", "graft \"${g.id}\": ${e.msg}")
+        } }
+        match upd.status {
+            .Some(st) => { graft.spec.editor_set_status(mut doc, st) }
+            .None => {}
+        }
+        match upd.verified {
+            .Some(ver) => { graft.spec.editor_set_verified(mut doc, ver) }
+            .None => {}
+        }
+        match upd.history {
+            .Some(h) => { graft.spec.editor_append_history(mut doc, h, today_utc_date()) }
+            .None => {}
+        }
+        write_text_atomic(target_file, graft.spec.editor_to_string(doc))?
+        (collect_graft_files(copy_grafts), Option.Some(tmp.clone()))
+    } catch { e => {
+        remove_tree_quiet(tmp)
+        fail e
+    } }
+    res
+}
+
+priv fn fork_fetch_repos(project: Project, g: Graft) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let cfg = fork_config(g.clone())?
+    let dir = fork_repo_dir(project.clone(), g)
+    fork_ensure_repo(dir.clone(), fork_remote_url(project.clone(), cfg.repo), fork_remote_url(project, cfg.upstream))?
+    dir
+}
+
+priv fn fork_upstream_rev(dir: str, cfg: graft.spec.ForkConfig, version: str) -> str needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    match version_commit_sha(version.clone()) {
+        .Some(sha) => {
+            match fork_resolve_upstream_ref(dir, sha.clone())? {
+                .Some(rev) => return rev,
+                .None => fail graft_error("fork/no-commit", "upstream commit ${sha} (from version ${version}) not found in ${cfg.upstream}"),
+            }
+        }
+        .None => {}
+    }
+    let tag = fork_tag_for(cfg.clone(), version.clone())
+    match fork_resolve_tag(dir, tag.clone())? {
+        .Some(rev) => rev,
+        .None => {
+            let hint = if cfg.tag == "v{version}" { " (if upstream tags releases without a \"v\", set fork.tag: \"{version}\")" } else { "" }
+            fail graft_error("fork/no-tag", "upstream tag \"${tag}\" not found in ${cfg.upstream} for version ${version}${hint}")
+        }
+    }
+}
+
+priv fn fork_base_revision(dir: str, g: Graft, base: str) -> (str, str) needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let cfg = fork_config(g.clone())?
+    if base == FORK_VERIFIED {
+        let verified = g.frontmatter.rootstock.verified.clone()
+        let rev = fork_upstream_rev(dir, cfg.clone(), verified.clone())?
+        return (rev, "${fork_target_label(cfg, verified)} (verified)")
+    }
+    if graft.spec.scheme_valid("npm", base.clone()) {
+        let tag = fork_tag_for(cfg.clone(), base.clone())
+        if !fork_is_standalone(g.clone()) {
+            let rev = fork_upstream_rev(dir, cfg, base)?
+            return (rev, tag)
+        }
+        match fork_resolve_tag(dir.clone(), tag.clone())? {
+            .Some(rev) => return (rev, tag),
+            .None => {}
+        }
+    }
+    match fork_resolve_upstream_ref(dir, base.clone())? {
+        .Some(rev) => (rev, base.clone()),
+        .None => fail graft_error("fork/no-base", "graft \"${g.id}\": base \"${base}\" is neither a tag nor a commit in ${cfg.upstream}"),
+    }
+}
+
+priv fn fork_change(project: Project, g: Graft, ref_var: ResolvedVariant) -> ForkChange needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let cfg = fork_config(g.clone())?
+    let variant = fork_load_variant(g.clone(), ref_var)?
+    let dir = fork_fetch_repos(project.clone(), g.clone())?
+    let base = fork_base_revision(dir.clone(), g.clone(), variant.base.clone())?
+    let ref_rev = if variant.ref_name == FORK_WORKTREE {
+        fork_snapshot_worktree(project, g.clone(), dir.clone())?
+    } else {
+        match fork_resolve_fork_ref(dir.clone(), variant.ref_name.clone())? {
+            .Some(r) => r,
+            .None => fail graft_error("fork/no-ref", "graft \"${g.id}\": fork ref \"${variant.ref_name}\" not found in ${cfg.repo}"),
+        }
+    }
+    let bin_files = fork_binary_changes(dir.clone(), base.0.clone(), ref_rev.clone(), cfg.dir.clone())?
+    let raw_diff = fork_diff(dir.clone(), base.0.clone(), ref_rev.clone(), cfg.dir.clone())?
+    let parsed = graft.patchfile.parse_patch_file(raw_diff)
+    let patches: Vec<graft.patchfile.FilePatch> = Vec.new()
+    for p in parsed {
+        let target = graft.patchfile.patch_target(p.clone())
+        if vec_contains_str(bin_files.view_of(), target) { continue }
+        let is_create_or_delete = match p.old_file { .None => true, .Some(_) => match p.new_file { .None => true, .Some(_) => false } }
+        if p.hunks.len() > 0u64 || is_create_or_delete {
+            patches.push(p.clone())
+        }
+    }
+    let binaries: Vec<BinaryChange> = Vec.new()
+    for bf in bin_files {
+        let pkg_path = fork_in_pkg(cfg.clone(), bf.clone())
+        let base_oid = fork_blob_id(dir.clone(), base.0.clone(), pkg_path.clone())?
+        let ref_oid = fork_blob_id(dir.clone(), ref_rev.clone(), pkg_path)?
+        binaries.push(BinaryChange { file: bf.clone(), base_oid, ref_oid })
+    }
+    let modes = fork_mode_changes(dir, base.0, ref_rev.clone(), cfg.dir)?
+    if patches.len() == 0u64 && binaries.len() == 0u64 && modes.len() == 0u64 {
+        fail graft_error(
+            "fork/empty",
+            "graft \"${g.id}\": fork ref \"${variant.ref_name}\" has no changes on top of ${base.1}; a graft must never apply nothing",
+        )
+    }
+    ForkChange { variant, patches, binaries, modes, ref_rev, base_tag: base.1 }
+}
+
+priv fn fork_materialize(
+    project: Project,
+    g: Graft,
+    version: str,
+    change: ForkChange,
+) -> MaterializedTree needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let cfg = fork_config(g.clone())?
+    let dir = fork_repo_dir(project, g.clone())
+    let target_rev = fork_upstream_rev(dir.clone(), cfg.clone(), version.clone())?
+    let co = fork_checkout(dir.clone(), target_rev.clone())?
+    let wt = co.0
+    let tmp_dir = co.1
+    let pkg_dir = match cfg.dir {
+        .Some(d) => if d.len() > 0u64 { path_join(wt.clone(), d.clone()) } else { wt.clone() },
+        .None => wt.clone(),
+    }
+    let res = try {
+        let files: Vec<str> = Vec.new()
+        if change.patches.len() > 0u64 {
+            let r = apply_to_installed_copy(pkg_dir.clone(), change.patches.view_of())?
+            if r.action != "patched" {
+                let why = match r.reason { .Some(s) => s, .None => r.action }
+                fail graft_error(
+                    "fork/rebase",
+                    "graft \"${g.id}\": the fork's change (${change.variant.ref_name} on ${change.base_tag}) does not rebase onto ${fork_target_label(cfg.clone(), version.clone())}: ${why}",
+                )
+            }
+            for f in r.files { files.push(f.clone()) }
+        }
+        for b in change.binaries {
+            let cur_oid = fork_blob_id(dir.clone(), target_rev.clone(), fork_in_pkg(cfg.clone(), b.file.clone()))?
+            if cur_oid != b.base_oid {
+                fail graft_error(
+                    "fork/rebase",
+                    "graft \"${g.id}\": the fork's change (${change.variant.ref_name} on ${change.base_tag}) does not rebase onto ${fork_target_label(cfg.clone(), version.clone())}: ${b.file}: binary file changed upstream since the base",
+                )
+            }
+            let dest = path_join(pkg_dir.clone(), b.file.clone())
+            match b.ref_oid {
+                .Some(_) => {
+                    make_dir_all(path_dirname(dest.clone()))?
+                    let data = match git_read_blob_bytes(dir.clone(), change.ref_rev.clone(), fork_in_pkg(cfg.clone(), b.file.clone()), false, "fork/git")? {
+                        .Some(d) => d,
+                        .None => Vec.new(),
+                    }
+                    write_bytes_atomic(dest, data.view_of())?
+                }
+                .None => { remove_tree_quiet(dest) }
+            }
+            files.push(b.file.clone())
+        }
+        for m in change.modes {
+            let file_path = path_join(pkg_dir.clone(), m.file.clone())
+            if !file_exists(file_path.clone()) { continue }
+            let flag = if m.executable { "+x" } else { "-x" }
+            let ch_args: Vec<str> = Vec.new()
+            ch_args.push(flag); ch_args.push(file_path)
+            let _ = exec_file("chmod", ch_args, pkg_dir.clone(), [], 30_000u64, true)
+            if !vec_contains_str(files.view_of(), m.file.clone()) {
+                files.push(m.file.clone())
+            }
+        }
+        MaterializedTree { root: wt.clone(), pkg_dir, files, target_rev, tmp_dir: tmp_dir.clone(), repo_dir: dir.clone() }
+    } catch { e => {
+        fork_dispose_checkout(dir, wt, tmp_dir)
+        fail e
+    } }
+    res
+}
+
+priv fn fork_build_tarball(
+    project: Project,
+    g: Graft,
+    version: str,
+    change: ForkChange,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let client = npm_registry_client(project.config.clone())?
+    let cfg = fork_config(g.clone())?
+    let tree = fork_materialize(project, g.clone(), version.clone(), change)?
+    let tmp = make_temp_dir("graft-fork-pack-")?
+    let res = try {
+        match cfg.build {
+            .Some(bcmd) => {
+                let tmo = match cfg.timeout { .Some(s) => s * 1000u64, .None => 1800u64 * 1000u64 }
+                let b = run_shell(bcmd.clone(), tree.pkg_dir.clone(), [], tmo, 0u64)
+                if !b.passed {
+                    let code_s = match b.exit_code { .Some(c) => "${c}", .None => "null" }
+                    let tail = if b.output.len() > 3000u64 { b.output[(b.output.len() - 3000u64)..b.output.len()].clone() } else { b.output }
+                    fail graft_error("fork/build", "graft \"${g.id}\": fork build `${bcmd}` failed (exit ${code_s}):\n${tail}")
+                }
+            }
+            .None => {}
+        }
+        let q = shell_quote_always(tmp.clone())
+        let pack_cmd = if client == "pnpm" {
+            "pnpm pack --pack-destination ${q}"
+        } else if client == "bun" {
+            "bun pm pack --ignore-scripts --destination ${q}"
+        } else {
+            "npm pack --ignore-scripts --json --pack-destination ${q}"
+        }
+        let env: Vec<(str, str)> = Vec.new()
+        if client == "pnpm" {
+            env.push(("npm_config_ignore_scripts", "true"))
+            env.push(("pnpm_config_ignore_scripts", "true"))
+            env.push(("PNPM_CONFIG_UPDATE_NOTIFIER", "false"))
+        } else if client == "npm" {
+            env.push(("npm_config_update_notifier", "false"))
+        }
+        let pack = run_shell(pack_cmd, tree.pkg_dir.clone(), env.view_of(), 600_000u64, 2_000_000u64)
+        if !pack.passed {
+            let tail = if pack.output.len() > 3000u64 { pack.output[(pack.output.len() - 3000u64)..pack.output.len()].clone() } else { pack.output }
+            fail graft_error("fork/pack", "graft \"${g.id}\": ${client} pack failed:\n${tail}")
+        }
+        let tgz_files: Vec<str> = Vec.new()
+        for f in list_dir_names(tmp.clone()) {
+            if ends_with_str(f.clone(), ".tgz") { tgz_files.push(f.clone()) }
+        }
+        if tgz_files.len() != 1u64 {
+            let msg = if tgz_files.len() == 0u64 { "no tarball" } else { "${tgz_files.len()} tarballs (${join_strs(tgz_files.view_of(), ", ")})" }
+            fail graft_error("fork/pack", "graft \"${g.id}\": ${client} pack wrote ${msg}")
+        }
+        let tgz_file = path_join(tmp.clone(), tgz_files[0u64].clone())
+        let contents = list_tgz_contents(tgz_file.clone())?
+        let raw_opt: Option<Vec<u8>> = match contents.lookup_str("package/package.json") {
+            .Some(b) => .Some(b),
+            .None => {
+                let found: Option<Vec<u8>> = .None
+                for pair in contents.entries() {
+                    let k = pair.0.clone()
+                    if ends_with_str(k.clone(), "/package.json") {
+                        let pfx = k[0u64..(k.len() - 13u64)].clone()
+                        if pfx.len() > 0u64 && !contains_str(pfx, "/") {
+                            found = .Some(pair.1.clone())
+                            break
+                        }
+                    }
+                }
+                found
+            }
+        }
+        let raw_bytes = match raw_opt {
+            .Some(b) => b,
+            .None => fail graft_error("fork/pack", "graft \"${g.id}\": packed tarball has no package.json"),
+        }
+        let manifest_str = try { std.bytes.to_str(raw_bytes.view_of())? } catch { _ => "" }
+        let manifest = parse_json_value(manifest_str)?
+        let m_name = match json_obj_get(manifest.clone(), "name") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+        let m_ver = match json_obj_get(manifest, "version") { .Some(v) => match json_as_str(v) { .Some(s) => s, .None => "" }, .None => "" }
+        let pkg = g.frontmatter.rootstock.package.clone()
+        if m_name != pkg || m_ver != version {
+            fail graft_error(
+                "fork/pack-mismatch",
+                "graft \"${g.id}\": ${fork_tag_for(cfg, version)} packs as ${m_name}@${m_ver}, not ${pkg}@${version}; check fork.tag and fork.dir",
+            )
+        }
+        (tgz_file, tmp.clone())
+    } catch { e => {
+        remove_tree_quiet(tmp)
+        fork_dispose_checkout(tree.repo_dir, tree.root, tree.tmp_dir)
+        fail e
+    } }
+    fork_dispose_checkout(tree.repo_dir, tree.root, tree.tmp_dir)
+    res
+}
+
+priv fn touches_new_upstream_lines(content: str, hunk: graft.patchfile.PatchHunk, line: u64) -> Option<str> {
+    let body: Vec<str> = Vec.new()
+    let has_change = false
+    let old_len = 0u64
+    for l in hunk.lines {
+        if starts_with_str(l.clone(), "\\") { continue }
+        if !starts_with_str(l.clone(), " ") { has_change = true }
+        if starts_with_str(l.clone(), " ") || starts_with_str(l.clone(), "-") { old_len += 1u64 }
+        body.push(l.clone())
+    }
+    if !has_change || body.len() == 0u64 { return .None }
+    if !starts_with_str(body[0u64].clone(), " ") && hunk.old_start <= 1u64 && line > 1u64 {
+        return .Some("before")
+    }
+    let split = split_lines_vec(content.clone())
+    let total = if ends_with_str(content, "\n") && split.len() > 0u64 { split.len() - 1u64 } else { split.len() }
+    if !starts_with_str(body[body.len() - 1u64].clone(), " ") && line + old_len - 1u64 < total {
+        return .Some("after")
+    }
+    .None
+}
+
+priv fn fork_hunk_anchors(p: graft.patchfile.FilePatch, content: Option<str>) -> Vec<AnchorResult> {
+    let file = graft.patchfile.patch_target(p.clone())
+    let out: Vec<AnchorResult> = Vec.new()
+    match p.old_file {
+        .None => {
+            let matched = match content { .None => true, .Some(_) => false }
+            let err: Option<str> = if matched { .None } else { .Some("file already exists upstream") }
+            out.push(AnchorResult {
+                name: "${file}#create",
+                file: file.clone(),
+                matched,
+                description: .Some("creates ${file}"),
+                location: .None,
+                error: err,
+            })
+            return out
+        }
+        .Some(_) => {}
+    }
+    let idx = 0u64
+    while idx < p.hunks.len() {
+        let hunk = p.hunks[idx].clone()
+        let name = "${file}#${idx + 1u64}"
+        let desc = graft.patchfile.describe_hunk(hunk.clone())
+        match content {
+            .None => {
+                out.push(AnchorResult { name, file: file.clone(), matched: false, description: .Some(desc), location: .None, error: .Some("file missing upstream") })
+            }
+            .Some(c) => {
+                let m = graft.patchfile.locate_hunk(c.clone(), hunk.clone())
+                if m.occurrences == 0u64 {
+                    out.push(AnchorResult { name, file: file.clone(), matched: false, description: .Some(desc), location: .None, error: .Some("context or removed lines not found") })
+                } else {
+                    let line = match m.line { .Some(l) => l, .None => 1u64 }
+                    let loc = AnchorLocation { line, column: 1u64, start: 0u64, end: 0u64 }
+                    match touches_new_upstream_lines(c.clone(), hunk, line) {
+                        .Some(edge) => {
+                            out.push(AnchorResult {
+                                name,
+                                file: file.clone(),
+                                matched: false,
+                                description: .Some(desc),
+                                location: .Some(loc),
+                                error: .Some("upstream added lines right ${edge} the change"),
+                            })
+                        }
+                        .None => {
+                            out.push(AnchorResult { name, file: file.clone(), matched: true, description: .Some(desc), location: .Some(loc), error: .None })
+                        }
+                    }
+                }
+            }
+        }
+        idx += 1u64
+    }
+    out
+}
+
+priv fn is_fork_tooling_error(code: str) -> bool {
+    code == "fork/partial-clone"
+        || code == "fork/git"
+        || code == "fork/config"
+        || code == "fork/ecosystem"
+        || code == "fork/no-commit"
+        || code == "fork/no-base"
+        || code == "config/invalid"
+}
+
+// --- Public Fork Adapter API ---------------------------------------------------------------------
+
+pub fn fork_check_anchors(project: Project, g: Graft, version: str) -> AnchorReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let variant = match project_select_variant(g.clone(), version.clone()) {
+        .Some(v) => v,
+        .None => {
+            let errs: Vec<str> = Vec.new()
+            errs.push("no variant covers ${pkg}@${version}")
+            return AnchorReport { graft: g.id.clone(), package: pkg, version: version.clone(), variant: .None, anchors: Vec.new(), errors: errs, ok: false }
+        }
+    }
+    let loaded = try {
+        let ch = fork_change(project.clone(), g.clone(), variant.clone())?
+        let dir = fork_repo_dir(project.clone(), g.clone())
+        let cfg = fork_config(g.clone())?
+        let trev = fork_upstream_rev(dir, cfg, version.clone())?
+        (ch, trev)
+    } catch { e => {
+        if is_fork_tooling_error(e.code.clone()) { fail e }
+        let errs: Vec<str> = Vec.new()
+        errs.push(e.message)
+        return AnchorReport { graft: g.id.clone(), package: pkg, version: version.clone(), variant: .Some(variant), anchors: Vec.new(), errors: errs, ok: false }
+    } }
+    let change = loaded.0
+    let target_rev = loaded.1
+    let dir = fork_repo_dir(project, g.clone())
+    let cfg = fork_config(g.clone())?
+    let anchors: Vec<AnchorResult> = Vec.new()
+    let errors: Vec<str> = Vec.new()
+    let evidence: Vec<str> = Vec.new()
+    let absorbed = true
+    for p in change.patches {
+        let file = graft.patchfile.patch_target(p.clone())
+        let content = fork_show_file(dir.clone(), target_rev.clone(), fork_in_pkg(cfg.clone(), file.clone()))?
+        let file_anchors = fork_hunk_anchors(p.clone(), content.clone())
+        let all_file_matched = true
+        for a in file_anchors {
+            if !a.matched { all_file_matched = false }
+            anchors.push(a.clone())
+        }
+        match content {
+            .Some(c) => {
+                match p.old_file {
+                    .Some(_) => {
+                        if all_file_matched {
+                            match graft.patchfile.apply_file_patch(c.clone(), p.clone()) {
+                                .None => errors.push("${file}: hunks match individually but the change does not apply as a whole"),
+                                .Some(_) => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let file_absorbed = match p.old_file {
+            .None => match content {
+                .Some(c) => match graft.patchfile.apply_file_patch("", p.clone()) { .Some(applied) => applied == c, .None => false },
+                .None => false,
+            },
+            .Some(_) => match p.new_file {
+                .None => match content { .None => true, .Some(_) => false },
+                .Some(_) => match content {
+                    .Some(c) => match graft.patchfile.reverse_file_patch(c, p.clone()) { .Some(_) => true, .None => false },
+                    .None => false,
+                },
+            },
+        }
+        if !file_absorbed { absorbed = false }
+        if absorbed {
+            evidence.push("${file}: upstream ${fork_target_label(cfg.clone(), version.clone())} already contains the fork's change")
+        }
+    }
+    for b in change.binaries {
+        let oid = fork_blob_id(dir.clone(), target_rev.clone(), fork_in_pkg(cfg.clone(), b.file.clone()))?
+        let matched = oid == b.base_oid
+        let desc = match b.ref_oid {
+            .Some(_) => match b.base_oid { .Some(_) => "replaces binary ${b.file}", .None => "creates binary ${b.file}" },
+            .None => "deletes binary ${b.file}",
+        }
+        let err: Option<str> = if matched { .None } else { .Some("binary file changed upstream since the base") }
+        anchors.push(AnchorResult { name: "${b.file}#binary", file: b.file.clone(), matched, description: .Some(desc), location: .None, error: err })
+        if oid != b.ref_oid { absorbed = false }
+        if oid == b.ref_oid {
+            evidence.push("${b.file}: upstream ${fork_target_label(cfg.clone(), version.clone())} already has the fork's version")
+        }
+    }
+    let any_missed = false
+    for a in anchors {
+        if !a.matched { any_missed = true; break }
+    }
+    let upstreamed: Option<AnchorUpstreamed> = if absorbed && any_missed {
+        .Some(AnchorUpstreamed { evidence })
+    } else {
+        .None
+    }
+    let ok = errors.len() == 0u64 && !any_missed
+    AnchorReport {
+        graft: g.id.clone(),
+        package: pkg,
+        version: version.clone(),
+        variant: .Some(variant),
+        anchors,
+        errors,
+        warnings: .None,
+        ok,
+        upstreamed,
+    }
+}
+
+pub fn fork_check_installed(project: Project, g: Graft, version: str) -> InstalledCheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    if fork_is_standalone(g.clone()) {
+        return InstalledCheckReport { errors: Vec.new(), warnings: Vec.new() }
+    }
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let installed = match upstream_installed(project.clone(), "npm", pkg.clone(), .None, false)? {
+        .Some(info) => info,
+        .None => return InstalledCheckReport { errors: Vec.new(), warnings: Vec.new() },
+    }
+    if installed.version != version {
+        return InstalledCheckReport { errors: Vec.new(), warnings: Vec.new() }
+    }
+    let variant = match project_select_variant(g.clone(), version.clone()) {
+        .Some(v) => v,
+        .None => return InstalledCheckReport { errors: Vec.new(), warnings: Vec.new() },
+    }
+    let change = try { fork_change(project.clone(), g.clone(), variant)? } catch { e => {
+        if is_fork_tooling_error(e.code.clone()) { fail e }
+        return InstalledCheckReport { errors: Vec.new(), warnings: Vec.new() }
+    } }
+    let cfg = fork_config(g.clone())?
+    let graft_root = project.root.clone()
+    let install_root = manifest_root(project.root.clone())
+    let tarball = path_join(path_join(graft_root.clone(), VENDOR_DIR), vendor_file_name(pkg.clone(), version.clone()))
+    let built_opt: Option<(str, str)> = if file_exists(tarball.clone()) {
+        .Some(fork_build_tarball(project.clone(), g.clone(), version.clone(), change.clone())?)
+    } else {
+        .None
+    }
+    let built_path: Option<str> = match built_opt { .Some(p) => .Some(p.0.clone()), .None => .None }
+    let errors = vendored_tarball_problems_with_built(
+        graft_root,
+        install_root,
+        pkg.clone(),
+        version.clone(),
+        built_path,
+        "the fork's ${change.variant.ref_name} rebased onto ${fork_target_label(cfg, version.clone())}",
+    )?
+    match built_opt { .Some(p) => remove_tree_quiet(p.1), .None => {} }
+    if file_exists(tarball.clone()) {
+        let expected = list_tgz_contents(tarball)?
+        let files: Vec<str> = Vec.new()
+        for pair in expected.entries() {
+            let k = pair.0.clone()
+            if starts_with_str(k.clone(), "package/") && k != "package/package.json" {
+                files.push(k[8u64..k.len()].clone())
+            }
+        }
+        let actual = read_installed_files(installed, files.view_of())?
+        for f in files {
+            let exp_bytes = match expected.lookup_str("package/${f}") { .Some(b) => b, .None => Vec.new() }
+            let exp_str = try { std.bytes.to_str(exp_bytes.view_of())? } catch { _ => "" }
+            let act_opt = actual.lookup_str(f.clone())
+            let matches = match act_opt { .Some(inner) => match inner { .Some(s) => s == exp_str, .None => false }, .None => false }
+            if !matches {
+                errors.push("installed ${pkg}@${version} ${f} is not the vendored fork build; run `graft apply` (or reinstall)")
+            }
+        }
+    }
+    InstalledCheckReport { errors, warnings: Vec.new() }
+}
+
+pub fn fork_apply(project: Project, g: Graft, options: ApplyOptions) -> ApplyResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let ver_opt: Option<str> = match options.version {
+        .Some(v) => .Some(v.clone()),
+        .None => if fork_is_standalone(g.clone()) { .Some(g.frontmatter.rootstock.verified.clone()) } else { project_installed_version(project.clone(), pkg.clone(), graft_ecosystem(g.clone()), .None, false)? },
+    }
+    let version = match ver_opt {
+        .Some(v) => v,
+        .None => {
+            let errs: Vec<str> = Vec.new()
+            errs.push("${pkg} is not installed")
+            return ApplyResult { graft: g.id.clone(), version: "?", variant: .None, files: Vec.new(), errors: errs, ok: false }
+        }
+    }
+    let variant = match project_select_variant(g.clone(), version.clone()) {
+        .Some(v) => v,
+        .None => {
+            let errs: Vec<str> = Vec.new()
+            errs.push("no variant covers ${pkg}@${version}")
+            return ApplyResult { graft: g.id.clone(), version, variant: .None, files: Vec.new(), errors: errs, ok: false }
+        }
+    }
+    let files: Vec<AppliedFile> = Vec.new()
+    let errors: Vec<str> = Vec.new()
+    let _ = try {
+        let change = fork_change(project.clone(), g.clone(), variant.clone())?
+        let tree = fork_materialize(project, g.clone(), version.clone(), change)?
+        let inner = try {
+            for f in tree.files {
+                let out_path: Option<str> = match options.out_dir {
+                    .Some(od) => {
+                        let src = path_join(tree.pkg_dir.clone(), f.clone())
+                        if file_exists(src.clone()) {
+                            let dest = path_join(od.clone(), f.clone())
+                            make_dir_all(path_dirname(dest.clone()))?
+                            copy_file_atomic(src, dest.clone())?
+                            .Some(dest)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                }
+                files.push(AppliedFile { file: f.clone(), changed: true, output_path: out_path, error: .None })
+            }
+            true
+        } catch { e => {
+            fork_dispose_checkout(tree.repo_dir.clone(), tree.root.clone(), tree.tmp_dir.clone())
+            fail e
+        } }
+        let _ = inner
+        fork_dispose_checkout(tree.repo_dir, tree.root, tree.tmp_dir)
+        true
+    } catch { e => {
+        if is_fork_tooling_error(e.code.clone()) { fail e }
+        errors.push(e.message)
+        false
+    } }
+    let ok = errors.len() == 0u64 && files.len() > 0u64
+    ApplyResult { graft: g.id.clone(), version, variant: .Some(variant), files, errors, ok }
+}
+
+pub fn fork_scope_diff(project: Project, g: Graft, from: str, to: str) -> ScopedDiff needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let cfg = fork_config(g.clone())?
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let dir = fork_fetch_repos(project.clone(), g.clone())?
+    let from_var = project_select_variant(g.clone(), from.clone())
+    let from_change: Option<ForkChange> = match from_var {
+        .Some(v) => try { .Some(fork_change(project.clone(), g.clone(), v)?) } catch { _ => .None },
+        .None => .None,
+    }
+    let patches: Vec<graft.patchfile.FilePatch> = match from_change {
+        .Some(fc) => fc.patches.clone(),
+        .None => Vec.new(),
+    }
+    let from_rev_label: (str, str) = match from_change {
+        .Some(fc) => {
+            let b = fork_base_revision(dir.clone(), g.clone(), fc.variant.base.clone())?
+            (b.0, "${pkg} fork base (${b.1})")
+        }
+        .None => {
+            let rev = fork_upstream_rev(dir.clone(), cfg.clone(), from.clone())?
+            (rev, "${pkg}@${from} (${fork_target_label(cfg.clone(), from.clone())})")
+        }
+    }
+    let from_rev = from_rev_label.0
+    let from_label = from_rev_label.1
+    let to_rev = fork_upstream_rev(dir.clone(), cfg.clone(), to.clone())?
+    let to_label = "${pkg}@${to} (${fork_target_label(cfg.clone(), to.clone())})"
+
+    let touched: Vec<str> = Vec.new()
+    match g.frontmatter.targets {
+        .Some(ts) => {
+            for t in ts {
+                if !vec_contains_str(touched.view_of(), t.clone()) { touched.push(t.clone()) }
+            }
+        }
+        .None => {}
+    }
+    for p in patches {
+        match p.old_file {
+            .Some(of) => { if !vec_contains_str(touched.view_of(), of.clone()) { touched.push(of.clone()) } }
+            .None => {}
+        }
+    }
+
+    let files: Vec<ScopedFileDiff> = Vec.new()
+    let to_co: Option<(str, str)> = .None
+    let res = try {
+        for file in touched {
+            let old_text = fork_show_file(dir.clone(), from_rev.clone(), fork_in_pkg(cfg.clone(), file.clone()))?
+            let new_text = fork_show_file(dir.clone(), to_rev.clone(), fork_in_pkg(cfg.clone(), file.clone()))?
+            let fp_opt: Option<graft.patchfile.FilePatch> = .None
+            for p in patches {
+                match p.old_file {
+                    .Some(of) => { if of == file { fp_opt = .Some(p.clone()); break } }
+                    .None => {}
+                }
+            }
+            let regions: Vec<AnchorRegion> = build_hunk_regions(file.clone(), fp_opt.clone(), old_text.clone(), new_text.clone())
+            let scoped = scope_file_diff(file.clone(), .None, old_text, new_text, regions.view_of(), 10u64, 3u64)
+            if scoped.status == "removed" {
+                match fp_opt {
+                    .Some(fp) => {
+                        if fp.hunks.len() > 0u64 {
+                            let wt = match to_co {
+                                .Some(c) => c.0.clone(),
+                                .None => {
+                                    let c = fork_checkout(dir.clone(), to_rev.clone())?
+                                    let w = c.0.clone()
+                                    to_co = .Some(c)
+                                    w
+                                }
+                            }
+                            let raw_lines: Vec<str> = Vec.new()
+                            for h in fp.hunks {
+                                for l in h.lines {
+                                    if starts_with_str(l.clone(), " ") || starts_with_str(l.clone(), "-") {
+                                        raw_lines.push(if l.len() > 1u64 { l[1u64..l.len()].clone() } else { "" })
+                                    }
+                                }
+                            }
+                            let dt = distinctive_text(raw_lines.view_of())
+                            let search_root = match cfg.dir {
+                                .Some(d) => if d.len() > 0u64 { path_join(wt, d.clone()) } else { wt },
+                                .None => wt,
+                            }
+                            let cands = rank_files_by_content(search_root, dt.lines.view_of(), dt.identifiers.view_of(), "", 5u64)
+                            if cands.len() > 0u64 {
+                                scoped.candidates = .Some(cands)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            files.push(scoped)
+        }
+        true
+    } catch { e => {
+        match to_co { .Some(c) => fork_dispose_checkout(dir.clone(), c.0, c.1), .None => {} }
+        fail e
+    } }
+    let _ = res
+    match to_co { .Some(c) => fork_dispose_checkout(dir, c.0, c.1), .None => {} }
+    let patch_text = render_patch(files.view_of(), from_label, to_label)
+    ScopedDiff { graft: g.id.clone(), package: pkg, from: from.clone(), to: to.clone(), files, commits: .None, patch: patch_text }
+}
+
+pub fn fork_workspace(project: Project, g: Graft, version: str) -> WorkspaceResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let variant = match project_select_variant(g.clone(), version.clone()) {
+        .Some(v) => v,
+        .None => fail graft_error("variant/none", "graft \"${g.id}\": no variant covers ${version}"),
+    }
+    let change = fork_change(project.clone(), g.clone(), variant)?
+    let tree = fork_materialize(project.clone(), g.clone(), version.clone(), change.clone())?
+    let branch = fork_result_branch(g.clone(), version.clone())
+    let cfg = fork_config(g.clone())?
+    let _ = try {
+        fork_commit_to(
+            tree.root.clone(),
+            branch.clone(),
+            "${g.id}: ${change.variant.ref_name} (on ${change.base_tag}) rebased onto ${fork_target_label(cfg, version)}\n\nMaterialized by graft; not pushed.",
+        )?
+    } catch { e => {
+        fork_dispose_checkout(tree.repo_dir, tree.root, tree.tmp_dir)
+        fail e
+    } }
+    let rel_cache = path_relative(project.root.clone(), fork_repo_dir(project.clone(), g.clone()))
+    let cache = if rel_cache.len() == 0u64 { "." } else { rel_cache }
+    let short_rev = if tree.target_rev.len() > 12u64 { tree.target_rev[0u64..12u64].clone() } else { tree.target_rev.clone() }
+    let merging = fork_merging_upstream(project, g, tree.target_rev.clone())?
+    let desc = "branch `${branch}` in ${cache}, on upstream ${short_rev} (${fork_adopt_hint(cache.clone(), branch.clone(), tree.target_rev.clone(), merging)})"
+    WorkspaceResult {
+        dir: tree.pkg_dir,
+        result_desc: .Some(desc),
+        fetch: .Some(FetchableRefJson { repo: cache, ref_name: branch, upstream: .Some(tree.target_rev) }),
+        cleanup_dir: .Some(tree.tmp_dir),
+        git_repo_dir: .Some(tree.repo_dir),
+    }
+}
+
+pub fn fork_records_in_result(project: Project, g: Graft, version: str) -> bool needs { std.sys.Fs } fails { GraftError } {
+    fork_relative_to_verified(project, g, version)?
+}
+
+pub fn fork_after_verified(
+    project: Project,
+    g: Graft,
+    version: str,
+    update: Option<GraftUpdate>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    if !fork_is_standalone(g.clone()) || !fork_lives_in_fork(project.clone(), g.clone())? { return }
+    let dir = fork_repo_dir(project.clone(), g.clone())
+    let branch = fork_result_branch(g.clone(), version)
+    match fork_resolve_fork_ref(dir.clone(), "refs/heads/${branch}")? {
+        .None => return,
+        .Some(_) => {}
+    }
+    let copy = fork_updated_graft_files(project.clone(), g, update)?
+    let prefix = path_relative(project.root.clone(), project.grafts_dir.clone())
+    let _ = try {
+        fork_replace_subtree(dir, branch, prefix, copy.0.view_of())?
+        true
+    } catch { e => {
+        match copy.1 { .Some(t) => remove_tree_quiet(t), .None => {} }
+        fail e
+    } }
+    match copy.1 { .Some(t) => remove_tree_quiet(t), .None => {} }
+}
+
+pub fn fork_prepare_agent(project: Project, g: Graft, version: str) -> Option<AgentStart> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let var_opt: Option<ResolvedVariant> = match project_select_variant(g.clone(), version.clone()) {
+        .Some(v) => .Some(v),
+        .None => project_select_variant(g.clone(), g.frontmatter.rootstock.verified.clone()),
+    }
+    let variant = match var_opt { .Some(v) => v, .None => return .None }
+    let change = fork_change(project.clone(), g.clone(), variant)?
+    let dir = fork_repo_dir(project.clone(), g.clone())
+    let cfg = fork_config(g.clone())?
+    let target = fork_upstream_rev(dir.clone(), cfg.clone(), version.clone())?
+    let base = fork_base_revision(dir.clone(), g.clone(), change.variant.base.clone())?
+    let branch = "${fork_result_branch(g.clone(), version.clone())}-agent"
+    let label = fork_target_label(cfg, version.clone())
+    let conflicts = fork_merge_to_branch(
+        dir.clone(),
+        base.0,
+        target.clone(),
+        change.ref_rev,
+        branch.clone(),
+        "${g.id}: ${change.variant.ref_name} (on ${change.base_tag}) merged onto ${label} for an agent\n\nPrepared by graft; not pushed.",
+    )?
+    let in_place = fork_relative_to_verified(project.clone(), g.clone(), version.clone())?
+    if in_place {
+        let next_status = if conflicts.len() > 0u64 { "conflicted" } else { g.frontmatter.status.clone() }
+        let hist_tail = if conflicts.len() > 0u64 { "; conflicts to resolve in ${join_strs(conflicts.view_of(), ", ")}" } else { "" }
+        let upd = GraftUpdate {
+            status: .Some(next_status),
+            verified: .Some(version.clone()),
+            history: .Some("Merged onto ${label} by `graft sync`${hist_tail}."),
+        }
+        let copy = fork_updated_graft_files(project.clone(), g, .Some(upd))?
+        let prefix = path_relative(project.root.clone(), project.grafts_dir.clone())
+        let _ = try {
+            fork_replace_subtree(dir.clone(), branch.clone(), prefix, copy.0.view_of())?
+            true
+        } catch { e => {
+            match copy.1 { .Some(t) => remove_tree_quiet(t), .None => {} }
+            fail e
+        } }
+        match copy.1 { .Some(t) => remove_tree_quiet(t), .None => {} }
+    }
+    let rel_cache = path_relative(project.root.clone(), dir)
+    let cache = if rel_cache.len() == 0u64 { "." } else { rel_cache }
+    let where_str = "branch `${branch}` in ${cache} (${fork_adopt_hint(cache.clone(), branch.clone(), target.clone(), false)}): git's merge of the fork's change onto ${label}"
+    let next_opt: Option<str> = if in_place {
+        let what = if conflicts.len() > 0u64 { "the conflict markers in the files listed" } else { "what made the anchors miss" }
+        .Some("adopt that branch as shown (without the commit), resolve ${what}, then run `graft sync --version ${version}`: it checks the working tree in place. When it is green, take its result into the merge as its report says (`git read-tree`; it records the verification in graft.md), run the project's checks, and commit. Keep the variant: it is relative to `rootstock.verified`, so don't write a new one.")
+    } else {
+        .None
+    }
+    let desc = if conflicts.len() > 0u64 {
+        "${where_str}, with conflict markers in ${conflicts.len()} file(s): ${join_strs(conflicts.view_of(), ", ")}"
+    } else {
+        "${where_str}; it merges without conflicts, so check the anchors that missed"
+    }
+    .Some(AgentStart {
+        repo: .Some(cache),
+        ref_name: .Some(branch),
+        upstream: .Some(target),
+        description: desc,
+        conflicts: .Some(conflicts),
+        next: next_opt,
+    })
+}
+
+pub fn fork_newer_version(project: Project, g: Graft) -> Option<OutdatedCandidate> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if !fork_is_standalone(g.clone()) { return .None }
+    let cfg = fork_config(g.clone())?
+    let dir = fork_fetch_repos(project, g.clone())?
+    let verified = g.frontmatter.rootstock.verified.clone()
+    let verified_rev: Option<str> = try { .Some(fork_upstream_rev(dir.clone(), cfg.clone(), verified.clone())?) } catch { _ => .None }
+    match cfg.track {
+        .Some(tr) => {
+            let tip = match fork_resolve_upstream_ref(dir.clone(), tr.clone())? {
+                .Some(t) => t,
+                .None => return .None,
+            }
+            match verified_rev {
+                .Some(vr) => { if vr == tip { return .None } }
+                .None => {}
+            }
+            let pkg_json = fork_show_file(dir.clone(), tip.clone(), fork_in_pkg(cfg.clone(), "package.json"))?
+            let pkg_ver: Option<str> = match pkg_json {
+                .Some(txt) => {
+                    let parsed: Option<std.json.Value> = try { .Some(parse_json_value(txt)?) } catch { _ => .None }
+                    match parsed {
+                        .Some(v) => match json_obj_get(v, "version") {
+                            .Some(vv) => match json_as_str(vv) {
+                                .Some(s) => if graft.spec.scheme_valid("npm", s.clone()) { .Some(s) } else { .None },
+                                .None => .None,
+                            },
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                }
+                .None => .None,
+            }
+            let base_ver = match pkg_ver {
+                .Some(v) => v,
+                .None => {
+                    let tags = git_upstream_tags(dir, cfg.tag, "npm")?
+                    if tags.len() > 0u64 {
+                        tags[tags.len() - 1u64].clone()
+                    } else {
+                        match index_of_str(verified.clone(), "+", 0u64) {
+                            .Some(p) => verified[0u64..p].clone(),
+                            .None => verified,
+                        }
+                    }
+                }
+            }
+            let short_tip = if tip.len() > 12u64 { tip[0u64..12u64].clone() } else { tip }
+            return .Some(OutdatedCandidate { version: "${base_ver}+${short_tip}", tag: "branch ${tr}" })
+        }
+        .None => {}
+    }
+    let tags = git_upstream_tags(dir, cfg.tag.clone(), "npm")?
+    let latest: Option<str> = .None
+    for v in tags {
+        if graft.spec.scheme_compare("npm", v.clone(), verified.clone()) == Ordering.Greater {
+            latest = .Some(v.clone())
+        }
+    }
+    match latest {
+        .Some(v) => .Some(OutdatedCandidate { version: v.clone(), tag: fork_tag_for(cfg, v) }),
+        .None => .None,
+    }
+}
+
+pub fn fork_before_install(project: Project, g: Graft, version: str) -> BeforeInstallResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    if fork_is_standalone(g.clone()) {
+        fail graft_error("fork/standalone", "graft \"${g.id}\": fork.install is \"none\"; nothing is installed")
+    }
+    match version_commit_sha(version.clone()) {
+        .Some(_) => fail graft_error("fork/commit-target", "graft \"${g.id}\": commit targets (${version}) are only for repo mode (fork.install: none); installs need a release tag"),
+        .None => {}
+    }
+    let variant = match project_select_variant(g.clone(), version.clone()) {
+        .Some(v) => v,
+        .None => fail graft_error("variant/none", "graft \"${g.id}\": no variant covers ${version}"),
+    }
+    let change = fork_change(project.clone(), g.clone(), variant)?
+    let built = fork_build_tarball(project.clone(), g.clone(), version.clone(), change)?
+    let _ = try {
+        install_vendored_tarball_file(
+            project.root.clone(),
+            manifest_root(project.root.clone()),
+            g.frontmatter.rootstock.package.clone(),
+            version,
+            built.0,
+        )?
+    } catch { e => {
+        remove_tree_quiet(built.1)
+        fail e
+    } }
+    remove_tree_quiet(built.1)
+    BeforeInstallResult { reinstall: true }
+}
+
+pub fn fork_unconfigure(project: Project, g: Graft) -> UnconfigureResult needs { std.sys.Fs } fails { GraftError } {
+    let cache = fork_repo_dir(project.clone(), g.clone())
+    if fork_is_standalone(g.clone()) {
+        remove_tree_quiet(cache)
+        return UnconfigureResult { files: Vec.new(), reinstall: false, notes: Vec.new() }
+    }
+    let r = unconfigure_vendored_tarball(project.root.clone(), manifest_root(project.root), g.frontmatter.rootstock.package)?
+    remove_tree_quiet(cache)
+    UnconfigureResult { files: r.files.clone(), reinstall: r.files.len() > 0u64, notes: r.notes }
+}
+
+pub fn fork_validate_variant(project: Project, g: Graft, variant: ResolvedVariant) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let _ = fork_change(project, g, variant)?
+}
+
+pub fn fork_variant_template(in_place: bool) -> str {
+    if in_place {
+        "{\n  \"ref\": \"${FORK_WORKTREE}\",\n  \"base\": \"${FORK_VERIFIED}\"\n}\n"
+    } else {
+        "{\n  \"ref\": \"TODO\",\n  \"base\": \"TODO\"\n}\n"
+    }
+}
+
+pub fn fork_scaffold_config(
+    root: str,
+    options: Map<str, str>,
+) -> graft.spec.ForkConfig needs { std.sys.Process, std.sys.Env } {
+    let in_place = match options.lookup_str("inPlace") { .Some(v) => v == "true", .None => false }
+    let repo_mode = match options.lookup_str("repoMode") { .Some(v) => v == "true", .None => false }
+    let upstream_opt = options.lookup_str("upstream")
+    let upstream = match upstream_opt {
+        .Some(u) => u,
+        .None => {
+            if in_place {
+                let args: Vec<str> = Vec.new()
+                args.push("remote"); args.push("get-url"); args.push("upstream")
+                let r = exec_file("git", args, root, [], 15_000u64, false)
+                let out = trim_str(r.stdout)
+                if r.passed && out.len() > 0u64 { out } else { "TODO: git URL of the upstream repo" }
+            } else {
+                "TODO: git URL of the upstream repo"
+            }
+        }
+    }
+    let repo = match options.lookup_str("repo") {
+        .Some(r) => r,
+        .None => if in_place { "." } else { "TODO: git URL of your fork" },
+    }
+    let track = options.lookup_str("track")
+    let tag = match options.lookup_str("tag") {
+        .Some(t) => t,
+        .None => "v{version}",
+    }
+    let install = if in_place || repo_mode { "none" } else { "package" }
+    graft.spec.ForkConfig {
+        repo,
+        upstream,
+        tag,
+        track,
+        dir: .None,
+        install,
+        build: .None,
+        timeout: .None,
+    }
+}

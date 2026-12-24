@@ -13,7 +13,7 @@ import { ensureSchema, getForkPolicy, getSyncRun, saveSyncRun, upsertForkPolicy 
 import type { CommunityForkUpstreamUpdatedEvent, FollowPublishedEvent, StorageBucket, SyncRunRecord } from '../src/types.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const GRAFT_BIN = path.resolve(HERE, '../../cli/dist/bin.js');
+const GRAFT_BIN = path.resolve(HERE, '../../../dist/graft');
 
 const gitIn = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-c', 'user.name=tester', '-c', 'user.email=tester@example.com', '-c', 'init.defaultBranch=main', ...args], {
@@ -252,9 +252,8 @@ async function setupCloudFixture(
 
   if (opts.withGraft !== false) {
     execFileSync(
-      process.execPath,
+      GRAFT_BIN,
       [
-        GRAFT_BIN,
         'add',
         'upstream-sync',
         '--package',

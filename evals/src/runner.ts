@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { AgentRunnerConfig } from './types.js';
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
-export const CLI_BIN = path.join(REPO_ROOT, 'packages/cli/dist/bin.js');
+export const CLI_BIN = path.join(REPO_ROOT, 'dist/graft');
 export const SKILL_PATH = path.join(REPO_ROOT, 'packages/skill/SKILL.md');
 export const STUB_AGENT_PATH = path.join(import.meta.dirname, 'stub-agent.mjs');
 
@@ -87,5 +87,5 @@ export function resolveRunnerFromEnv(env: NodeJS.ProcessEnv = process.env): { ru
 }
 
 export function graftCommandString(): string {
-  return `${quote(process.execPath)} ${quote(CLI_BIN)}`;
+  return quote(CLI_BIN);
 }

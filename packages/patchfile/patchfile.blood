@@ -1,0 +1,641 @@
+// Pure zero-capability multi-file unified patch engine, fuzz-0 anchor locator,
+// reverse-patch detector, scoped diff builder, and 3-way merge wrapper.
+namespace graft.patchfile
+
+@derive(Eq, Show, std.Json)
+pub struct PatchHunk {
+    @std.Json(rename: "oldStart")
+    pub old_start: u64
+    @std.Json(rename: "oldLines")
+    pub old_lines: u64
+    @std.Json(rename: "newStart")
+    pub new_start: u64
+    @std.Json(rename: "newLines")
+    pub new_lines: u64
+    pub lines: Vec<str>
+    pub no_eof_nl_old: bool = false
+    pub no_eof_nl_new: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FilePatch {
+    pub old_file: Option<str>
+    pub new_file: Option<str>
+    pub hunks: Vec<PatchHunk>
+    pub is_create: bool = false
+    pub is_delete: bool = false
+    pub is_binary: bool = false
+}
+
+@derive(Eq, Show)
+pub struct HunkMatch {
+    pub line: Option<u64>
+    pub offset: Option<i64>
+    pub occurrences: u64
+}
+
+pub fn normalize_lf(s: str) -> str {
+    s.replace("\r\n", "\n")
+}
+
+pub fn patch_has_cr(p: FilePatch) -> bool {
+    for h in p.hunks {
+        for l in h.lines {
+            if l.ends_with("\r") { return true }
+        }
+    }
+    false
+}
+
+pub fn patch_target(p: FilePatch) -> str {
+    match p.old_file {
+        .Some(f) => f.clone()
+        .None => match p.new_file {
+            .Some(f) => f.clone()
+            .None => ""
+        }
+    }
+}
+
+priv fn strip_patch_path(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t == "/dev/null" { return .None }
+    // Drop trailing tab timestamp (e.g. `a/foo.js\t2026-...`)
+    let tab: Option<u64> = try { .Some(t.find("\t")?) } catch { _ => .None }
+    let no_tab = match tab {
+        .Some(pos) => t[0u64..pos].clone()
+        .None => t.clone()
+    }
+    // Unquote git-quoted paths if wrapped in "..."
+    let unquoted = if no_tab.starts_with("\"") && no_tab.ends_with("\"") && no_tab.len() >= 2u64 {
+        no_tab[1u64..(no_tab.len() - 1u64)].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        no_tab
+    }
+    if unquoted == "/dev/null" { return .None }
+    if unquoted.starts_with("a/") || unquoted.starts_with("b/") {
+        return .Some(unquoted[2u64..unquoted.len()].clone())
+    }
+    .Some(unquoted)
+}
+
+priv fn parse_u64_part(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+priv fn parse_range_pair(s: str) -> Option<(u64, u64)> {
+    let comma: Option<u64> = try { .Some(s.find(",")?) } catch { _ => .None }
+    match comma {
+        .Some(c) => {
+            let start = match parse_u64_part(s[0u64..c].clone()) { .Some(v) => v, .None => return .None }
+            let count = match parse_u64_part(s[(c + 1u64)..s.len()].clone()) { .Some(v) => v, .None => return .None }
+            .Some((start, count))
+        }
+        .None => {
+            let start = match parse_u64_part(s) { .Some(v) => v, .None => return .None }
+            .Some((start, 1u64))
+        }
+    }
+}
+
+priv fn parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") { return .None }
+    let rest = line[4u64..line.len()].clone()
+    let end_at: Option<u64> = try { .Some(rest.find(" @@")?) } catch { _ => .None }
+    let body = match end_at { .Some(p) => rest[0u64..p].clone(), .None => return .None }
+    let sp: Option<u64> = try { .Some(body.find(" +")?) } catch { _ => .None }
+    let sp_pos = match sp { .Some(p) => p, .None => return .None }
+    let old_part = body[0u64..sp_pos].clone()
+    let new_part = body[(sp_pos + 2u64)..body.len()].clone()
+    let (os, ol) = match parse_range_pair(old_part) { .Some(v) => v, .None => return .None }
+    let (ns, nl) = match parse_range_pair(new_part) { .Some(v) => v, .None => return .None }
+    .Some((os, ol, ns, nl))
+}
+
+priv fn split_raw_lines(text: str) -> Vec<str> {
+    // Split on '\n' preserving '\r' at the end of lines for CRLF detection
+    if text.is_empty() { return [] }
+    let raw = text.split("\n")
+    // Drop trailing empty element if text ended with '\n'
+    if raw.len() > 0u64 && raw[raw.len() - 1u64].is_empty() {
+        return raw.slice(0u64, raw.len() - 1u64)
+    }
+    raw
+}
+
+// Parse a git-style unified patch (as written by `pnpm patch-commit`, `git diff`, or `diff`).
+pub fn parse_patch_file(text: str) -> Vec<FilePatch> {
+    let lines = split_raw_lines(text)
+    let out: Vec<FilePatch> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+
+    let cur_old: Option<str> = .None
+    let cur_new: Option<str> = .None
+    let cur_hunks: Vec<PatchHunk> = []
+    let cur_create = false
+    let cur_delete = false
+    let cur_binary = false
+    let has_entry = false
+
+    while i < n {
+        let line = lines[i]
+        let clean = if line.ends_with("\r") { line[0u64..(line.len() - 1u64)].clone() } else { line.clone() }
+
+        if clean.starts_with("diff --git ") {
+            if has_entry && (cur_hunks.len() > 0u64 || cur_old.is_some() || cur_new.is_some()) {
+                out.push(FilePatch {
+                    old_file: if cur_create { .None } else { cur_old.clone() }
+                    new_file: if cur_delete { .None } else { cur_new.clone() }
+                    hunks: move cur_hunks
+                    is_create: cur_create
+                    is_delete: cur_delete
+                    is_binary: cur_binary
+                })
+                cur_hunks = []
+            }
+            cur_old = .None
+            cur_new = .None
+            cur_create = false
+            cur_delete = false
+            cur_binary = false
+            has_entry = true
+            // Extract fallback paths from `diff --git a/X b/Y`
+            let rest = clean[11u64..clean.len()].clone()
+            let b_sep: Option<u64> = try { .Some(rest.find(" b/")?) } catch { _ => .None }
+            match b_sep {
+                .Some(pos) => {
+                    cur_old = strip_patch_path(rest[0u64..pos].clone())
+                    cur_new = strip_patch_path(rest[(pos + 1u64)..rest.len()].clone())
+                }
+                .None => ()
+            }
+            i += 1u64
+            continue
+        }
+
+        if clean.starts_with("new file mode ") {
+            cur_create = true
+            has_entry = true
+            i += 1u64
+            continue
+        }
+        if clean.starts_with("deleted file mode ") {
+            cur_delete = true
+            has_entry = true
+            i += 1u64
+            continue
+        }
+        if clean.starts_with("Binary files ") || clean == "GIT binary patch" {
+            cur_binary = true
+            has_entry = true
+            i += 1u64
+            continue
+        }
+        if clean.starts_with("--- ") {
+            // If we already have hunks or a previous `---`/`+++` without `diff --git`, flush it
+            if has_entry && cur_hunks.len() > 0u64 {
+                out.push(FilePatch {
+                    old_file: if cur_create { .None } else { cur_old.clone() }
+                    new_file: if cur_delete { .None } else { cur_new.clone() }
+                    hunks: move cur_hunks
+                    is_create: cur_create
+                    is_delete: cur_delete
+                    is_binary: cur_binary
+                })
+                cur_hunks = []
+                cur_old = .None
+                cur_new = .None
+                cur_create = false
+                cur_delete = false
+                cur_binary = false
+            }
+            let p = strip_patch_path(clean[4u64..clean.len()].clone())
+            if p.is_none() { cur_create = true }
+            cur_old = p
+            has_entry = true
+            i += 1u64
+            continue
+        }
+        if clean.starts_with("+++ ") {
+            let p = strip_patch_path(clean[4u64..clean.len()].clone())
+            if p.is_none() { cur_delete = true }
+            cur_new = p
+            has_entry = true
+            i += 1u64
+            continue
+        }
+
+        match parse_hunk_header(clean) {
+            .Some((os, ol, ns, nl)) => {
+                has_entry = true
+                let hlines: Vec<str> = []
+                let seen_old: u64 = 0u64
+                let seen_new: u64 = 0u64
+                let no_nl_old = false
+                let no_nl_new = false
+                let last_prefix: u8 = ' '
+                i += 1u64
+                while i < n {
+                    let hl = lines[i]
+                    let hclean = if hl.ends_with("\r") { hl[0u64..(hl.len() - 1u64)].clone() } else { hl.clone() }
+                    if hclean.starts_with("\\ No newline at end of file") {
+                        if last_prefix == '-' { no_nl_old = true }
+                        else if last_prefix == '+' { no_nl_new = true }
+                        else { no_nl_old = true; no_nl_new = true }
+                        i += 1u64
+                        continue
+                    }
+                    if seen_old >= ol && seen_new >= nl { break }
+                    if hl.is_empty() {
+                        // Empty context line in some patches
+                        hlines.push(" ")
+                        seen_old += 1u64
+                        seen_new += 1u64
+                        last_prefix = ' '
+                        i += 1u64
+                        continue
+                    }
+                    let tag = hl.byte(0u64)
+                    if tag == ' ' {
+                        hlines.push(hl.clone())
+                        seen_old += 1u64
+                        seen_new += 1u64
+                        last_prefix = ' '
+                        i += 1u64
+                    } else if tag == '-' {
+                        hlines.push(hl.clone())
+                        seen_old += 1u64
+                        last_prefix = '-'
+                        i += 1u64
+                    } else if tag == '+' {
+                        hlines.push(hl.clone())
+                        seen_new += 1u64
+                        last_prefix = '+'
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                cur_hunks.push(PatchHunk {
+                    old_start: os
+                    old_lines: ol
+                    new_start: ns
+                    new_lines: nl
+                    lines: move hlines
+                    no_eof_nl_old: no_nl_old
+                    no_eof_nl_new: no_nl_new
+                })
+                continue
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+
+    if has_entry && (cur_hunks.len() > 0u64 || cur_old.is_some() || cur_new.is_some()) {
+        out.push(FilePatch {
+            old_file: if cur_create { .None } else { cur_old.clone() }
+            new_file: if cur_delete { .None } else { cur_new.clone() }
+            hunks: move cur_hunks
+            is_create: cur_create
+            is_delete: cur_delete
+            is_binary: cur_binary
+        })
+    }
+    out
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    if s.ends_with("\r") { s[0u64..(s.len() - 1u64)].clone() } else { s.clone() }
+}
+
+priv fn hunk_old_lines(hunk: PatchHunk) -> (Vec<str>, bool) {
+    let raw: Vec<str> = []
+    let has_cr = false
+    for l in hunk.lines {
+        if l.len() > 0u64 && (l.byte(0u64) == ' ' || l.byte(0u64) == '-') {
+            let body = l[1u64..l.len()].clone()
+            if body.ends_with("\r") { has_cr = true }
+            raw.push(move body)
+        }
+    }
+    if has_cr { return (raw, true) }
+    let clean: Vec<str> = []
+    for r in raw { clean.push(strip_trailing_cr(r)) }
+    (clean, false)
+}
+
+// Locate a hunk's old side (context + removed lines) exactly in `content` (tolerating CRLF vs LF).
+pub fn locate_hunk(content: str, hunk: PatchHunk) -> HunkMatch {
+    let (old_lines, hunk_has_cr) = hunk_old_lines(hunk)
+    if old_lines.is_empty() {
+        return HunkMatch { line: .Some(hunk.old_start), offset: .Some(0i64), occurrences: 1u64 }
+    }
+    let text = if hunk_has_cr { content.clone() } else { normalize_lf(content) }
+    let lines = text.split("\n")
+    let hits: Vec<u64> = []
+    let m = old_lines.len()
+    if lines.len() >= m {
+        let i: u64 = 0u64
+        while i + m <= lines.len() {
+            let matched = true
+            let j: u64 = 0u64
+            while j < m {
+                if lines[i + j] != old_lines[j] {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched { hits.push(i + 1u64) }
+            i += 1u64
+        }
+    }
+    if hits.is_empty() {
+        return HunkMatch { line: .None, offset: .None, occurrences: 0u64 }
+    }
+    let best = hits[0u64]
+    let best_dist = abs_diff(best, hunk.old_start)
+    let k: u64 = 1u64
+    while k < hits.len() {
+        let d = abs_diff(hits[k], hunk.old_start)
+        if d < best_dist {
+            best = hits[k]
+            best_dist = d
+        }
+        k += 1u64
+    }
+    let off = best.to_i64() - hunk.old_start.to_i64()
+    HunkMatch { line: .Some(best), offset: .Some(off), occurrences: hits.len() }
+}
+
+priv fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn apply_hunks_exact(content: str, hunks: [PatchHunk]) -> Option<str> {
+    let ends_nl = content.ends_with("\n")
+    let lines = if content.is_empty() {
+        let empty: Vec<str> = []
+        empty
+    } else if ends_nl {
+        let parts = content.split("\n")
+        parts.slice(0u64, parts.len() - 1u64)
+    } else {
+        content.split("\n")
+    }
+
+    let out: Vec<str> = []
+    let cursor: u64 = 0u64
+    let out_ends_nl = ends_nl
+
+    for h in hunks {
+        let old_l: Vec<str> = []
+        let new_l: Vec<str> = []
+        for l in h.lines {
+            if l.is_empty() {
+                old_l.push("")
+                new_l.push("")
+                continue
+            }
+            let tag = l.byte(0u64)
+            let body = l[1u64..l.len()].clone()
+            if tag == ' ' {
+                old_l.push(body.clone())
+                new_l.push(move body)
+            } else if tag == '-' {
+                old_l.push(move body)
+            } else if tag == '+' {
+                new_l.push(move body)
+            }
+        }
+
+        let pos: u64 = if old_l.is_empty() {
+            // Pure insertion (e.g. new file)
+            if h.old_start == 0u64 { cursor } else {
+                let target = h.old_start - 1u64
+                if target < cursor { return .None }
+                if target > lines.len() { lines.len() } else { target }
+            }
+        } else {
+            // Find closest match to h.old_start - 1 starting at >= cursor
+            let want = if h.old_start > 0u64 { h.old_start - 1u64 } else { 0u64 }
+            let m = old_l.len()
+            let found: Option<u64> = .None
+            let best_d: u64 = std.u64.MAX
+            if lines.len() >= m {
+                let i = cursor
+                while i + m <= lines.len() {
+                    let ok = true
+                    let j: u64 = 0u64
+                    while j < m {
+                        if lines[i + j] != old_l[j] { ok = false; break }
+                        j += 1u64
+                    }
+                    if ok {
+                        let d = abs_diff(i, want)
+                        if d < best_d {
+                            found = .Some(i)
+                            best_d = d
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+            match found {
+                .Some(p) => p
+                .None => return .None
+            }
+        }
+
+        // Copy untouched lines up to pos
+        let ci = cursor
+        while ci < pos {
+            out.push(lines[ci].clone())
+            ci += 1u64
+        }
+        // Emit replacement lines
+        for nl in new_l {
+            out.push(nl.clone())
+        }
+        cursor = pos + old_l.len()
+
+        // If hunk reaches the end of file, honor its no-EOF-newline marker
+        if cursor == lines.len() {
+            if h.no_eof_nl_new { out_ends_nl = false }
+            else if h.no_eof_nl_old && !h.no_eof_nl_new { out_ends_nl = true }
+            else if lines.is_empty() && !h.no_eof_nl_new { out_ends_nl = true }
+        }
+    }
+
+    // Copy remaining tail
+    let ti = cursor
+    while ti < lines.len() {
+        out.push(lines[ti].clone())
+        ti += 1u64
+    }
+
+    if out.is_empty() { return .Some("") }
+    let joined = std.text.join(out, "\n")
+    if out_ends_nl { .Some("${joined}\n") } else { .Some(joined) }
+}
+
+priv fn hunks_to_lf(hunks: [PatchHunk]) -> Vec<PatchHunk> {
+    let out: Vec<PatchHunk> = []
+    for h in hunks {
+        let ls: Vec<str> = []
+        for l in h.lines { ls.push(strip_trailing_cr(l)) }
+        out.push(PatchHunk {
+            old_start: h.old_start
+            old_lines: h.old_lines
+            new_start: h.new_start
+            new_lines: h.new_lines
+            lines: move ls
+            no_eof_nl_old: h.no_eof_nl_old
+            no_eof_nl_new: h.no_eof_nl_new
+        })
+    }
+    out
+}
+
+pub fn reverse_hunks(hunks: [PatchHunk]) -> Vec<PatchHunk> {
+    let out: Vec<PatchHunk> = []
+    for h in hunks {
+        let ls: Vec<str> = []
+        for l in h.lines {
+            if l.is_empty() {
+                ls.push("")
+            } else if l.byte(0u64) == '-' {
+                ls.push("+${l[1u64..l.len()]}")
+            } else if l.byte(0u64) == '+' {
+                ls.push("-${l[1u64..l.len()]}")
+            } else {
+                ls.push(l.clone())
+            }
+        }
+        out.push(PatchHunk {
+            old_start: h.new_start
+            old_lines: h.new_lines
+            new_start: h.old_start
+            new_lines: h.old_lines
+            lines: move ls
+            no_eof_nl_old: h.no_eof_nl_new
+            no_eof_nl_new: h.no_eof_nl_old
+        })
+    }
+    out
+}
+
+// Apply one file's patch with fuzz 0 (CRLF-aware, handles hunkless creates/deletes).
+pub fn apply_file_patch(content: str, patch: FilePatch) -> Option<str> {
+    if patch.hunks.is_empty() {
+        if patch.old_file.is_none() || patch.new_file.is_none() { return .Some("") }
+        return .None
+    }
+    match apply_hunks_exact(content, patch.hunks.view_of()) {
+        .Some(res) => return .Some(res)
+        .None => ()
+    }
+    let has_crlf = content.contains("\r\n")
+    if !has_crlf && !patch_has_cr(patch) { return .None }
+    let lf_hunks = hunks_to_lf(patch.hunks.view_of())
+    match apply_hunks_exact(normalize_lf(content), lf_hunks.view_of()) {
+        .Some(applied) => {
+            if has_crlf { .Some(applied.replace("\n", "\r\n")) } else { .Some(applied) }
+        }
+        .None => .None
+    }
+}
+
+// Apply the reverse of one file's patch with fuzz 0 (CRLF-aware).
+pub fn reverse_file_patch(content: str, patch: FilePatch) -> Option<str> {
+    if patch.hunks.is_empty() { return .None }
+    let rev = reverse_hunks(patch.hunks.view_of())
+    match apply_hunks_exact(content, rev.view_of()) {
+        .Some(res) => return .Some(res)
+        .None => ()
+    }
+    let has_crlf = content.contains("\r\n")
+    if !has_crlf && !patch_has_cr(patch) { return .None }
+    let lf_rev = hunks_to_lf(rev.view_of())
+    apply_hunks_exact(normalize_lf(content), lf_rev.view_of())
+}
+
+// Short human description of a hunk: its first changed line.
+pub fn describe_hunk(hunk: PatchHunk) -> str {
+    let first = ""
+    for l in hunk.lines {
+        if l.len() > 0u64 && (l.byte(0u64) == '+' || l.byte(0u64) == '-') {
+            first = l.clone()
+            break
+        }
+    }
+    if first.is_empty() { return "adds ``" }
+    let verb = if first.byte(0u64) == '-' { "replaces" } else { "adds" }
+    let text = first[1u64..first.len()].clone().trim()
+    let shown = if text.len() > 70u64 {
+        let cut = text.floor_char_boundary(67u64)
+        "${text[0u64..cut]}…"
+    } else {
+        text
+    }
+    "${verb} `${shown}`"
+}
+
+// Compute a unified diff between two text files using Blood's pure `pkg/diff` (zero git subprocess!).
+pub fn unified_diff_text(old_label: str, new_label: str, old_text: str, new_text: str, context: u64) -> str {
+    if old_text == new_text { return "" }
+    let raw = diff.format_unified(old_text, new_text, old_label, new_label, context)
+    try { raw.to_str()? } catch { _ => "" }
+}
+
+// Pure Blood 3-way merge using `pkg/diff.merge3` (replaces Kody's TS merge3.ts).
+@derive(Eq, Show)
+pub struct Merge3Result {
+    pub content: str
+    pub conflicted: bool
+    pub conflicts: u64
+}
+
+pub fn merge3_text(base: str, ours: str, theirs: str, ours_label: str, theirs_label: str) -> Merge3Result {
+    let opts = diff.Merge3Options {
+        marker_size: 7u64
+        style: diff.ConflictStyle.Merge
+        base_label: ""
+        ours_label: ours_label.clone()
+        theirs_label: theirs_label.clone()
+        union_lists: false
+        eol: ""
+    }
+    let out = diff.merge_lines_3way(std.bytes.of_str(base), std.bytes.of_str(ours), std.bytes.of_str(theirs), opts)
+    let text = try { out.bytes.to_str()? } catch { _ => "" }
+    Merge3Result {
+        content: text
+        conflicted: out.conflicts > 0u64
+        conflicts: out.conflicts
+    }
+}
+
+// True when a hunk in `package.json` or `Cargo.toml` only changes the `"version"` / `version =` line.
+pub fn is_trivial_version_hunk(file: str, hunk: PatchHunk) -> bool {
+    let is_pkg_json = file == "package.json" || file.ends_with("/package.json")
+    let is_cargo = file == "Cargo.toml" || file.ends_with("/Cargo.toml")
+    if !is_pkg_json && !is_cargo { return false }
+    let changed: Vec<str> = []
+    for l in hunk.lines {
+        if l.len() > 0u64 && (l.byte(0u64) == '+' || l.byte(0u64) == '-') {
+            changed.push(l[1u64..l.len()].clone().trim())
+        }
+    }
+    if changed.is_empty() { return false }
+    for c in changed {
+        if is_pkg_json {
+            if !c.starts_with("\"version\"") { return false }
+        } else {
+            if !c.starts_with("version =") && !c.starts_with("version=") { return false }
+        }
+    }
+    true
+}

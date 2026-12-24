@@ -1,0 +1,86 @@
+namespace graft.patchfile
+
+test "parse, locate, apply, and reverse unified patch with shifted lines" {
+    let orig = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n"
+    let mod1 = "const a = 1;\nconst b = 20;\nconst c = 3;\nconst d = 4;\n"
+    let patch_text = unified_diff_text("a/index.js", "b/index.js", orig, mod1, 1u64)
+    let files = parse_patch_file(patch_text)
+    assert files.len() == 1u64
+    assert files[0u64].old_file == .Some("index.js")
+    assert files[0u64].new_file == .Some("index.js")
+    assert files[0u64].hunks.len() == 1u64
+
+    // Exact apply round-trip
+    assert apply_file_patch(orig, files[0u64]) == .Some(mod1.clone())
+    assert reverse_file_patch(mod1, files[0u64]) == .Some(orig.clone())
+
+    // Shifted upstream lines (fuzz 0, offset +3)
+    let shifted = "// header 1\n// header 2\n// header 3\n${orig}"
+    let loc = locate_hunk(shifted, files[0u64].hunks[0u64])
+    assert loc.occurrences == 1u64
+    assert loc.offset == .Some(3i64)
+    assert apply_file_patch(shifted, files[0u64]) == .Some("// header 1\n// header 2\n// header 3\n${mod1}")
+}
+
+test "CRLF tolerance when applying LF patch to CRLF file" {
+    let orig_lf = "line1\nline2\nline3\n"
+    let mod_lf = "line1\nline2_mod\nline3\n"
+    let patch_text = unified_diff_text("a/f.txt", "b/f.txt", orig_lf, mod_lf, 1u64)
+    let files = parse_patch_file(patch_text)
+    let orig_crlf = "line1\r\nline2\r\nline3\r\n"
+    let res = apply_file_patch(orig_crlf, files[0u64])
+    assert res == .Some("line1\r\nline2_mod\r\nline3\r\n")
+}
+
+test "merge3 clean merge and conflict markers" {
+    let base = "a\nb\nc\nd\n"
+    let ours = "a_ours\nb\nc\nd\n"
+    let theirs = "a\nb\nc\nd_theirs\n"
+    let clean = merge3_text(base, ours, theirs, "HEAD", "upstream")
+    assert !clean.conflicted
+    assert clean.content == "a_ours\nb\nc\nd_theirs\n"
+
+    let ours2 = "a\nb_ours\nc\nd\n"
+    let theirs2 = "a\nb_theirs\nc\nd\n"
+    let conf = merge3_text(base, ours2, theirs2, "HEAD", "upstream")
+    assert conf.conflicted
+    assert conf.conflicts == 1u64
+    assert conf.content.contains("<<<<<<< HEAD")
+    assert conf.content.contains(">>>>>>> upstream")
+}
+
+test "trivial version hunk detection" {
+    let h = PatchHunk {
+        old_start: 1u64, old_lines: 3u64, new_start: 1u64, new_lines: 3u64
+        lines: [" {", "-  \"version\": \"1.0.0\",", "+  \"version\": \"1.0.1\",", " }"]
+    }
+    assert is_trivial_version_hunk("package.json", h)
+    assert !is_trivial_version_hunk("src/index.js", h)
+}
+
+test "property: unified diff + apply round-trips arbitrary edits" {
+    verify.property(seed: 7, trials: 100) { mut t =>
+        let n = t.uint_span(1u64, 8u64)
+        let a_lines: Vec<str> = []
+        let b_lines: Vec<str> = []
+        let i: u64 = 0u64
+        while i < n {
+            let v = t.uint_span(0u64, 4u64)
+            a_lines.push("line_${i}_${v}")
+            let change = t.uint_span(0u64, 2u64)
+            if change == 0u64 {
+                b_lines.push("line_${i}_mod_${v}")
+            } else {
+                b_lines.push("line_${i}_${v}")
+            }
+            i += 1u64
+        }
+        let a = "${std.text.join(a_lines, "\n")}\n"
+        let b = "${std.text.join(b_lines, "\n")}\n"
+        if a == b { return true }
+        let ptxt = unified_diff_text("a/t.txt", "b/t.txt", a, b, 2u64)
+        let parsed = parse_patch_file(ptxt)
+        if parsed.len() != 1u64 { return false }
+        apply_file_patch(a, parsed[0u64]) == .Some(b)
+    }
+}

@@ -32,6 +32,7 @@ jobs:
         with:
           # `git subtree split` needs full history for deterministic commits.
           fetch-depth: 0
+      - uses: ./.github/actions/setup-blood
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:

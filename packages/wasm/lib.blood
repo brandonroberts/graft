@@ -1,0 +1,231 @@
+// Freestanding wasm32-unknown-unknown C ABI exposing Graft's pure Blood spec, version,
+// patchfile, 3-way merge, and zlib codecs for Cloudflare Workers (packages/kody) and JS hosts.
+// Zero host imports, zero unsafe, zero GC.
+namespace graft.wasm
+
+priv fn write_out_bytes(data: [u8], mut out: [u8]) -> i32 {
+    let n = data.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = data[i]
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+priv fn write_out_str(s: str, mut out: [u8]) -> i32 {
+    let bytes = std.bytes.of_str(s)
+    write_out_bytes(bytes.view_of(), mut out)
+}
+
+@export("graft_wasm_abi_version")
+pub fn graft_wasm_abi_version() -> u32 {
+    1u32
+}
+
+@derive(std.Json)
+priv struct ParseReq {
+    text: str
+    @std.Json(rename: "directoryName", omit_empty: true)
+    directory_name: Option<str> = .None
+}
+
+@export("graft_parse_md")
+pub fn graft_parse_md(input: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(input)? } catch { _ => return -1i32 }
+    let req = try { std.json.decode<ParseReq>(s)? } catch { _ => return -1i32 }
+    let res = graft.spec.parse_graft(req.text, req.directory_name)
+    let json = std.json.encode<graft.spec.ParseResult>(res)
+    write_out_str(json, mut out)
+}
+
+@derive(std.Json)
+priv struct EditVariantReq {
+    range: str
+    module: str
+}
+
+@derive(std.Json)
+priv struct EditRangeUpdateReq {
+    index: u64
+    range: str
+}
+
+@derive(std.Json)
+priv struct EditReq {
+    text: str
+    @std.Json(omit_empty: true)
+    status: Option<str> = .None
+    @std.Json(omit_empty: true)
+    verified: Option<str> = .None
+    @std.Json(rename: "addVariant", omit_empty: true)
+    add_variant: Option<EditVariantReq> = .None
+    @std.Json(rename: "rangeUpdates", omit_empty: true)
+    range_updates: Option<Vec<EditRangeUpdateReq>> = .None
+    @std.Json(omit_empty: true)
+    history: Option<str> = .None
+    @std.Json(omit_empty: true)
+    date: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct EditResp {
+    ok: bool
+    @std.Json(omit_empty: true)
+    text: Option<str> = .None
+    @std.Json(omit_empty: true)
+    error: Option<str> = .None
+}
+
+@export("graft_edit_md")
+pub fn graft_edit_md(input: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(input)? } catch { _ => return -1i32 }
+    let req = try { std.json.decode<EditReq>(s)? } catch { _ => return -1i32 }
+    let ed = try { graft.spec.editor_new(req.text)? } catch {
+        e => {
+            let resp = EditResp { ok: false, error: .Some(e.msg) }
+            return write_out_str(std.json.encode<EditResp>(resp), mut out)
+        }
+    }
+    match req.status {
+        .Some(st) => graft.spec.editor_set_status(mut ed, st)
+        .None => ()
+    }
+    match req.verified {
+        .Some(v) => graft.spec.editor_set_verified(mut ed, v)
+        .None => ()
+    }
+    match req.add_variant {
+        .Some(av) => {
+            let upds: Vec<graft.spec.RangeUpdate> = []
+            match req.range_updates {
+                .Some(list) => {
+                    for u in list {
+                        upds.push(graft.spec.RangeUpdate { index: u.index, range: u.range.clone() })
+                    }
+                }
+                .None => ()
+            }
+            graft.spec.editor_add_variant(mut ed, graft.spec.VariantRef { range: av.range.clone(), module: av.module.clone() }, upds.view_of())
+        }
+        .None => ()
+    }
+    match req.history {
+        .Some(h) => {
+            let d = req.date ?? "1970-01-01"
+            graft.spec.editor_append_history(mut ed, h, d)
+        }
+        .None => ()
+    }
+    let resp = EditResp { ok: true, text: .Some(graft.spec.editor_to_string(ed)) }
+    write_out_str(std.json.encode<EditResp>(resp), mut out)
+}
+
+@derive(std.Json)
+priv struct Merge3Req {
+    base: str
+    ours: str
+    theirs: str
+    @std.Json(rename: "oursLabel", omit_empty: true)
+    ours_label: Option<str> = .None
+    @std.Json(rename: "theirsLabel", omit_empty: true)
+    theirs_label: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Merge3Resp {
+    content: str
+    conflicted: bool
+    conflicts: u64
+}
+
+@export("graft_merge3")
+pub fn graft_merge3(input: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(input)? } catch { _ => return -1i32 }
+    let req = try { std.json.decode<Merge3Req>(s)? } catch { _ => return -1i32 }
+    let res = graft.patchfile.merge3_text(req.base, req.ours, req.theirs, req.ours_label ?? "ours", req.theirs_label ?? "theirs")
+    let resp = Merge3Resp { content: res.content, conflicted: res.conflicted, conflicts: res.conflicts }
+    write_out_str(std.json.encode<Merge3Resp>(resp), mut out)
+}
+
+@derive(std.Json)
+priv struct DiffReq {
+    @std.Json(rename: "oldLabel")
+    old_label: str
+    @std.Json(rename: "newLabel")
+    new_label: str
+    @std.Json(rename: "oldText")
+    old_text: str
+    @std.Json(rename: "newText")
+    new_text: str
+    context: u64 = 3u64
+}
+
+@export("graft_diff_unified")
+pub fn graft_diff_unified(input: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(input)? } catch { _ => return -1i32 }
+    let req = try { std.json.decode<DiffReq>(s)? } catch { _ => return -1i32 }
+    let p = graft.patchfile.unified_diff_text(req.old_label, req.new_label, req.old_text, req.new_text, req.context)
+    write_out_str(p, mut out)
+}
+
+@derive(std.Json)
+priv struct SemverOpReq {
+    op: str
+    ecosystem: str = "npm"
+    a: str
+    @std.Json(omit_empty: true)
+    b: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SemverOpResp {
+    @std.Json(omit_empty: true)
+    bool_val: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    cmp_val: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    str_val: Option<str> = .None
+}
+
+@export("graft_version_op")
+pub fn graft_version_op(input: [u8], mut out: [u8]) -> i32 {
+    let s = try { std.text.from_utf8_slice(input)? } catch { _ => return -1i32 }
+    let req = try { std.json.decode<SemverOpReq>(s)? } catch { _ => return -1i32 }
+    let eco = req.ecosystem
+    let b = req.b ?? ""
+    let resp = match req.op {
+        "valid" => SemverOpResp { bool_val: .Some(graft.spec.scheme_valid(eco, req.a)) }
+        "validRange" => SemverOpResp { bool_val: .Some(graft.spec.scheme_valid_range(eco, req.a)) }
+        "satisfies" => SemverOpResp { bool_val: .Some(graft.spec.scheme_satisfies(eco, req.a, b)) }
+        "intersects" => SemverOpResp { bool_val: .Some(graft.spec.scheme_intersects(eco, req.a, b)) }
+        "compare" => {
+            let c: i64 = match graft.spec.scheme_compare(eco, req.a, b) {
+                Ordering.Less => -1i64
+                Ordering.Equal => 0i64
+                Ordering.Greater => 1i64
+            }
+            SemverOpResp { cmp_val: .Some(c) }
+        }
+        "minVersion" => SemverOpResp { str_val: graft.spec.scheme_min_version(eco, req.a) }
+        "capBelow" => SemverOpResp { str_val: .Some(graft.spec.scheme_cap_below(eco, req.a, b)) }
+        _ => SemverOpResp {}
+    }
+    write_out_str(std.json.encode<SemverOpResp>(resp), mut out)
+}
+
+@export("graft_zlib_deflate")
+pub fn graft_zlib_deflate(input: [u8], mut out: [u8]) -> i32 {
+    let compressed = std.compress.deflate.deflate_zlib(input)
+    write_out_bytes(compressed.view_of(), mut out)
+}
+
+@export("graft_zlib_inflate")
+pub fn graft_zlib_inflate(input: [u8], mut out: [u8]) -> i32 {
+    let opts = std.compress.deflate.Options.default()
+    let raw = try { std.compress.deflate.inflate_zlib(input, opts)? } catch { _ => return -1i32 }
+    write_out_bytes(raw.view_of(), mut out)
+}

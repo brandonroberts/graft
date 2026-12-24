@@ -1,0 +1,1171 @@
+namespace graft.core;
+
+// Package manager detection, workspace manifest discovery, pnpm catalog/override/extension
+// updates, ecosystem install/reinstall, and transactional WorkspaceSnapshot rollback.
+
+pub fn is_yarn_berry(dir: str) -> bool needs { std.sys.Fs } {
+    if file_exists(path_join(dir.clone(), ".yarnrc.yml"))
+        || file_exists(path_join(dir.clone(), ".pnp.cjs"))
+        || file_exists(path_join(dir.clone(), ".pnp.js"))
+    {
+        return true
+    }
+    match read_text_opt(path_join(dir, "yarn.lock")) {
+        .Some(t) => {
+            let head = if t.len() > 4096u64 { t[0u64..4096u64].clone() } else { t }
+            starts_with_str(head.clone(), "__metadata:") || contains_str(head, "\n__metadata:")
+        }
+        .None => false,
+    }
+}
+
+/// Detect the npm package manager walking up from `root`:
+/// `"pnpm"`, `"npm"`, `"upm"`, `"yarn"`, `"yarn-berry"`, `"bun"`. Defaults to `"npm"`.
+pub fn detect_package_manager(root: str) -> str needs { std.sys.Fs } {
+    let dir = resolve_abs(root)
+    loop {
+        let manifest = path_join(dir.clone(), "package.json")
+        if file_exists(manifest.clone()) {
+            match read_text_opt(manifest) {
+                .Some(text) => {
+                    let val_opt: Option<std.json.Value> = try { .Some(parse_json_value(text)?) } catch { _ => .None }
+                    match val_opt {
+                        .Some(val) => {
+                            match json_obj_get(val, "packageManager") {
+                                .Some(v) => match json_as_str(v) {
+                                    .Some(pm_str) => {
+                                        match parse_declared_pm(pm_str, dir.clone()) {
+                                            .Some(pm) => return pm,
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        if file_exists(path_join(dir.clone(), "pnpm-lock.yaml")) || file_exists(path_join(dir.clone(), "pnpm-workspace.yaml")) {
+            return "pnpm"
+        }
+        if file_exists(path_join(dir.clone(), "package-lock.json")) || file_exists(path_join(dir.clone(), "npm-shrinkwrap.json")) {
+            return "npm"
+        }
+        if file_exists(path_join(dir.clone(), "upm.lock")) {
+            return "upm"
+        }
+        if file_exists(path_join(dir.clone(), "yarn.lock")) {
+            return if is_yarn_berry(dir) { "yarn-berry" } else { "yarn" }
+        }
+        if file_exists(path_join(dir.clone(), "bun.lock")) || file_exists(path_join(dir.clone(), "bun.lockb")) {
+            return "bun"
+        }
+        let parent = path_dirname(dir.clone())
+        if parent == dir { return "npm" }
+        dir = parent
+    }
+}
+
+priv fn parse_declared_pm(raw: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    match index_of_str(raw.clone(), "@", 0u64) {
+        .Some(at) => {
+            let name = raw[0u64..at].clone()
+            let rest = raw[(at + 1u64)..raw.len()].clone()
+            if name == "yarn" {
+                let major_end = 0u64
+                while major_end < rest.len() && rest.byte(major_end) >= '0' && rest.byte(major_end) <= '9' { major_end += 1u64 }
+                if major_end > 0u64 {
+                    match parse_u64_str(rest[0u64..major_end].clone()) {
+                        .Some(m) => return .Some(if m >= 2u64 { "yarn-berry" } else { "yarn" }),
+                        .None => {}
+                    }
+                }
+                return .Some(if is_yarn_berry(dir) { "yarn-berry" } else { "yarn" })
+            }
+            if name == "pnpm" || name == "npm" || name == "bun" || name == "upm" {
+                return .Some(name)
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+pub fn find_up_file(from: str, filename: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = resolve_abs(from)
+    loop {
+        if file_exists(path_join(dir.clone(), filename.clone())) { return .Some(dir) }
+        let parent = path_dirname(dir.clone())
+        if parent == dir { return .None }
+        dir = parent
+    }
+}
+
+/// Nearest workspace/install root at or above `from` (`pnpm-workspace.yaml`, lockfile, or `package.json`).
+pub fn workspace_root(from: str) -> str needs { std.sys.Fs } {
+    match find_up_file(from.clone(), "pnpm-workspace.yaml") {
+        .Some(d) => return d,
+        .None => {}
+    }
+    manifest_root(from)
+}
+
+/// Nearest directory at or above `from` with a lockfile or `package.json`.
+pub fn manifest_root(from: str) -> str needs { std.sys.Fs } {
+    let dir = resolve_abs(from.clone())
+    let fallback: Option<str> = .None
+    let locks = ["bun.lock", "bun.lockb", "package-lock.json", "yarn.lock", "upm.lock", "pnpm-lock.yaml"]
+    loop {
+        let fb_none = match fallback { .None => true, .Some(_) => false }
+        if fb_none && file_exists(path_join(dir.clone(), "package.json")) {
+            fallback = .Some(dir.clone())
+        }
+        for l in locks {
+            if file_exists(path_join(dir.clone(), l.clone())) { return dir }
+        }
+        let parent = path_dirname(dir.clone())
+        if parent == dir {
+            return match fallback { .Some(d) => d, .None => resolve_abs(from) }
+        }
+        dir = parent
+    }
+}
+
+pub fn workspace_manifest_dirs(root: str, extra_dirs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let ws_root = workspace_root(root.clone())
+    let dirs: Vec<str> = Vec.new()
+    let r_abs = resolve_abs(root)
+    dirs.push(r_abs)
+    if !vec_contains_str(dirs.view_of(), ws_root.clone()) { dirs.push(ws_root.clone()) }
+    for ed in extra_dirs {
+        let a = resolve_abs(ed.clone())
+        if !vec_contains_str(dirs.view_of(), a.clone()) { dirs.push(a) }
+    }
+
+    let patterns: Vec<str> = Vec.new()
+    let pnpm_ws = path_join(ws_root.clone(), "pnpm-workspace.yaml")
+    match read_text_opt(pnpm_ws) {
+        .Some(t) => {
+            for p in yaml_read_str_list(t, "packages") { patterns.push(p.clone()) }
+        }
+        .None => {}
+    }
+    let root_pkg = path_join(ws_root.clone(), "package.json")
+    match read_text_opt(root_pkg) {
+        .Some(t) => {
+            let val_opt: Option<std.json.Value> = try { .Some(parse_json_value(t)?) } catch { _ => .None }
+            match val_opt {
+                .Some(val) => {
+                    match json_obj_get(val, "workspaces") {
+                        .Some(wv) => {
+                            match json_as_str_vec(wv.clone()) {
+                                .Some(xs) => { for x in xs { patterns.push(x.clone()) } }
+                                .None => {
+                                    match json_obj_get(wv, "packages") {
+                                        .Some(pv) => match json_as_str_vec(pv) {
+                                            .Some(xs) => { for x in xs { patterns.push(x.clone()) } }
+                                            .None => {}
+                                        },
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let include_pats: Vec<str> = Vec.new()
+    let exclude_pats: Vec<str> = Vec.new()
+    for p in patterns {
+        if starts_with_str(p.clone(), "!") {
+            exclude_pats.push(p[1u64..p.len()].clone())
+        } else if p.len() > 0u64 {
+            include_pats.push(p.clone())
+        }
+    }
+    if include_pats.len() > 0u64 {
+        let skip: Vec<str> = Vec.new()
+        skip.push("node_modules")
+        skip.push(".git")
+        let all_files = walk_files_rel(ws_root.clone(), skip.view_of(), true)
+        for rel in all_files {
+            if path_basename(rel.clone()) != "package.json" { continue }
+            let pkg_rel_dir = path_dirname(rel.clone())
+            let matched = false
+            for pat in include_pats {
+                let norm = pat.clone()
+                while ends_with_str(norm.clone(), "/") { norm = norm[0u64..(norm.len() - 1u64)].clone() }
+                let mglob = if norm == "." { "package.json" } else { "${norm}/package.json" }
+                if glob_matches(mglob, rel.clone()) { matched = true; break }
+            }
+            if !matched { continue }
+            let excluded = false
+            for ex in exclude_pats {
+                if glob_matches(ex.clone(), pkg_rel_dir.clone()) || glob_matches(ex.clone(), rel.clone()) {
+                    excluded = true
+                    break
+                }
+            }
+            if !excluded {
+                let abs_d = path_resolve_from(ws_root.clone(), pkg_rel_dir)
+                if !vec_contains_str(dirs.view_of(), abs_d.clone()) { dirs.push(abs_d) }
+            }
+        }
+    }
+    dirs
+}
+
+pub fn is_declared_npm_dependency(root: str, pkg: str, extra_dirs: [str]) -> bool needs { std.sys.Fs } {
+    let dirs = workspace_manifest_dirs(root, extra_dirs)
+    let fields = ["dependencies", "devDependencies", "optionalDependencies"]
+    for d in dirs {
+        let file = path_join(d.clone(), "package.json")
+        let text = match read_text_opt(file) { .Some(t) => t, .None => continue }
+        let val = try { parse_json_value(text)? } catch { _ => continue }
+        for f in fields {
+            match json_obj_get(val.clone(), f.clone()) {
+                .Some(obj) => {
+                    match json_obj_get(obj, pkg.clone()) {
+                        .Some(_) => return true,
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    false
+}
+
+/// Rewrite a pinned version string (`1.0.0`, `^1.0.0`, `~1.0.0`, `=1.0.0`) from `from` to `to`.
+pub fn bump_pinned_version(value: str, from: str, to: str) -> Option<str> {
+    if value.len() == 0u64 { return .None }
+    let first = value.byte(0u64)
+    if first == '^' || first == '~' || first == '=' {
+        let rest = value[1u64..value.len()].clone()
+        if rest == from {
+            let pfx = value[0u64..1u64].clone()
+            return .Some("${pfx}${to}")
+        }
+        return .None
+    }
+    if value == from { return .Some(to.clone()) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct PkgVersionUpdate {
+    pub pkg: str
+    pub from: str
+    pub to: str
+}
+
+@derive(Eq, Show)
+pub struct PnpmCatalogRef {
+    pub file: str
+    pub field: str
+    pub catalog: str
+}
+
+pub fn find_pnpm_catalog_refs(root: str, pkg: str, extra_dirs: [str]) -> Vec<PnpmCatalogRef> needs { std.sys.Fs } {
+    let ws_root = workspace_root(root.clone())
+    let refs: Vec<PnpmCatalogRef> = Vec.new()
+    let fields = ["dependencies", "devDependencies", "optionalDependencies"]
+    for dir in workspace_manifest_dirs(root, extra_dirs) {
+        let file = path_join(dir.clone(), "package.json")
+        let text = match read_text_opt(file.clone()) { .Some(t) => t, .None => continue }
+        let val = try { parse_json_value(text)? } catch { _ => continue }
+        for f in fields {
+            match json_obj_get(val.clone(), f.clone()) {
+                .Some(obj) => {
+                    match json_obj_get(obj, pkg.clone()) {
+                        .Some(sv) => match json_as_str(sv) {
+                            .Some(spec) => {
+                                if starts_with_str(spec.clone(), "catalog:") {
+                                    let rel = path_relative(ws_root.clone(), file.clone())
+                                    let rel_clean = if rel.len() == 0u64 { "package.json" } else { rel }
+                                    refs.push(PnpmCatalogRef {
+                                        file: rel_clean,
+                                        field: f.clone(),
+                                        catalog: spec[8u64..spec.len()].clone(),
+                                    })
+                                }
+                            }
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    refs
+}
+
+pub fn update_pnpm_catalogs(root: str, updates: [PkgVersionUpdate], dry_run: bool) -> Vec<str> needs { std.sys.Fs } fails { GraftError } {
+    let ws_dir = match find_up_file(root, "pnpm-workspace.yaml") { .Some(d) => d, .None => return Vec.new() }
+    let file = path_join(ws_dir, "pnpm-workspace.yaml")
+    let before = read_text_or_err(file.clone())?
+    let after = before.clone()
+    let moved: Vec<str> = Vec.new()
+    let default_cat = yaml_read_str_map(before.clone(), "catalog")
+    let named_cats = yaml_read_map_keys(before.clone(), "catalogs")
+    for u in updates {
+        match default_cat.lookup_str(u.pkg.clone()) {
+            .Some(val) => {
+                match bump_pinned_version(val, u.from.clone(), u.to.clone()) {
+                    .Some(next) => {
+                        after = yaml_set_in_section(after, "catalog", u.pkg.clone(), graft.spec.yaml_format_scalar(next))
+                        if !vec_contains_str(moved.view_of(), u.pkg.clone()) { moved.push(u.pkg.clone()) }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        for cname in named_cats {
+            let cmap = yaml_read_nested_str_map(before.clone(), "catalogs", cname.clone())
+            match cmap.lookup_str(u.pkg.clone()) {
+                .Some(val) => {
+                    match bump_pinned_version(val, u.from.clone(), u.to.clone()) {
+                        .Some(next) => {
+                            after = yaml_set_in_nested_section(after, "catalogs", cname.clone(), u.pkg.clone(), graft.spec.yaml_format_scalar(next))
+                            if !vec_contains_str(moved.view_of(), u.pkg.clone()) { moved.push(u.pkg.clone()) }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if !dry_run && after != before {
+        write_text_atomic(file, after)?
+    }
+    moved
+}
+
+@derive(Eq, Show)
+pub struct OverridesUpdateResult {
+    pub moved: Vec<str>
+    pub locations: Vec<str>
+}
+
+pub fn update_package_overrides(root: str, pm: str, updates: [PkgVersionUpdate]) -> OverridesUpdateResult needs { std.sys.Fs } fails { GraftError } {
+    let moved: Vec<str> = Vec.new()
+    let locations: Vec<str> = Vec.new()
+    if updates.len() == 0u64 { return OverridesUpdateResult { moved, locations } }
+    let ws_root = workspace_root(root)
+
+    if pm == "pnpm" {
+        let ws_file = path_join(ws_root.clone(), "pnpm-workspace.yaml")
+        match read_text_opt(ws_file.clone()) {
+            .Some(before) => {
+                let ov = yaml_read_str_map(before.clone(), "overrides")
+                let after = before.clone()
+                for u in updates {
+                    match ov.lookup_str(u.pkg.clone()) {
+                        .Some(val) => match bump_pinned_version(val, u.from.clone(), u.to.clone()) {
+                            .Some(next) => {
+                                after = yaml_set_in_section(after, "overrides", u.pkg.clone(), graft.spec.yaml_format_scalar(next))
+                                if !vec_contains_str(moved.view_of(), u.pkg.clone()) { moved.push(u.pkg.clone()) }
+                                if !vec_contains_str(locations.view_of(), "pnpm-workspace.yaml's overrides") {
+                                    locations.push("pnpm-workspace.yaml's overrides")
+                                }
+                            }
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                }
+                if after != before { write_text_atomic(ws_file, after)? }
+            }
+            .None => {}
+        }
+    }
+
+    let manifest_file = path_join(ws_root, "package.json")
+    match read_text_opt(manifest_file.clone()) {
+        .Some(before) => {
+            let val = try { parse_json_value(before.clone())? } catch { _ => return OverridesUpdateResult { moved, locations } }
+            let changed = false
+            if pm == "pnpm" {
+                match json_obj_get(val.clone(), "pnpm") {
+                    .Some(pnpm_obj) => {
+                        match json_obj_get(pnpm_obj.clone(), "overrides") {
+                            .Some(ov) => {
+                                let new_ov = ov.clone()
+                                for u in updates {
+                                    match json_obj_get(ov.clone(), u.pkg.clone()) {
+                                        .Some(sv) => match json_as_str(sv) {
+                                            .Some(s) => match bump_pinned_version(s, u.from.clone(), u.to.clone()) {
+                                                .Some(next) => {
+                                                    new_ov = json_obj_set(new_ov, u.pkg.clone(), std.json.Value.Str { value: next })
+                                                    if !vec_contains_str(moved.view_of(), u.pkg.clone()) { moved.push(u.pkg.clone()) }
+                                                    if !vec_contains_str(locations.view_of(), "package.json pnpm.overrides") {
+                                                        locations.push("package.json pnpm.overrides")
+                                                    }
+                                                    changed = true
+                                                }
+                                                .None => {}
+                                            },
+                                            .None => {}
+                                        },
+                                        .None => {}
+                                    }
+                                }
+                                if changed {
+                                    let new_pnpm = json_obj_set(pnpm_obj, "overrides", new_ov)
+                                    val = json_obj_set(val, "pnpm", new_pnpm)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            } else {
+                let field_name = if pm == "yarn" || pm == "yarn-berry" { "resolutions" } else { "overrides" }
+                let label = "package.json ${field_name}"
+                match json_obj_get(val.clone(), field_name.clone()) {
+                    .Some(ov) => {
+                        let new_ov = ov.clone()
+                        for u in updates {
+                            match json_obj_get(ov.clone(), u.pkg.clone()) {
+                                .Some(sv) => match json_as_str(sv) {
+                                    .Some(s) => match bump_pinned_version(s, u.from.clone(), u.to.clone()) {
+                                        .Some(next) => {
+                                            new_ov = json_obj_set(new_ov, u.pkg.clone(), std.json.Value.Str { value: next })
+                                            if !vec_contains_str(moved.view_of(), u.pkg.clone()) { moved.push(u.pkg.clone()) }
+                                            if !vec_contains_str(locations.view_of(), label.clone()) { locations.push(label.clone()) }
+                                            changed = true
+                                        }
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                        }
+                        if changed {
+                            val = json_obj_set(val, field_name, new_ov)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if changed {
+                let indent = detect_json_indent(before)
+                write_text_atomic(manifest_file, format_json_value(val, indent))?
+            }
+        }
+        .None => {}
+    }
+    OverridesUpdateResult { moved, locations }
+}
+
+pub fn update_declared_npm_specs(root: str, updates: [PkgVersionUpdate], extra_dirs: [str]) -> OverridesUpdateResult needs { std.sys.Fs } fails { GraftError } {
+    let moved: Vec<str> = Vec.new()
+    let files: Vec<str> = Vec.new()
+    let ws_root = workspace_root(root.clone())
+    let fields = ["dependencies", "devDependencies", "optionalDependencies"]
+    for dir in workspace_manifest_dirs(root, extra_dirs) {
+        let file = path_join(dir.clone(), "package.json")
+        let before = match read_text_opt(file.clone()) { .Some(t) => t, .None => continue }
+        let val = try { parse_json_value(before.clone())? } catch { _ => continue }
+        let changed = false
+        for f in fields {
+            match json_obj_get(val.clone(), f.clone()) {
+                .Some(map_val) => {
+                    let new_map = map_val.clone()
+                    let f_changed = false
+                    for u in updates {
+                        match json_obj_get(map_val.clone(), u.pkg.clone()) {
+                            .Some(sv) => match json_as_str(sv) {
+                                .Some(s) => match bump_pinned_version(s, u.from.clone(), u.to.clone()) {
+                                    .Some(next) => {
+                                        new_map = json_obj_set(new_map, u.pkg.clone(), std.json.Value.Str { value: next })
+                                        if !vec_contains_str(moved.view_of(), u.pkg.clone()) { moved.push(u.pkg.clone()) }
+                                        f_changed = true
+                                        changed = true
+                                    }
+                                    .None => {}
+                                },
+                                .None => {}
+                            },
+                            .None => {}
+                        }
+                    }
+                    if f_changed { val = json_obj_set(val, f.clone(), new_map) }
+                }
+                .None => {}
+            }
+        }
+        if changed {
+            let indent = detect_json_indent(before)
+            write_text_atomic(file.clone(), format_json_value(val, indent))?
+            let rel = path_relative(ws_root.clone(), file)
+            let rel_clean = if rel.len() == 0u64 { "package.json" } else { rel }
+            if !vec_contains_str(files.view_of(), rel_clean.clone()) { files.push(rel_clean) }
+        }
+    }
+    OverridesUpdateResult { moved, locations: files }
+}
+
+@derive(Eq, Show)
+pub struct PnpmExtCheckResult {
+    pub renamed: Vec<str>
+    pub blocked: Vec<str>
+}
+
+pub fn update_pnpm_package_extensions(root: str, updates: [PkgVersionUpdate], dry_run: bool) -> PnpmExtCheckResult needs { std.sys.Fs } fails { GraftError } {
+    let renamed: Vec<str> = Vec.new()
+    let blocked: Vec<str> = Vec.new()
+    if updates.len() == 0u64 { return PnpmExtCheckResult { renamed, blocked } }
+    let ws_root = workspace_root(root)
+    let ws_file = path_join(ws_root.clone(), "pnpm-workspace.yaml")
+    match read_text_opt(ws_file.clone()) {
+        .Some(before) => {
+            let keys = yaml_read_map_keys(before.clone(), "packageExtensions")
+            let after = before.clone()
+            let changed = false
+            for key in keys {
+                for u in updates {
+                    let pfx = "${u.pkg}@"
+                    if !starts_with_str(key.clone(), pfx.clone()) || key.len() <= pfx.len() { continue }
+                    let spec = key[pfx.len()..key.len()].clone()
+                    if spec == u.from {
+                        let next_key = "${u.pkg}@${u.to}"
+                        if !vec_contains_str(keys.view_of(), next_key.clone()) {
+                            after = yaml_rename_in_section(after, "packageExtensions", key.clone(), next_key.clone())
+                            renamed.push("${key} → ${next_key}")
+                            changed = true
+                        }
+                    } else if spec != u.to && graft.spec.semver_satisfies(u.from.clone(), spec.clone()) && !graft.spec.semver_satisfies(u.to.clone(), spec.clone()) {
+                        blocked.push("pnpm-workspace.yaml's packageExtensions[\"${key}\"] (matches ${u.from} but not ${u.to})")
+                    }
+                }
+            }
+            if !dry_run && changed && blocked.len() == 0u64 && after != before {
+                write_text_atomic(ws_file, after)?
+            }
+        }
+        .None => {}
+    }
+    PnpmExtCheckResult { renamed, blocked }
+}
+
+// ---------------------------------------------------------------------------
+// Ecosystem Install & Reinstall
+// ---------------------------------------------------------------------------
+
+pub fn npm_reinstall(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let pm = detect_package_manager(root.clone())
+    let cmd = if pm == "pnpm" { "pnpm install" }
+        else if pm == "yarn" || pm == "yarn-berry" { "yarn install" }
+        else if pm == "bun" { "bun install" }
+        else if pm == "upm" { "upm install" }
+        else { "npm install" }
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = run_shell(cmd.clone(), root, empty_env.view_of(), 600_000u64, 20_000u64)
+    if !r.passed {
+        fail graft_error("install/failed", "`${cmd}` failed:\n${r.output}")
+    }
+    cmd
+}
+
+pub fn npm_install_packages(root: str, pairs: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let pm = detect_package_manager(root.clone())
+    let manifest_text = read_text_or_err(path_join(root.clone(), "package.json"))?
+    let manifest = parse_json_value(manifest_text)?
+    let quoted_all: Vec<str> = Vec.new()
+    for pair in pairs { quoted_all.push(shell_quote_always(pair.1.clone())) }
+    let all_specs = join_strs(quoted_all.view_of(), " ")
+
+    let cmd = if pm == "pnpm" {
+        "pnpm update -r ${all_specs}"
+    } else if pm == "yarn-berry" {
+        "yarn up ${all_specs}"
+    } else {
+        let dep_s: Vec<str> = Vec.new()
+        let dev_s: Vec<str> = Vec.new()
+        let opt_s: Vec<str> = Vec.new()
+        for pair in pairs {
+            let is_dev = match json_obj_get(manifest.clone(), "devDependencies") {
+                .Some(o) => match json_obj_get(o, pair.0.clone()) { .Some(_) => true, .None => false },
+                .None => false,
+            }
+            let is_opt = match json_obj_get(manifest.clone(), "optionalDependencies") {
+                .Some(o) => match json_obj_get(o, pair.0.clone()) { .Some(_) => true, .None => false },
+                .None => false,
+            }
+            let q = shell_quote_always(pair.1.clone())
+            if is_dev { dev_s.push(q) }
+            else if is_opt { opt_s.push(q) }
+            else { dep_s.push(q) }
+        }
+        let parts: Vec<str> = Vec.new()
+        if dep_s.len() > 0u64 {
+            let list = join_strs(dep_s.view_of(), " ")
+            let c = if pm == "yarn" { "yarn add ${list}" }
+                else if pm == "bun" { "bun add ${list}" }
+                else if pm == "upm" { "upm add ${list}" }
+                else { "npm install ${list}" }
+            parts.push(c)
+        }
+        if dev_s.len() > 0u64 {
+            let list = join_strs(dev_s.view_of(), " ")
+            let c = if pm == "yarn" { "yarn add -D ${list}" }
+                else if pm == "bun" { "bun add -d ${list}" }
+                else if pm == "upm" { "upm add --dev ${list}" }
+                else { "npm install --save-dev ${list}" }
+            parts.push(c)
+        }
+        if opt_s.len() > 0u64 {
+            let list = join_strs(opt_s.view_of(), " ")
+            let c = if pm == "yarn" { "yarn add -O ${list}" }
+                else if pm == "bun" { "bun add --optional ${list}" }
+                else if pm == "upm" { "upm add --optional ${list}" }
+                else { "npm install --save-optional ${list}" }
+            parts.push(c)
+        }
+        join_strs(parts.view_of(), " && ")
+    }
+    let empty_env: Vec<(str, str)> = Vec.new()
+    let r = run_shell(cmd.clone(), root.clone(), empty_env.view_of(), 600_000u64, 20_000u64)
+    if !r.passed {
+        fail graft_error("install/failed", "`${cmd}` failed:\n${r.output}")
+    }
+    if pm == "npm" || pm == "yarn" {
+        let re = npm_reinstall(root)?
+        return "${cmd} && ${re}"
+    }
+    cmd
+}
+
+pub fn ecosystem_reinstall(project: Project, ecosystem: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if ecosystem == "npm" {
+        return npm_reinstall(project.root)?
+    }
+    if ecosystem == "cargo" {
+        let manifest = cargo_manifest(project)
+        let args: Vec<str> = Vec.new()
+        args.push("fetch")
+        args.push("--manifest-path")
+        args.push(manifest.clone())
+        let empty_env: Vec<(str, str)> = Vec.new()
+        let _ = run_tool("cargo", args, path_dirname(manifest.clone()), empty_env.view_of(), 300_000u64, "install/failed")?
+        return "cargo fetch --manifest-path ${manifest}"
+    }
+    if ecosystem == "go" {
+        let dir = go_module_dir(project)
+        let empty_env: Vec<(str, str)> = Vec.new()
+        if file_exists(path_join(path_join(dir.clone(), "vendor"), "modules.txt")) {
+            let v_args: Vec<str> = Vec.new()
+            v_args.push("mod")
+            v_args.push("vendor")
+            let _ = run_tool("go", v_args, dir, empty_env.view_of(), 300_000u64, "install/failed")?
+            return "go mod vendor"
+        }
+        let d_args: Vec<str> = Vec.new()
+        d_args.push("mod")
+        d_args.push("download")
+        let _ = run_tool("go", d_args, dir, empty_env.view_of(), 300_000u64, "install/failed")?
+        return "go mod download"
+    }
+    if ecosystem == "pypi" {
+        return pypi_reinstall(project)?
+    }
+    fail graft_error("ecosystem/unknown", "unknown ecosystem \"${ecosystem}\"")
+}
+
+priv fn pypi_reinstall(project: Project) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let which = detect_python_tool(project.root.clone())
+    let vdir = path_join(project.grafts_dir.clone(), ".vendor")
+    let wheel_files: Vec<str> = Vec.new()
+    let wheel_names: Vec<str> = Vec.new()
+    if is_dir(vdir.clone()) {
+        for f in list_dir_names(vdir.clone()) {
+            if ends_with_str(f.clone(), ".whl") {
+                wheel_files.push(path_join(vdir.clone(), f.clone()))
+                let segs = split_by_byte(f.clone(), '-')
+                if segs.len() > 0u64 && !vec_contains_str(wheel_names.view_of(), segs[0u64].clone()) {
+                    wheel_names.push(segs[0u64].clone())
+                }
+            }
+        }
+    }
+    let empty_env: Vec<(str, str)> = Vec.new()
+    if which == "uv" {
+        let cmds: Vec<str> = Vec.new()
+        if wheel_names.len() > 0u64 {
+            let ca: Vec<str> = Vec.new()
+            ca.push("cache")
+            ca.push("clean")
+            for n in wheel_names { ca.push(n.clone()) }
+            let _ = run_tool("uv", ca, project.root.clone(), empty_env.view_of(), 120_000u64, "install/failed")?
+            cmds.push("uv cache clean ${join_strs(wheel_names.view_of(), " ")}")
+        }
+        let la: Vec<str> = Vec.new()
+        la.push("lock")
+        for n in wheel_names { la.push("--upgrade-package"); la.push(n.clone()) }
+        let _ = run_tool("uv", la, project.root.clone(), empty_env.view_of(), 300_000u64, "install/failed")?
+        cmds.push("uv lock")
+        let sa: Vec<str> = Vec.new()
+        sa.push("sync")
+        for n in wheel_names { sa.push("--reinstall-package"); sa.push(n.clone()) }
+        let _ = run_tool("uv", sa, project.root, empty_env.view_of(), 300_000u64, "install/failed")?
+        cmds.push("uv sync")
+        return join_strs(cmds.view_of(), " && ")
+    }
+    if which == "poetry" {
+        let pa: Vec<str> = Vec.new()
+        pa.push("install")
+        let _ = run_tool("poetry", pa, project.root, empty_env.view_of(), 300_000u64, "install/failed")?
+        return "poetry install"
+    }
+    let py = python_for(project.clone())
+    let cmds: Vec<str> = Vec.new()
+    let req_rel = match config_eco_str(project.config, "pypi", "requirements") { .Some(r) => r, .None => "requirements.txt" }
+    let req_file = path_resolve_from(project.root.clone(), req_rel)
+    if file_exists(req_file.clone()) {
+        let ra: Vec<str> = Vec.new()
+        ra.push("-m"); ra.push("pip"); ra.push("install"); ra.push("-r"); ra.push(req_file.clone())
+        let _ = run_tool(py.clone(), ra, project.root.clone(), empty_env.view_of(), 300_000u64, "install/failed")?
+        cmds.push("${py} -m pip install -r ${path_relative(project.root.clone(), req_file)}")
+    }
+    if wheel_files.len() > 0u64 {
+        let wa: Vec<str> = Vec.new()
+        wa.push("-m"); wa.push("pip"); wa.push("install"); wa.push("--force-reinstall"); wa.push("--no-deps")
+        for wf in wheel_files { wa.push(wf.clone()) }
+        let _ = run_tool(py.clone(), wa, project.root, empty_env.view_of(), 300_000u64, "install/failed")?
+        cmds.push("${py} -m pip install --force-reinstall --no-deps")
+    }
+    if cmds.len() == 0u64 { return "nothing to reinstall" }
+    join_strs(cmds.view_of(), " && ")
+}
+
+pub fn ecosystem_install(
+    project: Project,
+    ecosystem: str,
+    pkg: str,
+    version: str,
+    siblings: [str],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    if ecosystem == "npm" {
+        return npm_ecosystem_install(project, pkg, version, siblings)?
+    }
+    if ecosystem == "cargo" {
+        let manifest = cargo_manifest(project.clone())
+        let meta = cargo_metadata(manifest.clone())?
+        let all_names: Vec<str> = Vec.new()
+        all_names.push(pkg.clone())
+        for s in siblings { all_names.push(s.clone()) }
+        let args: Vec<str> = Vec.new()
+        args.push("update")
+        args.push("--manifest-path")
+        args.push(manifest.clone())
+        let pending_count = 0u64
+        for name in all_names {
+            let inst = match pick_cargo_package(meta.packages.view_of(), name.clone()) {
+                .Some(p) => p,
+                .None => fail graft_error("install/failed", "${name} is not a dependency of ${manifest}"),
+            }
+            if inst.version != version {
+                args.push("-p")
+                args.push("${name}@${inst.version}")
+                pending_count += 1u64
+            }
+        }
+        let cmds: Vec<str> = Vec.new()
+        if pending_count > 0u64 {
+            args.push("--precise")
+            args.push(version.clone())
+            let empty_env: Vec<(str, str)> = Vec.new()
+            let _ = run_tool("cargo", args.clone(), path_dirname(manifest), empty_env.view_of(), 300_000u64, "install/failed")?
+            cmds.push("cargo ${join_strs(args.view_of(), " ")}")
+        }
+        cmds.push(ecosystem_reinstall(project, "cargo")?)
+        return join_strs(cmds.view_of(), " && ")
+    }
+    if ecosystem == "go" {
+        let dir = go_module_dir(project.clone())
+        let v = go_version(version)
+        let args: Vec<str> = Vec.new()
+        args.push("get")
+        args.push("${pkg}@${v}")
+        for s in siblings { args.push("${s}@${v}") }
+        let empty_env: Vec<(str, str)> = Vec.new()
+        let _ = run_tool("go", args.clone(), dir.clone(), empty_env.view_of(), 300_000u64, "install/failed")?
+        let base = "go ${join_strs(args.view_of(), " ")}"
+        if file_exists(path_join(path_join(dir.clone(), "vendor"), "modules.txt")) {
+            let va: Vec<str> = Vec.new()
+            va.push("mod"); va.push("vendor")
+            let _ = run_tool("go", va, dir, empty_env.view_of(), 300_000u64, "install/failed")?
+            return "${base} && go mod vendor"
+        }
+        return base
+    }
+    if ecosystem == "pypi" {
+        let which = detect_python_tool(project.root.clone())
+        let all: Vec<str> = Vec.new()
+        all.push(pkg.clone())
+        for s in siblings { all.push(s.clone()) }
+        let empty_env: Vec<(str, str)> = Vec.new()
+        if which == "uv" {
+            let la: Vec<str> = Vec.new()
+            la.push("lock")
+            for n in all { la.push("--upgrade-package"); la.push("${n}==${version}") }
+            let _ = run_tool("uv", la.clone(), project.root.clone(), empty_env.view_of(), 300_000u64, "install/failed")?
+            let sa: Vec<str> = Vec.new()
+            sa.push("sync")
+            let _ = run_tool("uv", sa, project.root, empty_env.view_of(), 300_000u64, "install/failed")?
+            return "uv ${join_strs(la.view_of(), " ")} && uv sync"
+        }
+        if which == "poetry" {
+            let pa: Vec<str> = Vec.new()
+            pa.push("add")
+            for n in all { pa.push("${n}@${version}") }
+            let _ = run_tool("poetry", pa.clone(), project.root, empty_env.view_of(), 300_000u64, "install/failed")?
+            return "poetry ${join_strs(pa.view_of(), " ")}"
+        }
+        let py = python_for(project.clone())
+        let pa: Vec<str> = Vec.new()
+        pa.push("-m"); pa.push("pip"); pa.push("install")
+        for n in all { pa.push("${n}==${version}") }
+        let _ = run_tool(py.clone(), pa.clone(), project.root, empty_env.view_of(), 300_000u64, "install/failed")?
+        return "${py} ${join_strs(pa.view_of(), " ")}"
+    }
+    fail graft_error("ecosystem/unknown", "unknown ecosystem \"${ecosystem}\"")
+}
+
+priv fn npm_ecosystem_install(
+    project: Project,
+    pkg: str,
+    version: str,
+    siblings: [str],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let pm = detect_package_manager(project.root.clone())
+    let rf = npm_resolve_from(project.config.clone(), project.root.clone())
+    let pkg_from = rf.lookup_str(pkg.clone())
+    let names: Vec<str> = Vec.new()
+    names.push(pkg.clone())
+    for s in siblings { names.push(s.clone()) }
+    let steps: Vec<str> = Vec.new()
+
+    let installed_vers: Map<str, str> = Map.new()
+    let updates: Vec<PkgVersionUpdate> = Vec.new()
+    for name in names {
+        let f_opt: Option<str> = if name != pkg { pkg_from.clone() } else { .None }
+        match npm_installed(project.clone(), name.clone(), f_opt, false)? {
+            .Some(ip) => {
+                let k = name.clone()
+                let v = ip.version.clone()
+                installed_vers.insert(move k, move v)
+                updates.push(PkgVersionUpdate { pkg: name.clone(), from: ip.version, to: version.clone() })
+            }
+            .None => {}
+        }
+    }
+
+    if pm == "pnpm" && updates.len() > 0u64 {
+        let ext_check = update_pnpm_package_extensions(project.root.clone(), updates.view_of(), true)?
+        if ext_check.blocked.len() > 0u64 {
+            fail graft_error("install/package-extensions", "cannot update pnpm packageExtensions automatically (${join_strs(ext_check.blocked.view_of(), "; ")}); upgrading would silently drop those extensions. Update packageExtensions manually or configure an `upgrade` command in .grafts/config.json")
+        }
+    }
+
+    if pm == "pnpm" && names.len() > 0u64 {
+        let would_move = if updates.len() > 0u64 { update_pnpm_catalogs(project.root.clone(), updates.view_of(), true)? } else { Vec.new() }
+        let unmoved: Vec<str> = Vec.new()
+        for name in names {
+            if vec_contains_str(would_move.view_of(), name.clone()) { continue }
+            let extra: Vec<str> = Vec.new()
+            match rf.lookup_str(name.clone()) { .Some(d) => extra.push(d), .None => {} }
+            if name != pkg {
+                match pkg_from { .Some(d) => extra.push(d.clone()), .None => {} }
+            }
+            let refs = find_pnpm_catalog_refs(project.root.clone(), name.clone(), extra.view_of())
+            if refs.len() > 0u64 {
+                unmoved.push("${name} (${refs[0u64].file}: catalog:${refs[0u64].catalog})")
+            }
+        }
+        if unmoved.len() > 0u64 {
+            fail graft_error("install/catalog", "cannot update pnpm catalog entries automatically (${join_strs(unmoved.view_of(), "; ")}): they do not pin the installed version, and running `pnpm update` would replace the `catalog:` references with literal versions")
+        }
+        if would_move.len() > 0u64 {
+            let moved = update_pnpm_catalogs(project.root.clone(), updates.view_of(), false)?
+            if moved.len() > 0u64 {
+                steps.push("set ${join_strs(moved.view_of(), ", ")}@${version} in pnpm-workspace.yaml's catalog")
+                let remaining: Vec<str> = Vec.new()
+                for n in names {
+                    if !vec_contains_str(moved.view_of(), n.clone()) { remaining.push(n.clone()) }
+                }
+                names = remaining
+            }
+        }
+    }
+
+    if names.len() > 0u64 {
+        let transitive: Vec<str> = Vec.new()
+        for name in names {
+            let extra: Vec<str> = Vec.new()
+            match rf.lookup_str(name.clone()) { .Some(d) => extra.push(d), .None => {} }
+            if name != pkg { match pkg_from { .Some(d) => extra.push(d.clone()), .None => {} } }
+            if !is_declared_npm_dependency(project.root.clone(), name.clone(), extra.view_of()) {
+                transitive.push(name.clone())
+            }
+        }
+        let ov_updates: Vec<PkgVersionUpdate> = Vec.new()
+        for n in names {
+            match installed_vers.lookup_str(n.clone()) {
+                .Some(fv) => ov_updates.push(PkgVersionUpdate { pkg: n.clone(), from: fv, to: version.clone() }),
+                .None => {}
+            }
+        }
+        let ov_res = update_package_overrides(project.root.clone(), pm.clone(), ov_updates.view_of())?
+        if ov_res.moved.len() > 0u64 {
+            steps.push("set ${join_strs(ov_res.moved.view_of(), ", ")}@${version} in ${join_strs(ov_res.locations.view_of(), " and ")}")
+            let direct_updates: Vec<PkgVersionUpdate> = Vec.new()
+            let extra_all: Vec<str> = Vec.new()
+            for n in ov_res.moved {
+                if !vec_contains_str(transitive.view_of(), n.clone()) {
+                    match installed_vers.lookup_str(n.clone()) {
+                        .Some(fv) => direct_updates.push(PkgVersionUpdate { pkg: n.clone(), from: fv, to: version.clone() }),
+                        .None => {}
+                    }
+                    match rf.lookup_str(n.clone()) { .Some(d) => extra_all.push(d), .None => {} }
+                }
+            }
+            if direct_updates.len() > 0u64 {
+                let bumped = update_declared_npm_specs(project.root.clone(), direct_updates.view_of(), extra_all.view_of())?
+                if bumped.locations.len() > 0u64 {
+                    steps.push("set ${join_strs(bumped.moved.view_of(), ", ")}@${version} in ${join_strs(bumped.locations.view_of(), ", ")}")
+                }
+            }
+            let remaining: Vec<str> = Vec.new()
+            for n in names {
+                if !(vec_contains_str(transitive.view_of(), n.clone()) && vec_contains_str(ov_res.moved.view_of(), n.clone())) {
+                    remaining.push(n.clone())
+                }
+            }
+            names = remaining
+        }
+        let unmoved_trans: Vec<str> = Vec.new()
+        for t in transitive {
+            if !vec_contains_str(ov_res.moved.view_of(), t.clone()) { unmoved_trans.push(t.clone()) }
+        }
+        if unmoved_trans.len() > 0u64 {
+            let field = if pm == "yarn" || pm == "yarn-berry" { "resolutions" } else { "overrides" }
+            fail graft_error("install/transitive", "${join_strs(unmoved_trans.view_of(), ", ")} is a transitive dependency (not declared in any workspace manifest, and no matching top-level ${field} entry pins the installed version); pin it in ${field}, configure an `upgrade` command, or use the `vendor` applier")
+        }
+    }
+
+    if pm == "pnpm" && updates.len() > 0u64 {
+        let ext_res = update_pnpm_package_extensions(project.root.clone(), updates.view_of(), false)?
+        if ext_res.renamed.len() > 0u64 {
+            steps.push("rename ${join_strs(ext_res.renamed.view_of(), ", ")} in packageExtensions")
+        }
+    }
+
+    if names.len() == 0u64 {
+        if pm == "pnpm" {
+            let cmd = "pnpm install --no-frozen-lockfile"
+            let empty_env: Vec<(str, str)> = Vec.new()
+            let r = run_shell(cmd.clone(), project.root, empty_env.view_of(), 600_000u64, 20_000u64)
+            if !r.passed { fail graft_error("install/failed", "`${cmd}` failed:\n${r.output}") }
+            steps.push(cmd)
+            return join_strs(steps.view_of(), " && ")
+        }
+        steps.push(npm_reinstall(project.root)?)
+        return join_strs(steps.view_of(), " && ")
+    }
+
+    let pairs: Vec<(str, str)> = Vec.new()
+    for n in names {
+        pairs.push((n.clone(), npm_install_spec(project.clone(), n.clone(), version.clone())))
+    }
+    steps.push(npm_install_packages(project.root, pairs.view_of())?)
+    join_strs(steps.view_of(), " && ")
+}
+
+// ---------------------------------------------------------------------------
+// Transactional WorkspaceSnapshot for `sync --install` rollback
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct FileSnap {
+    pub path: str
+    pub bytes: Option<Vec<u8>>
+}
+
+@derive(Eq, Show)
+pub struct DirSnap {
+    pub dir: str
+    pub existed: bool
+    pub files: Vec<FileSnap>
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceSnapshot {
+    pub files: Vec<FileSnap>
+    pub dirs: Vec<DirSnap>
+}
+
+pub fn snapshot_new() -> WorkspaceSnapshot {
+    WorkspaceSnapshot { files: Vec.new(), dirs: Vec.new() }
+}
+
+pub fn snapshot_capture_file(mut snap: WorkspaceSnapshot, path_raw: str) needs { std.sys.Fs } {
+    let abs = resolve_abs(path_raw)
+    for existing in snap.files {
+        if existing.path == abs { return }
+    }
+    let bytes: Option<Vec<u8>> = if is_file(abs.clone()) { read_bytes_opt(abs.clone()) } else { .None }
+    snap.files.push(FileSnap { path: abs, bytes })
+}
+
+pub fn snapshot_capture_dir(mut snap: WorkspaceSnapshot, dir_raw: str) needs { std.sys.Fs } {
+    let abs = resolve_abs(dir_raw)
+    for existing in snap.dirs {
+        if existing.dir == abs { return }
+    }
+    if !is_dir(abs.clone()) {
+        snap.dirs.push(DirSnap { dir: abs, existed: false, files: Vec.new() })
+        return
+    }
+    let empty_skip: Vec<str> = Vec.new()
+    let rels = walk_files_rel(abs.clone(), empty_skip.view_of(), false)
+    let files: Vec<FileSnap> = Vec.new()
+    for rel in rels {
+        let full = path_join(abs.clone(), rel.clone())
+        files.push(FileSnap { path: full.clone(), bytes: read_bytes_opt(full) })
+    }
+    snap.dirs.push(DirSnap { dir: abs, existed: true, files })
+}
+
+pub fn snapshot_install_config(project: Project, ecosystem: str) -> WorkspaceSnapshot needs { std.sys.Fs } {
+    let snap = snapshot_new()
+    snapshot_capture_dir(mut snap, path_join(project.grafts_dir.clone(), ".vendor"))
+    snapshot_capture_dir(mut snap, path_join(project.grafts_dir.clone(), ".patch-package"))
+
+    if ecosystem == "npm" {
+        let ws_root = workspace_root(project.root.clone())
+        if ws_root != project.root {
+            snapshot_capture_dir(mut snap, path_join(path_join(ws_root.clone(), ".grafts"), ".vendor"))
+            snapshot_capture_dir(mut snap, path_join(path_join(ws_root.clone(), ".grafts"), ".patch-package"))
+        }
+        let rf = npm_resolve_from(project.config, project.root.clone())
+        let extra = rf.values()
+        for d in workspace_manifest_dirs(project.root.clone(), extra.view_of()) {
+            snapshot_capture_file(mut snap, path_join(d.clone(), "package.json"))
+        }
+        let locks = ["pnpm-workspace.yaml", "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", "upm.lock"]
+        let roots = [project.root.clone(), ws_root]
+        for r in roots {
+            for l in locks {
+                snapshot_capture_file(mut snap, path_join(r.clone(), l.clone()))
+            }
+        }
+    } else if ecosystem == "cargo" {
+        let manifest = cargo_manifest(project.clone())
+        snapshot_capture_file(mut snap, manifest.clone())
+        snapshot_capture_file(mut snap, path_join(path_dirname(manifest), "Cargo.lock"))
+        snapshot_capture_file(mut snap, path_join(project.root.clone(), "Cargo.toml"))
+        snapshot_capture_file(mut snap, path_join(project.root, "Cargo.lock"))
+    } else if ecosystem == "go" {
+        let mdir = go_module_dir(project.clone())
+        snapshot_capture_file(mut snap, path_join(mdir.clone(), "go.mod"))
+        snapshot_capture_file(mut snap, path_join(mdir, "go.sum"))
+        snapshot_capture_file(mut snap, path_join(project.root.clone(), "go.mod"))
+        snapshot_capture_file(mut snap, path_join(project.root, "go.sum"))
+    } else if ecosystem == "pypi" {
+        let req_rel = match config_eco_str(project.config, "pypi", "requirements") { .Some(r) => r, .None => "requirements.txt" }
+        snapshot_capture_file(mut snap, path_join(project.root.clone(), "pyproject.toml"))
+        snapshot_capture_file(mut snap, path_join(project.root.clone(), "requirements.txt"))
+        snapshot_capture_file(mut snap, path_resolve_from(project.root.clone(), req_rel))
+        snapshot_capture_file(mut snap, path_join(project.root.clone(), "uv.lock"))
+        snapshot_capture_file(mut snap, path_join(project.root, "poetry.lock"))
+    }
+    snap
+}
+
+/// Restore every captured file and directory to its snapshot state. Returns paths restored/removed.
+pub fn snapshot_restore(snap: WorkspaceSnapshot) -> Vec<str> needs { std.sys.Fs } fails { GraftError } {
+    let restored: Vec<str> = Vec.new()
+    for fs in snap.files {
+        match fs.bytes {
+            .None => {
+                if file_exists(fs.path.clone()) {
+                    remove_tree_quiet(fs.path.clone())
+                    restored.push(fs.path.clone())
+                }
+            }
+            .Some(orig) => {
+                let cur = read_bytes_opt(fs.path.clone())
+                let same = match cur {
+                    .Some(cb) => bytes_equal(cb.view_of(), orig.view_of()),
+                    .None => false,
+                }
+                if !same {
+                    write_bytes_atomic(fs.path.clone(), orig.view_of())?
+                    restored.push(fs.path.clone())
+                }
+            }
+        }
+    }
+    for ds in snap.dirs {
+        if !ds.existed {
+            if file_exists(ds.dir.clone()) {
+                remove_tree_quiet(ds.dir.clone())
+                restored.push(ds.dir.clone())
+            }
+            continue
+        }
+        if is_dir(ds.dir.clone()) {
+            let empty_skip: Vec<str> = Vec.new()
+            for rel in walk_files_rel(ds.dir.clone(), empty_skip.view_of(), false) {
+                let full = path_join(ds.dir.clone(), rel.clone())
+                let known = false
+                for f in ds.files {
+                    if f.path == full { known = true; break }
+                }
+                if !known {
+                    remove_tree_quiet(full.clone())
+                    restored.push(full)
+                }
+            }
+        } else {
+            make_dir_all(ds.dir.clone())?
+        }
+        for f in ds.files {
+            match f.bytes {
+                .Some(orig) => {
+                    let cur = read_bytes_opt(f.path.clone())
+                    let same = match cur {
+                        .Some(cb) => bytes_equal(cb.view_of(), orig.view_of()),
+                        .None => false,
+                    }
+                    if !same {
+                        write_bytes_atomic(f.path.clone(), orig.view_of())?
+                        restored.push(f.path.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    restored
+}

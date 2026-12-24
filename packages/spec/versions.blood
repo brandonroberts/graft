@@ -1,0 +1,666 @@
+// Version schemes: node-semver (npm, cargo, go) and PEP 440 (pypi).
+// Every range operation includes prereleases, matching Graft spec §4.1.
+namespace graft.spec
+
+pub const DEFAULT_ECOSYSTEM: str = "npm"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EcosystemName {
+    Npm
+    Cargo
+    Go
+    Pypi
+}
+
+pub fn ecosystem_from_str(name: str) -> Option<EcosystemName> {
+    match name {
+        "npm" => .Some(EcosystemName.Npm)
+        "cargo" => .Some(EcosystemName.Cargo)
+        "go" => .Some(EcosystemName.Go)
+        "pypi" => .Some(EcosystemName.Pypi)
+        _ => .None
+    }
+}
+
+pub fn ecosystem_to_str(e: EcosystemName) -> str {
+    match e {
+        EcosystemName.Npm => "npm"
+        EcosystemName.Cargo => "cargo"
+        EcosystemName.Go => "go"
+        EcosystemName.Pypi => "pypi"
+    }
+}
+
+pub fn is_ecosystem(name: str) -> bool {
+    ecosystem_from_str(name).is_some()
+}
+
+pub fn ecosystem_is_pep440(ecosystem: str) -> bool {
+    ecosystem == "pypi"
+}
+
+// -----------------------------------------------------------------------------
+// node-semver version parsing (accepts optional leading `v`/`V`/`=`, Go `v` prefix)
+
+pub fn strip_semver_prefix(raw: str) -> str {
+    let s = raw.trim()
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 'v' || b == 'V' || b == '=' || b == ' ' || b == '\t' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == 0u64 { s } else { s[i..n].clone() }
+}
+
+pub fn parse_semver(raw: str) -> Option<semver.Version> {
+    let cleaned = strip_semver_prefix(raw)
+    try { .Some(semver.Version.parse(cleaned)?) } catch { _ => .None }
+}
+
+pub fn semver_valid(raw: str) -> bool {
+    parse_semver(raw).is_some()
+}
+
+pub fn semver_compare(a: str, b: str) -> Ordering {
+    let pa = parse_semver(a)
+    let pb = parse_semver(b)
+    match pa {
+        .Some(va) => match pb {
+            .Some(vb) => semver.Version.cmp_precedence(va, vb)
+            .None => Ordering.Greater
+        }
+        .None => match pb {
+            .Some(_) => Ordering.Less
+            .None => Ordering.Equal
+        }
+    }
+}
+
+pub fn semver_is_prerelease(raw: str) -> bool {
+    match parse_semver(raw) {
+        .Some(v) => !v.pre.is_empty()
+        .None => false
+    }
+}
+
+pub fn semver_major(raw: str) -> u64 {
+    match parse_semver(raw) {
+        .Some(v) => v.major
+        .None => 0u64
+    }
+}
+
+pub fn semver_format_core(v: semver.Version) -> str {
+    let out = "${v.major}.${v.minor}.${v.patch}"
+    if !v.pre.is_empty() {
+        out.push("-")
+        out.push(v.pre.as_str().clone())
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// node-semver range parser & interval algebra (includePrerelease: true)
+
+@derive(Copy, Eq, Show)
+priv enum CmpOp {
+    Any
+    Eq
+    Lt
+    Lte
+    Gt
+    Gte
+}
+
+priv struct SemverCmp {
+    op: CmpOp
+    ver: semver.Version
+}
+
+priv struct PartialVer {
+    major: Option<u64>
+    minor: Option<u64>
+    patch: Option<u64>
+    pre: str
+}
+
+priv fn is_x_token(s: str) -> bool {
+    s == "*" || s == "x" || s == "X" || s.is_empty()
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        i += 1u64
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+priv fn parse_partial(raw: str) -> Option<PartialVer> {
+    let s0 = raw.trim()
+    if s0.is_empty() { return .None }
+    let start: u64 = 0u64
+    if s0.byte(0u64) == 'v' || s0.byte(0u64) == 'V' {
+        start = 1u64
+    }
+    let s = if start == 0u64 { s0 } else { s0[start..s0.len()].clone() }
+    if s.is_empty() { return .None }
+
+    // Strip +build if present
+    let plus_pos: Option<u64> = try { .Some(s.find("+")?) } catch { _ => .None }
+    let without_build = match plus_pos {
+        .Some(p) => {
+            let bstr = s[(p + 1u64)..s.len()].clone()
+            if bstr.is_empty() { return .None }
+            let _ = try { semver.BuildMetadata.parse(bstr)? } catch { _ => return .None }
+            s[0u64..p].clone()
+        }
+        .None => s
+    }
+
+    // Split -prerelease if present
+    let dash_pos: Option<u64> = try { .Some(without_build.find("-")?) } catch { _ => .None }
+    let (core, pre_str) = match dash_pos {
+        .Some(p) => {
+            let pstr = without_build[(p + 1u64)..without_build.len()].clone()
+            if pstr.is_empty() { return .None }
+            let _ = try { semver.Prerelease.parse(pstr)? } catch { _ => return .None }
+            (without_build[0u64..p].clone(), pstr)
+        }
+        .None => (without_build, "")
+    }
+
+    let parts = core.split(".")
+    if parts.len() == 0u64 || parts.len() > 3u64 { return .None }
+
+    let maj: Option<u64> = if is_x_token(parts[0u64]) {
+        .None
+    } else {
+        match parse_u64_strict(parts[0u64]) {
+            .Some(v) => .Some(v)
+            .None => return .None
+        }
+    }
+
+    let min: Option<u64> = if parts.len() < 2u64 || is_x_token(parts[1u64]) {
+        .None
+    } else {
+        match parse_u64_strict(parts[1u64]) {
+            .Some(v) => .Some(v)
+            .None => return .None
+        }
+    }
+
+    let pat: Option<u64> = if parts.len() < 3u64 || is_x_token(parts[2u64]) {
+        .None
+    } else {
+        match parse_u64_strict(parts[2u64]) {
+            .Some(v) => .Some(v)
+            .None => return .None
+        }
+    }
+
+    // Prerelease only valid when all three numeric components are present
+    if !pre_str.is_empty() && (maj.is_none() || min.is_none() || pat.is_none()) {
+        return .None
+    }
+    // Reject e.g. *.1.2 or 1.*.2
+    if maj.is_none() && (min.is_some() || pat.is_some()) { return .None }
+    if min.is_none() && pat.is_some() { return .None }
+
+    .Some(PartialVer { major: maj, minor: min, patch: pat, pre: pre_str })
+}
+
+priv fn make_ver(maj: u64, min: u64, pat: u64, pre: str) -> semver.Version {
+    let p = if pre.is_empty() {
+        semver.Prerelease.EMPTY
+    } else {
+        try { semver.Prerelease.parse(pre)? } catch { _ => semver.Prerelease.EMPTY }
+    }
+    semver.Version { major: maj, minor: min, patch: pat, pre: p, build: semver.BuildMetadata.EMPTY }
+}
+
+priv fn zero_ver() -> semver.Version {
+    make_ver(0u64, 0u64, 0u64, "")
+}
+
+priv fn push_tilde(p: PartialVer, mut out: Vec<SemverCmp>) {
+    match p.major {
+        .None => out.push(SemverCmp { op: CmpOp.Any, ver: zero_ver() })
+        .Some(maj) => match p.minor {
+            .None => {
+                out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, 0u64, 0u64, "") })
+                out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj + 1u64, 0u64, 0u64, "0") })
+            }
+            .Some(min) => match p.patch {
+                .None => {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, min, 0u64, "") })
+                    out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj, min + 1u64, 0u64, "0") })
+                }
+                .Some(pat) => {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, min, pat, p.pre) })
+                    out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj, min + 1u64, 0u64, "0") })
+                }
+            }
+        }
+    }
+}
+
+priv fn push_caret(p: PartialVer, mut out: Vec<SemverCmp>) {
+    match p.major {
+        .None => out.push(SemverCmp { op: CmpOp.Any, ver: zero_ver() })
+        .Some(maj) => match p.minor {
+            .None => {
+                out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, 0u64, 0u64, "") })
+                out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj + 1u64, 0u64, 0u64, "0") })
+            }
+            .Some(min) => match p.patch {
+                .None => {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, min, 0u64, "") })
+                    if maj == 0u64 {
+                        out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(0u64, min + 1u64, 0u64, "0") })
+                    } else {
+                        out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj + 1u64, 0u64, 0u64, "0") })
+                    }
+                }
+                .Some(pat) => {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, min, pat, p.pre) })
+                    if maj > 0u64 {
+                        out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj + 1u64, 0u64, 0u64, "0") })
+                    } else if min > 0u64 {
+                        out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(0u64, min + 1u64, 0u64, "0") })
+                    } else {
+                        out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(0u64, 0u64, pat + 1u64, "0") })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn push_cmp_op(op_str: str, p: PartialVer, mut out: Vec<SemverCmp>) -> bool {
+    if op_str == "~" || op_str == "~>" {
+        push_tilde(p, mut out)
+        return true
+    }
+    if op_str == "^" {
+        push_caret(p, mut out)
+        return true
+    }
+    match p.major {
+        .None => {
+            if op_str == "<" || op_str == ">" {
+                // `<*` or `>*` matches nothing in node-semver
+                out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(0u64, 0u64, 0u64, "0") })
+            } else {
+                out.push(SemverCmp { op: CmpOp.Any, ver: zero_ver() })
+            }
+            return true
+        }
+        .Some(maj) => {
+            let has_min = p.minor.is_some()
+            let has_pat = p.patch.is_some()
+            let min = p.minor ?? 0u64
+            let pat = p.patch ?? 0u64
+
+            if op_str == "" || op_str == "=" {
+                if !has_min {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, 0u64, 0u64, "") })
+                    out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj + 1u64, 0u64, 0u64, "0") })
+                } else if !has_pat {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, min, 0u64, "") })
+                    out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj, min + 1u64, 0u64, "0") })
+                } else {
+                    out.push(SemverCmp { op: CmpOp.Eq, ver: make_ver(maj, min, pat, p.pre) })
+                }
+                return true
+            }
+            if op_str == ">=" {
+                out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, min, pat, p.pre) })
+                return true
+            }
+            if op_str == "<" {
+                out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj, min, pat, p.pre) })
+                return true
+            }
+            if op_str == "<=" {
+                if !has_min {
+                    out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj + 1u64, 0u64, 0u64, "0") })
+                } else if !has_pat {
+                    out.push(SemverCmp { op: CmpOp.Lt, ver: make_ver(maj, min + 1u64, 0u64, "0") })
+                } else {
+                    out.push(SemverCmp { op: CmpOp.Lte, ver: make_ver(maj, min, pat, p.pre) })
+                }
+                return true
+            }
+            if op_str == ">" {
+                if !has_min {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj + 1u64, 0u64, 0u64, "") })
+                } else if !has_pat {
+                    out.push(SemverCmp { op: CmpOp.Gte, ver: make_ver(maj, min + 1u64, 0u64, "") })
+                } else {
+                    out.push(SemverCmp { op: CmpOp.Gt, ver: make_ver(maj, min, pat, p.pre) })
+                }
+                return true
+            }
+            false
+        }
+    }
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn is_pure_op(tok: str) -> bool {
+    tok == "=" || tok == ">" || tok == "<" || tok == ">=" || tok == "<=" || tok == "~" || tok == "~>" || tok == "^"
+}
+
+priv fn parse_comparator_set(raw: str) -> Option<Vec<SemverCmp>> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Some([SemverCmp { op: CmpOp.Any, ver: zero_ver() }])
+    }
+
+    let tokens = split_ws_tokens(trimmed)
+    // Check hyphen range: `<lo> - <hi>` (exact 3 tokens with middle "-")
+    if tokens.len() == 3u64 && tokens[1u64] == "-" {
+        let lo = match parse_partial(tokens[0u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let hi = match parse_partial(tokens[2u64]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let out: Vec<SemverCmp> = []
+        if !push_cmp_op(">=", lo, mut out) { return .None }
+        if !push_cmp_op("<=", hi, mut out) { return .None }
+        return .Some(out)
+    }
+
+    let out: Vec<SemverCmp> = []
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if is_pure_op(tok) {
+            if i + 1u64 >= tokens.len() { return .None }
+            let next = tokens[i + 1u64]
+            let p = match parse_partial(next) {
+                .Some(v) => v
+                .None => return .None
+            }
+            if !push_cmp_op(tok, p, mut out) { return .None }
+            i += 2u64
+            continue
+        }
+        // Extract leading operator prefix if any
+        let (op_str, rest) = if tok.starts_with(">=") || tok.starts_with("<=") || tok.starts_with("~>") {
+            (tok[0u64..2u64].clone(), tok[2u64..tok.len()].clone())
+        } else if tok.starts_with(">") || tok.starts_with("<") || tok.starts_with("=") || tok.starts_with("~") || tok.starts_with("^") {
+            (tok[0u64..1u64].clone(), tok[1u64..tok.len()].clone())
+        } else {
+            ("", tok.clone())
+        }
+        let p = match parse_partial(rest) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if !push_cmp_op(op_str, p, mut out) { return .None }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn parse_semver_range(range: str) -> Option<Vec<Vec<SemverCmp>>> {
+    let alts = range.split("||")
+    let sets: Vec<Vec<SemverCmp>> = []
+    for alt in alts {
+        match parse_comparator_set(alt) {
+            .Some(cmps) => sets.push(move cmps)
+            .None => return .None
+        }
+    }
+    .Some(sets)
+}
+
+priv fn cmp_matches(c: SemverCmp, v: semver.Version) -> bool {
+    let ord = semver.Version.cmp_precedence(v, c.ver)
+    match c.op {
+        CmpOp.Any => true
+        CmpOp.Eq => ord == Ordering.Equal
+        CmpOp.Lt => ord == Ordering.Less
+        CmpOp.Lte => ord == Ordering.Less || ord == Ordering.Equal
+        CmpOp.Gt => ord == Ordering.Greater
+        CmpOp.Gte => ord == Ordering.Greater || ord == Ordering.Equal
+    }
+}
+
+priv fn set_matches(cmps: [SemverCmp], v: semver.Version) -> bool {
+    for c in cmps {
+        if !cmp_matches(c, v) { return false }
+    }
+    true
+}
+
+// Interval representation over SemVer precedence for exact intersection & minVersion
+priv struct SemverBound {
+    ver: semver.Version
+    inc: bool
+}
+
+priv struct SemverInterval {
+    lo: Option<SemverBound>
+    hi: Option<SemverBound>
+}
+
+priv fn max_sv_lo(a: Option<SemverBound>, b: Option<SemverBound>) -> Option<SemverBound> {
+    match a {
+        .None => b.clone()
+        .Some(ba) => match b {
+            .None => .Some(ba.clone())
+            .Some(bb) => {
+                match semver.Version.cmp_precedence(ba.ver, bb.ver) {
+                    Ordering.Greater => .Some(ba.clone())
+                    Ordering.Less => .Some(bb.clone())
+                    Ordering.Equal => .Some(SemverBound { ver: ba.ver.clone(), inc: ba.inc && bb.inc })
+                }
+            }
+        }
+    }
+}
+
+priv fn min_sv_hi(a: Option<SemverBound>, b: Option<SemverBound>) -> Option<SemverBound> {
+    match a {
+        .None => b.clone()
+        .Some(ba) => match b {
+            .None => .Some(ba.clone())
+            .Some(bb) => {
+                match semver.Version.cmp_precedence(ba.ver, bb.ver) {
+                    Ordering.Less => .Some(ba.clone())
+                    Ordering.Greater => .Some(bb.clone())
+                    Ordering.Equal => .Some(SemverBound { ver: ba.ver.clone(), inc: ba.inc && bb.inc })
+                }
+            }
+        }
+    }
+}
+
+priv fn set_to_interval(cmps: [SemverCmp]) -> SemverInterval {
+    let lo: Option<SemverBound> = .None
+    let hi: Option<SemverBound> = .None
+    for c in cmps {
+        match c.op {
+            CmpOp.Any => ()
+            CmpOp.Eq => {
+                lo = max_sv_lo(lo, .Some(SemverBound { ver: c.ver.clone(), inc: true }))
+                hi = min_sv_hi(hi, .Some(SemverBound { ver: c.ver.clone(), inc: true }))
+            }
+            CmpOp.Gte => {
+                lo = max_sv_lo(lo, .Some(SemverBound { ver: c.ver.clone(), inc: true }))
+            }
+            CmpOp.Gt => {
+                lo = max_sv_lo(lo, .Some(SemverBound { ver: c.ver.clone(), inc: false }))
+            }
+            CmpOp.Lte => {
+                hi = min_sv_hi(hi, .Some(SemverBound { ver: c.ver.clone(), inc: true }))
+            }
+            CmpOp.Lt => {
+                hi = min_sv_hi(hi, .Some(SemverBound { ver: c.ver.clone(), inc: false }))
+            }
+        }
+    }
+    SemverInterval { lo, hi }
+}
+
+// Smallest SemVer version strictly greater than `v` (with prereleases included)
+priv fn next_semver_after(v: semver.Version) -> semver.Version {
+    if !v.pre.is_empty() {
+        let next_pre = "${v.pre.as_str()}.0"
+        make_ver(v.major, v.minor, v.patch, next_pre)
+    } else {
+        make_ver(v.major, v.minor, v.patch + 1u64, "0")
+    }
+}
+
+priv fn interval_min_ver(iv: SemverInterval) -> Option<semver.Version> {
+    let candidate = match iv.lo {
+        .None => zero_ver()
+        .Some(b) => if b.inc { b.ver } else { next_semver_after(b.ver) }
+    }
+    match iv.hi {
+        .None => .Some(candidate)
+        .Some(h) => {
+            let ord = semver.Version.cmp_precedence(candidate, h.ver)
+            let ok = if h.inc { ord == Ordering.Less || ord == Ordering.Equal } else { ord == Ordering.Less }
+            if ok { .Some(candidate) } else { .None }
+        }
+    }
+}
+
+priv fn interval_non_empty(iv: SemverInterval) -> bool {
+    interval_min_ver(iv).is_some()
+}
+
+pub fn semver_valid_range(range: str) -> bool {
+    parse_semver_range(range).is_some()
+}
+
+pub fn semver_satisfies(version: str, range: str) -> bool {
+    let v = match parse_semver(version) {
+        .Some(v) => v
+        .None => return false
+    }
+    let sets = match parse_semver_range(range) {
+        .Some(s) => s
+        .None => return false
+    }
+    for s in sets {
+        if set_matches(s.view_of(), v) { return true }
+    }
+    false
+}
+
+pub fn semver_intersects(a: str, b: str) -> bool {
+    let sa = match parse_semver_range(a) {
+        .Some(s) => s
+        .None => return false
+    }
+    let sb = match parse_semver_range(b) {
+        .Some(s) => s
+        .None => return false
+    }
+    for x in sa {
+        let ix = set_to_interval(x.view_of())
+        for y in sb {
+            let iy = set_to_interval(y.view_of())
+            let combined = SemverInterval {
+                lo: max_sv_lo(ix.lo, iy.lo)
+                hi: min_sv_hi(ix.hi, iy.hi)
+            }
+            if interval_non_empty(combined) { return true }
+        }
+    }
+    false
+}
+
+pub fn semver_min_version(range: str) -> Option<str> {
+    let sets = match parse_semver_range(range) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let best: Option<semver.Version> = .None
+    for s in sets {
+        let iv = set_to_interval(s.view_of())
+        match interval_min_ver(iv) {
+            .Some(v) => {
+                best = match best {
+                    .None => .Some(v)
+                    .Some(cur) => if semver.Version.cmp_precedence(v, cur) == Ordering.Less { .Some(v) } else { .Some(cur) }
+                }
+            }
+            .None => ()
+        }
+    }
+    match best {
+        .Some(v) => .Some(semver_format_core(v))
+        .None => .None
+    }
+}
+
+pub fn semver_satisfiable(range: str) -> bool {
+    match semver_min_version(range) {
+        .Some(m) => semver_satisfies(m, range)
+        .None => false
+    }
+}
+
+pub fn semver_cap_below(range: str, upper: str) -> str {
+    let alts = range.split("||")
+    let parts: Vec<str> = []
+    for alt in alts {
+        let t = alt.trim()
+        let entry = if t.is_empty() { "<${upper}" } else { "${t} <${upper}" }
+        parts.push(move entry)
+    }
+    std.text.join(parts, " || ")
+}
+
+pub fn semver_from(v: str) -> str {
+    match parse_semver(v) {
+        .Some(p) => {
+            if !p.pre.is_empty() {
+                ">=${p.major}.${p.minor}.${p.patch}-0"
+            } else {
+                ">=${semver_format_core(p)}"
+            }
+        }
+        .None => ">=${v}"
+    }
+}
+
+pub fn semver_from_major(v: str) -> str {
+    ">=${semver_major(v)}.0.0-0"
+}

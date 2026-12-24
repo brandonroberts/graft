@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v7
         with:
@@ -30,7 +31,7 @@ jobs:
       - run: pnpm build
       - uses: ./packages/action
         with:
-          # Built in place in this monorepo; consumers use the default `npx --no-install graft`.
-          graft-command: node packages/cli/dist/bin.js
+          # Built in place in this monorepo; consumers use the distributed binary.
+          graft-command: ./dist/graft
           install-command: pnpm install --frozen-lockfile
           # To hand failing grafts to an agent, set agent-command (see packages/action/README.md).

@@ -1,0 +1,285 @@
+namespace graft.core;
+
+pub const GRAFTS_DIR: str = ".grafts";
+pub const GRAFT_FILE: str = "graft.md";
+pub const CONFIG_FILE: str = "config.json";
+
+/// Open Graft project rooted at `root`.
+@derive(Eq, Show)
+pub struct Project {
+    pub root: str
+    pub grafts_dir: str
+    pub cache_dir: str
+    pub report_dir: str
+    pub config: ProjectConfig
+}
+
+@derive(Eq, Show)
+pub struct LoadAllResult {
+    pub grafts: Vec<Graft>
+    pub invalid: Vec<InvalidGraft>
+}
+
+/// Walk up from `from` to find the nearest directory containing `.grafts/`.
+pub fn find_root(from: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = resolve_abs(from)
+    loop {
+        if file_exists(path_join(dir.clone(), GRAFTS_DIR)) {
+            return .Some(dir)
+        }
+        let parent = path_dirname(dir.clone())
+        if parent == dir { return .None }
+        dir = parent
+    }
+}
+
+pub fn project_open(root_raw: str) -> Project needs { std.sys.Fs } fails { GraftError } {
+    let root = resolve_abs(root_raw)
+    let grafts_dir = path_join(root.clone(), GRAFTS_DIR)
+    let cache_dir = path_join(grafts_dir.clone(), ".cache")
+    let report_dir = path_join(grafts_dir.clone(), ".report")
+    let config = load_project_config(root.clone())?
+    Project { root, grafts_dir, cache_dir, report_dir, config }
+}
+
+pub fn is_known_mechanism(mech: str) -> bool {
+    mech == "patch" || mech == "fork" || mech == "watch"
+}
+
+pub fn available_mechanisms() -> str {
+    "patch, fork, watch"
+}
+
+pub fn is_exclusive_per_package(mech: str) -> bool {
+    mech == "patch" || mech == "fork"
+}
+
+pub fn is_variantless_mechanism(mech: str) -> bool {
+    mech == "watch"
+}
+
+pub fn variant_extension_for(mech: str) -> str {
+    if mech == "patch" { return ".patch" }
+    if mech == "fork" { return ".json" }
+    ".patch"
+}
+
+pub fn is_standalone_graft(graft: Graft) -> bool {
+    let mech = graft.frontmatter.mechanism.clone()
+    if mech == "watch" { return true }
+    if mech == "fork" {
+        match graft.frontmatter.fork {
+            .Some(fk) => return fk.install == "none",
+            .None => return false,
+        }
+    }
+    false
+}
+
+pub fn graft_ecosystem(g: Graft) -> str {
+    if g.frontmatter.rootstock.ecosystem.len() == 0u64 {
+        return graft.spec.DEFAULT_ECOSYSTEM
+    }
+    g.frontmatter.rootstock.ecosystem.clone()
+}
+
+pub fn project_resolve_variant(g: Graft, v: graft.spec.VariantRef) -> ResolvedVariant {
+    ResolvedVariant {
+        range: v.range.clone(),
+        module: v.module.clone(),
+        path: path_resolve_from(g.dir.clone(), v.module),
+    }
+}
+
+pub fn project_select_variant(g: Graft, version: str) -> Option<ResolvedVariant> {
+    let eco = graft_ecosystem(g.clone())
+    match graft.spec.select_variant(g.frontmatter.variants.view_of(), version, eco) {
+        .Some(v) => .Some(project_resolve_variant(g, v)),
+        .None => .None,
+    }
+}
+
+priv enum LoadOne {
+    Valid { graft: Graft }
+    Invalid { graft: InvalidGraft }
+}
+
+priv fn load_one_file(id: str, file: str) -> LoadOne needs { std.sys.Fs } fails { GraftError } {
+    let dir = path_dirname(file.clone())
+    let text = read_text_or_err(file.clone())?
+    let parsed = graft.spec.parse_graft(text, .Some(id.clone()))
+    let diagnostics = parsed.diagnostics.clone()
+    match parsed.graft {
+        .Some(pg) => {
+            if !is_known_mechanism(pg.frontmatter.mechanism.clone()) {
+                diagnostics.push(graft.spec.Diagnostic {
+                    severity: "error",
+                    code: "frontmatter/unknown-mechanism",
+                    path: .Some("mechanism"),
+                    message: "unknown mechanism \"${pg.frontmatter.mechanism}\" (available: ${available_mechanisms()})",
+                })
+            }
+            let has_err = false
+            for d in diagnostics {
+                if d.severity == "error" {
+                    has_err = true
+                    break
+                }
+            }
+            if has_err {
+                return LoadOne.Invalid { graft: InvalidGraft { id: id.clone(), dir, file: file.clone(), diagnostics } }
+            }
+            return LoadOne.Valid {
+                graft: Graft {
+                    id: id.clone(),
+                    dir,
+                    file: file.clone(),
+                    frontmatter: pg.frontmatter,
+                    body: pg.body,
+                    sections: pg.sections,
+                    diagnostics,
+                },
+            }
+        }
+        .None => {
+            return LoadOne.Invalid { graft: InvalidGraft { id: id.clone(), dir, file: file.clone(), diagnostics } }
+        }
+    }
+}
+
+priv fn duplicate_rootstocks(grafts: [Graft]) -> Map<str, graft.spec.Diagnostic> {
+    let by_key: Map<str, Vec<str>> = Map.new()
+    for g in grafts {
+        let fm = g.frontmatter.clone()
+        let active = fm.status == "applied" || fm.status == "conflicted"
+        if !active || !is_exclusive_per_package(fm.mechanism.clone()) { continue }
+        let eco = if fm.rootstock.ecosystem.len() == 0u64 { "npm" } else { fm.rootstock.ecosystem.clone() }
+        let key = "${fm.mechanism}|${eco}|${fm.rootstock.package}"
+        let list = match by_key.lookup_str(key.clone()) {
+            .Some(xs) => xs,
+            .None => Vec.new(),
+        }
+        list.push(g.id.clone())
+        by_key.insert(move key, move list)
+    }
+    let out: Map<str, graft.spec.Diagnostic> = Map.new()
+    for g in grafts {
+        let fm = g.frontmatter.clone()
+        let active = fm.status == "applied" || fm.status == "conflicted"
+        if !active || !is_exclusive_per_package(fm.mechanism.clone()) { continue }
+        let eco = if fm.rootstock.ecosystem.len() == 0u64 { "npm" } else { fm.rootstock.ecosystem.clone() }
+        let key = "${fm.mechanism}|${eco}|${fm.rootstock.package}"
+        let group = match by_key.lookup_str(key) {
+            .Some(xs) => xs,
+            .None => continue,
+        }
+        if group.len() < 2u64 { continue }
+        let others: Vec<str> = Vec.new()
+        for oid in group {
+            if oid != g.id {
+                others.push("\"${oid}\"")
+            }
+        }
+        let others_str = join_strs(others.view_of(), ", ")
+        let diag = graft.spec.Diagnostic {
+            severity: "error",
+            code: "graft/duplicate-rootstock",
+            path: .Some("rootstock.package"),
+            message: "graft \"${g.id}\" and ${others_str} both patch ${fm.rootstock.package} with the ${fm.mechanism} mechanism, which applies only one graft per package, so one would silently overwrite the other. Merge them into one graft (a single variant can contain patches for several files), or mark one obsolete.",
+        }
+        let gid = g.id.clone()
+        out.insert(move gid, move diag)
+    }
+    out
+}
+
+/// Load every graft in sorted directory order. Invalid grafts are returned separately, never dropped.
+pub fn project_load_all(project: Project) -> LoadAllResult needs { std.sys.Fs } fails { GraftError } {
+    let grafts: Vec<Graft> = Vec.new()
+    let invalid: Vec<InvalidGraft> = Vec.new()
+    if !is_dir(project.grafts_dir.clone()) {
+        return LoadAllResult { grafts, invalid }
+    }
+    let names = list_dir_names(project.grafts_dir.clone())
+    for id in names {
+        if starts_with_str(id.clone(), ".") { continue }
+        let dir = path_join(project.grafts_dir.clone(), id.clone())
+        if !is_dir(dir.clone()) { continue }
+        let file = path_join(dir, GRAFT_FILE)
+        if !file_exists(file.clone()) { continue }
+        match load_one_file(id.clone(), file)? {
+            LoadOne.Valid { graft } => grafts.push(graft),
+            LoadOne.Invalid { graft } => invalid.push(graft),
+        }
+    }
+    let dups = duplicate_rootstocks(grafts.view_of())
+    if dups.len() == 0u64 {
+        return LoadAllResult { grafts, invalid }
+    }
+    let kept: Vec<Graft> = Vec.new()
+    for g in grafts {
+        match dups.lookup_str(g.id.clone()) {
+            .Some(diag) => {
+                let diags = g.diagnostics.clone()
+                diags.push(diag)
+                invalid.push(InvalidGraft { id: g.id.clone(), dir: g.dir.clone(), file: g.file.clone(), diagnostics: diags })
+            }
+            .None => kept.push(g.clone()),
+        }
+    }
+    // Sort invalid by id
+    let i = 1u64
+    while i < invalid.len() {
+        let key = invalid[i].clone()
+        let j = i
+        while j > 0u64 && cmp_str(invalid[j - 1u64].id.clone(), key.id.clone()) > 0i64 {
+            invalid[j] = invalid[j - 1u64].clone()
+            j -= 1u64
+        }
+        invalid[j] = key
+        i += 1u64
+    }
+    LoadAllResult { grafts: kept, invalid }
+}
+
+/// Load one graft by id. Fails with `GraftError` if missing or invalid.
+pub fn project_get(project: Project, id: str, allow_conflicts: bool) -> Graft needs { std.sys.Fs } fails { GraftError } {
+    let file = path_join(path_join(project.grafts_dir.clone(), id.clone()), GRAFT_FILE)
+    if !file_exists(file.clone()) {
+        fail graft_error("graft/not-found", "no graft \"${id}\" (expected ${file})")
+    }
+    let loaded = load_one_file(id.clone(), file)?
+    match loaded {
+        LoadOne.Valid { graft } => {
+            if !allow_conflicts && is_exclusive_per_package(graft.frontmatter.mechanism.clone()) {
+                let all = project_load_all(project)?
+                for inv in all.invalid {
+                    if inv.id == id {
+                        let is_dup = false
+                        for d in inv.diagnostics {
+                            if d.code == "graft/duplicate-rootstock" {
+                                is_dup = true
+                                break
+                            }
+                        }
+                        if is_dup {
+                            let msgs: Vec<str> = Vec.new()
+                            for d in inv.diagnostics {
+                                if d.severity == "error" { msgs.push("  - ${d.message}") }
+                            }
+                            fail graft_error("graft/invalid", "graft \"${id}\" is invalid:\n${join_strs(msgs.view_of(), "\n")}")
+                        }
+                    }
+                }
+            }
+            return graft
+        }
+        LoadOne.Invalid { graft } => {
+            let msgs: Vec<str> = Vec.new()
+            for d in graft.diagnostics {
+                if d.severity == "error" { msgs.push("  - ${d.message}") }
+            }
+            fail graft_error("graft/invalid", "graft \"${id}\" is invalid:\n${join_strs(msgs.view_of(), "\n")}")
+        }
+    }
+}

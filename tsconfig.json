@@ -1,23 +1,10 @@
 {
-  "files": [],
-  "references": [
-    {
-      "path": "packages/spec"
-    },
-    {
-      "path": "packages/core"
-    },
-    {
-      "path": "packages/adapters/patch"
-    },
-    {
-      "path": "packages/adapters/fork"
-    },
-    {
-      "path": "packages/adapters/watch"
-    },
-    {
-      "path": "packages/cli"
-    }
-  ]
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM"],
+    "composite": false,
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "include": ["packages/kody/src/**/*.ts", "packages/kody/test/**/*.ts", "evals/src/**/*.ts", "evals/test/**/*.ts"]
 }

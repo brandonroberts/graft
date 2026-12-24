@@ -8,3 +8,4 @@ coverage/
 # Local staging directory for branch-based distribution (tools/release).
 .dist-branch/
 evals/.results/
+.blood/

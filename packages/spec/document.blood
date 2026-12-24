@@ -1,0 +1,625 @@
+// Frontmatter splitting, Markdown section parsing, and comment-preserving YAML editor for graft.md.
+namespace graft.spec
+
+@derive(Eq, Show)
+pub struct SplitDocument {
+    pub frontmatter: str
+    pub body: str
+    pub body_line: u64
+}
+
+@derive(Eq, Show)
+pub struct EditorError {
+    pub msg: str
+}
+
+priv fn split_lines_crlf(text: str) -> Vec<str> {
+    let norm = text.replace("\r\n", "\n")
+    norm.split("\n")
+}
+
+pub fn split_frontmatter(text: str) -> Option<SplitDocument> {
+    // Strip UTF-8 BOM (EF BB BF) if present
+    let stripped = if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        text[3u64..text.len()].clone()
+    } else {
+        text
+    }
+    let lines = split_lines_crlf(stripped)
+    if lines.is_empty() || lines[0u64].trim() != "---" {
+        return .None
+    }
+    let close: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < lines.len() {
+        if lines[i].trim() == "---" {
+            close = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let close_idx = match close {
+        .Some(idx) => idx
+        .None => return .None
+    }
+    let fm_lines = lines.slice(1u64, close_idx)
+    let body_lines = lines.slice(close_idx + 1u64, lines.len())
+    .Some(SplitDocument {
+        frontmatter: std.text.join(fm_lines, "\n")
+        body: std.text.join(body_lines, "\n")
+        body_line: close_idx + 2u64
+    })
+}
+
+pub fn join_frontmatter(frontmatter: str, body: str) -> str {
+    let fm = if frontmatter.ends_with("\n") { frontmatter } else { "${frontmatter}\n" }
+    "---\n${fm}---\n${body}"
+}
+
+priv fn is_fence_line(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+priv fn parse_h2_title(line: str) -> Option<str> {
+    if !line.starts_with("##") || line.starts_with("###") { return .None }
+    if line.len() <= 2u64 { return .None }
+    let c2 = line.byte(2u64)
+    if c2 != ' ' && c2 != '\t' { return .None }
+    let rest = line[2u64..line.len()].clone().trim()
+    while rest.ends_with("#") {
+        rest = rest[0u64..(rest.len() - 1u64)].clone().trim()
+    }
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+pub fn parse_sections(body: str) -> Vec<Section> {
+    let lines = split_lines_crlf(body)
+    let sections: Vec<Section> = []
+    let cur_title: Option<str> = .None
+    let cur_line: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let in_fence = false
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if is_fence_line(line) {
+            in_fence = !in_fence
+            i += 1u64
+            continue
+        }
+        if !in_fence {
+            match parse_h2_title(line) {
+                .Some(title) => {
+                    match cur_title {
+                        .Some(prev) => {
+                            let content = std.text.join(lines.slice(cur_start, i), "\n").trim()
+                            sections.push(Section { title: prev, content, line: cur_line })
+                        }
+                        .None => ()
+                    }
+                    cur_title = .Some(title)
+                    cur_line = i + 1u64
+                    cur_start = i + 1u64
+                }
+                .None => ()
+            }
+        }
+        i += 1u64
+    }
+    match cur_title {
+        .Some(prev) => {
+            let content = std.text.join(lines.slice(cur_start, lines.len()), "\n").trim()
+            sections.push(Section { title: prev, content, line: cur_line })
+        }
+        .None => ()
+    }
+    sections
+}
+
+pub fn find_section(sections: [Section], title: str) -> Option<Section> {
+    let wanted = to_ascii_lower(title)
+    for s in sections {
+        if to_ascii_lower(s.title) == wanted {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// Comment- and formatting-preserving YAML editor
+// Handles both block-style YAML and single-line flow mappings (`rootstock: { package: x, verified: 1.0.0 }`),
+// preserving every comment, blank line, quote style, and key ordering outside the edited scalar.
+
+priv fn line_indent(line: str) -> u64 {
+    let i: u64 = 0u64
+    while i < line.len() && line.byte(i) == ' ' {
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_blank_or_comment(line: str) -> bool {
+    let t = line.trim()
+    t.is_empty() || t.starts_with("#")
+}
+
+// Format a YAML scalar string safely, quoting when YAML 1.2 could misread it as number/bool/null/special.
+pub fn yaml_format_scalar(val: str) -> str {
+    if val.is_empty() { return "\"\"" }
+    let needs_quote = {
+        let lower = to_ascii_lower(val)
+        let kw = lower == "true" || lower == "false" || lower == "null" || lower == "~" || lower == "yes" || lower == "no"
+        let first = val.byte(0u64)
+        let special_start = first == '>' || first == '<' || first == '=' || first == '*' || first == '&' ||
+            first == '!' || first == '%' || first == '@' || first == '`' || first == '[' || first == '{' ||
+            first == '"' || first == '\'' || first == '#' || first == '-' || first == '?' || first == ':' ||
+            first == '|' || first == ' ' || first == '~' || first == '^'
+        let special_inner = false
+        let all_num = true
+        let dots: u64 = 0u64
+        let i: u64 = 0u64
+        while i < val.len() {
+            let b = val.byte(i)
+            if b == ':' || b == '#' || b == ',' || b == '[' || b == ']' || b == '{' || b == '}' || b == '\n' || b == '\r' || b == '\t' || b == '"' || b == '\'' {
+                special_inner = true
+            }
+            if b == '.' {
+                dots += 1u64
+            } else if b < '0' || b > '9' {
+                all_num = false
+            }
+            i += 1u64
+        }
+        // e.g. "24.0" or "2" would parse as float/int in YAML 1.2
+        let numeric_like = all_num && dots <= 1u64
+        kw || special_start || special_inner || numeric_like || val.ends_with(" ")
+    }
+    if !needs_quote { return val.clone() }
+    let escaped = val.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+// Split a YAML value portion into (value_text, trailing_comment_with_leading_spaces)
+priv fn split_value_and_comment(val_part: str) -> (str, str) {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i: u64 = 0u64
+    let n = val_part.len()
+    while i < n {
+        let b = val_part.byte(i)
+        if escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if in_double {
+            if b == '\\' { escaped = true } else if b == '"' { in_double = false }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if b == '\'' { in_single = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_double = true }
+        else if b == '\'' { in_single = true }
+        else if b == '#' && (i == 0u64 || val_part.byte(i - 1u64) == ' ' || val_part.byte(i - 1u64) == '\t') {
+            // Walk back over spaces before '#'
+            let ws = i
+            while ws > 0u64 && (val_part.byte(ws - 1u64) == ' ' || val_part.byte(ws - 1u64) == '\t') {
+                ws -= 1u64
+            }
+            return (val_part[0u64..ws].clone(), val_part[ws..n].clone())
+        }
+        i += 1u64
+    }
+    (val_part.clone(), "")
+}
+
+// Preserve quote style if existing value was quoted; otherwise use yaml_format_scalar
+priv fn format_preserving_style(existing: str, new_val: str) -> str {
+    let t = existing.trim()
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2u64 {
+        let esc = new_val.replace("\\", "\\\\").replace("\"", "\\\"")
+        return "\"${esc}\""
+    }
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2u64 && !new_val.contains("'") {
+        return "'${new_val}'"
+    }
+    yaml_format_scalar(new_val)
+}
+
+// Replace a key inside a flow mapping `{ a: 1, key: old }` while keeping spacing & surrounding text.
+priv fn replace_in_flow_map(line: str, key: str, new_val: str) -> Option<str> {
+    let brace: Option<u64> = try { .Some(line.find("{")?) } catch { _ => .None }
+    let b_pos = match brace { .Some(p) => p, .None => return .None }
+    let (before_comment, comment) = split_value_and_comment(line)
+    let i = b_pos + 1u64
+    let n = before_comment.len()
+    let in_single = false
+    let in_double = false
+    while i < n {
+        let b = before_comment.byte(i)
+        if in_double {
+            if b == '\\' { i += 2u64; continue }
+            if b == '"' { in_double = false }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if b == '\'' { in_single = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' { in_double = true; i += 1u64; continue }
+        if b == '\'' { in_single = true; i += 1u64; continue }
+        if b == ' ' || b == '\t' || b == ',' { i += 1u64; continue }
+        if b == '}' { break }
+        // Parse key name
+        let k_start = i
+        while i < n && before_comment.byte(i) != ':' && before_comment.byte(i) != ',' && before_comment.byte(i) != '}' {
+            i += 1u64
+        }
+        if i >= n || before_comment.byte(i) != ':' { break }
+        let k_name = before_comment[k_start..i].clone().trim()
+        i += 1u64 // skip ':'
+        while i < n && (before_comment.byte(i) == ' ' || before_comment.byte(i) == '\t') { i += 1u64 }
+        let v_start = i
+        let depth: u64 = 0u64
+        let vs = false
+        let vd = false
+        while i < n {
+            let c = before_comment.byte(i)
+            if vd {
+                if c == '\\' { i += 2u64; continue }
+                if c == '"' { vd = false }
+                i += 1u64
+                continue
+            }
+            if vs {
+                if c == '\'' { vs = false }
+                i += 1u64
+                continue
+            }
+            if c == '"' { vd = true; i += 1u64; continue }
+            if c == '\'' { vs = true; i += 1u64; continue }
+            if c == '{' || c == '[' { depth += 1u64 }
+            else if c == '}' || c == ']' {
+                if depth == 0u64 { break }
+                depth -= 1u64
+            } else if c == ',' && depth == 0u64 {
+                break
+            }
+            i += 1u64
+        }
+        let v_end = i
+        while v_end > v_start && (before_comment.byte(v_end - 1u64) == ' ' || before_comment.byte(v_end - 1u64) == '\t') {
+            v_end -= 1u64
+        }
+        if k_name == key {
+            let old_val = before_comment[v_start..v_end].clone()
+            let formatted = format_preserving_style(old_val, new_val)
+            let prefix = before_comment[0u64..v_start].clone()
+            let suffix = before_comment[v_end..n].clone()
+            return .Some("${prefix}${formatted}${suffix}${comment}")
+        }
+        if i < n && before_comment.byte(i) == ',' { i += 1u64 }
+    }
+    .None
+}
+
+// Match `<indent><key>:` line and return value start offset after `:` + spaces
+priv fn match_key_line(line: str, expected_indent: u64, key: str) -> Option<u64> {
+    if is_blank_or_comment(line) { return .None }
+    if line_indent(line) != expected_indent { return .None }
+    let rest = line[expected_indent..line.len()].clone()
+    let prefix = "${key}:"
+    if !rest.starts_with(prefix) { return .None }
+    let after = expected_indent + prefix.len()
+    if after < line.len() {
+        let ch = line.byte(after)
+        if ch != ' ' && ch != '\t' && ch != '\r' { return .None }
+    }
+    .Some(after)
+}
+
+priv fn replace_key_value_on_line(line: str, colon_end: u64, new_val: str) -> str {
+    let head = line[0u64..colon_end].clone()
+    let tail = line[colon_end..line.len()].clone()
+    let (val_part, comment) = split_value_and_comment(tail)
+    let formatted = format_preserving_style(val_part, new_val)
+    "${head} ${formatted}${comment}"
+}
+
+pub struct GraftDocumentEditor {
+    priv fm_lines: Vec<str>
+    priv body: str
+}
+
+pub fn editor_new(text: str) -> GraftDocumentEditor fails { EditorError } {
+    let sp = match split_frontmatter(text) {
+        .Some(s) => s
+        .None => fail EditorError { msg: "graft.md has no YAML frontmatter" }
+    }
+    let _ = try { yaml.parse(sp.frontmatter)? } catch {
+        e => fail EditorError { msg: "invalid frontmatter YAML: ${e.msg}" }
+    }
+    GraftDocumentEditor {
+        fm_lines: split_lines_crlf(sp.frontmatter)
+        body: sp.body
+    }
+}
+
+pub fn editor_set_top_scalar(mut ed: GraftDocumentEditor, key: str, value: str) {
+    let i: u64 = 0u64
+    while i < ed.fm_lines.len() {
+        match match_key_line(ed.fm_lines[i], 0u64, key) {
+            .Some(pos) => {
+                ed.fm_lines[i] = replace_key_value_on_line(ed.fm_lines[i], pos, value)
+                return
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+    ed.fm_lines.push("${key}: ${yaml_format_scalar(value)}")
+}
+
+pub fn editor_set_status(mut ed: GraftDocumentEditor, status: str) {
+    editor_set_top_scalar(mut ed, "status", status)
+}
+
+pub fn editor_set_verified(mut ed: GraftDocumentEditor, version: str) {
+    let i: u64 = 0u64
+    while i < ed.fm_lines.len() {
+        match match_key_line(ed.fm_lines[i], 0u64, "rootstock") {
+            .Some(pos) => {
+                let tail = ed.fm_lines[i][pos..ed.fm_lines[i].len()].clone().trim()
+                if tail.starts_with("{") {
+                    match replace_in_flow_map(ed.fm_lines[i], "verified", version) {
+                        .Some(updated) => { ed.fm_lines[i] = updated; return }
+                        .None => ()
+                    }
+                }
+                // Block children of `rootstock:`
+                let j = i + 1u64
+                let child_indent: Option<u64> = .None
+                while j < ed.fm_lines.len() {
+                    if is_blank_or_comment(ed.fm_lines[j]) { j += 1u64; continue }
+                    let ind = line_indent(ed.fm_lines[j])
+                    if ind == 0u64 { break }
+                    let ci = match child_indent {
+                        .Some(c) => c
+                        .None => { child_indent = .Some(ind); ind }
+                    }
+                    match match_key_line(ed.fm_lines[j], ci, "verified") {
+                        .Some(vpos) => {
+                            ed.fm_lines[j] = replace_key_value_on_line(ed.fm_lines[j], vpos, version)
+                            return
+                        }
+                        .None => ()
+                    }
+                    j += 1u64
+                }
+                // Insert verified under rootstock
+                let pad = match child_indent {
+                    .Some(c) => repeat_spaces(c)
+                    .None => "  "
+                }
+                insert_line_at(mut ed.fm_lines, j, "${pad}verified: ${yaml_format_scalar(version)}")
+                return
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+}
+
+priv fn repeat_spaces(n: u64) -> str {
+    let s = ""
+    let i: u64 = 0u64
+    while i < n { s.push(" "); i += 1u64 }
+    s
+}
+
+priv fn insert_line_at(mut lines: Vec<str>, idx: u64, line: str) {
+    let out: Vec<str> = Vec.with_capacity<str>(lines.len() + 1u64)
+    let i: u64 = 0u64
+    while i < idx && i < lines.len() {
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    out.push(line.clone())
+    while i < lines.len() {
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    lines = move out
+}
+
+pub struct RangeUpdate {
+    pub index: u64
+    pub range: str
+}
+
+// Update `variants[index].range` in place (preserving comments) and append a new variant entry.
+pub fn editor_add_variant(mut ed: GraftDocumentEditor, variant: VariantRef, range_updates: [RangeUpdate]) {
+    let var_start: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < ed.fm_lines.len() {
+        if match_key_line(ed.fm_lines[i], 0u64, "variants").is_some() {
+            var_start = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+
+    match var_start {
+        .None => {
+            ed.fm_lines.push("variants:")
+            ed.fm_lines.push("  - range: ${yaml_format_scalar(variant.range)}")
+            ed.fm_lines.push("    module: ${yaml_format_scalar(variant.module)}")
+            return
+        }
+        .Some(vstart) => {
+            // Find the end of the `variants:` block and locate each `- ` item line
+            let item_starts: Vec<u64> = []
+            let item_indent: u64 = 2u64
+            let j = vstart + 1u64
+            while j < ed.fm_lines.len() {
+                let line = ed.fm_lines[j]
+                if is_blank_or_comment(line) { j += 1u64; continue }
+                let ind = line_indent(line)
+                if ind == 0u64 && !line.starts_with("- ") { break }
+                let rest = line[ind..line.len()].clone()
+                if rest.starts_with("- ") || rest == "-" {
+                    if item_starts.is_empty() { item_indent = ind }
+                    if ind == item_indent { item_starts.push(j) }
+                }
+                j += 1u64
+            }
+            let block_end = j
+
+            // Apply range updates for existing variant indices
+            for upd in range_updates {
+                if upd.index < item_starts.len() {
+                    let s_idx = item_starts[upd.index]
+                    let e_idx = if upd.index + 1u64 < item_starts.len() { item_starts[upd.index + 1u64] } else { block_end }
+                    let k = s_idx
+                    while k < e_idx {
+                        let ln = ed.fm_lines[k]
+                        // Handle `- { range: ..., module: ... }` flow item
+                        if ln.contains("{") {
+                            match replace_in_flow_map(ln, "range", upd.range) {
+                                .Some(new_ln) => { ed.fm_lines[k] = new_ln; break }
+                                .None => ()
+                            }
+                        }
+                        // Handle `- range: ...` on item start line
+                        if k == s_idx {
+                            let ind = line_indent(ln)
+                            let after_dash = ind + 2u64
+                            if after_dash < ln.len() && ln[ind..after_dash].clone() == "- " {
+                                let sub = ln[after_dash..ln.len()].clone()
+                                if sub.starts_with("range:") {
+                                    let cend = after_dash + 6u64
+                                    ed.fm_lines[k] = replace_key_value_on_line(ln, cend, upd.range)
+                                    break
+                                }
+                            }
+                        }
+                        // Handle indented `range: ...` line inside item
+                        if !is_blank_or_comment(ln) {
+                            let ind = line_indent(ln)
+                            if ind > item_indent {
+                                match match_key_line(ln, ind, "range") {
+                                    .Some(cpos) => {
+                                        ed.fm_lines[k] = replace_key_value_on_line(ln, cpos, upd.range)
+                                        break
+                                    }
+                                    .None => ()
+                                }
+                            }
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+
+            // If `variants: []` inline empty array, clear `[]` on header line
+            match match_key_line(ed.fm_lines[vstart], 0u64, "variants") {
+                .Some(pos) => {
+                    let tail = ed.fm_lines[vstart][pos..ed.fm_lines[vstart].len()].clone()
+                    let (vp, cmt) = split_value_and_comment(tail)
+                    if vp.trim() == "[]" {
+                        ed.fm_lines[vstart] = "variants:${cmt}"
+                    }
+                }
+                .None => ()
+            }
+
+            // Insert new variant right after the last non-blank line in the variants block
+            let insert_at = block_end
+            while insert_at > vstart + 1u64 && ed.fm_lines[insert_at - 1u64].trim().is_empty() {
+                insert_at -= 1u64
+            }
+            let p1 = repeat_spaces(item_indent)
+            let p2 = repeat_spaces(item_indent + 2u64)
+            insert_line_at(mut ed.fm_lines, insert_at, "${p2}module: ${yaml_format_scalar(variant.module)}")
+            insert_line_at(mut ed.fm_lines, insert_at, "${p1}- range: ${yaml_format_scalar(variant.range)}")
+        }
+    }
+}
+
+pub fn editor_append_history(mut ed: GraftDocumentEditor, entry: str, date: str) {
+    let cleaned = entry.trim().replace("\r\n", " ").replace("\n", " ")
+    let bullet = "- ${date}: ${cleaned}"
+    let lines = split_lines_crlf(ed.body)
+    let start: Option<u64> = .None
+    let in_fence = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if is_fence_line(line) { in_fence = !in_fence; i += 1u64; continue }
+        if !in_fence {
+            match parse_h2_title(line) {
+                .Some(t) => if to_ascii_lower(t) == "history" { start = .Some(i); break }
+                .None => ()
+            }
+        }
+        i += 1u64
+    }
+    match start {
+        .None => {
+            let trimmed = trim_end_ws(ed.body)
+            ed.body = "${trimmed}\n\n## History\n\n${bullet}\n"
+        }
+        .Some(st) => {
+            let end = lines.len()
+            in_fence = false
+            let j = st + 1u64
+            while j < lines.len() {
+                let line = lines[j]
+                if is_fence_line(line) { in_fence = !in_fence; j += 1u64; continue }
+                if !in_fence && (line.starts_with("# ") || line.starts_with("## ")) {
+                    end = j
+                    break
+                }
+                j += 1u64
+            }
+            let insert_at = end
+            while insert_at > st + 1u64 && lines[insert_at - 1u64].trim().is_empty() {
+                insert_at -= 1u64
+            }
+            if insert_at == st + 1u64 {
+                insert_line_at(mut lines, insert_at, bullet)
+                insert_line_at(mut lines, insert_at, "")
+            } else {
+                insert_line_at(mut lines, insert_at, bullet)
+            }
+            ed.body = std.text.join(lines, "\n")
+        }
+    }
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+pub fn editor_to_string(ed: GraftDocumentEditor) -> str {
+    join_frontmatter(std.text.join(ed.fm_lines, "\n"), ed.body)
+}

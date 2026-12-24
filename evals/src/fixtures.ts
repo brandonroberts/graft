@@ -55,7 +55,7 @@ async function packLocalTarball(pkgName: string, version: string, files: Record<
 
 function runCliOrThrow(cwd: string, args: string[]) {
   try {
-    execFileSync(process.execPath, [CLI_BIN, ...args, '--root', cwd], {
+    execFileSync(CLI_BIN, [...args, '--root', cwd], {
       cwd,
       encoding: 'utf8',
       stdio: 'pipe',

@@ -1,0 +1,91 @@
+name: Setup Blood toolchain
+description: Install lld (Linux) and the pinned Blood compiler toolchain with SHA-256 verification and caching.
+inputs:
+  version:
+    description: Blood release version (without leading v)
+    required: false
+    default: '0.0.22'
+
+runs:
+  using: composite
+  steps:
+    - name: Install lld linker (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v ld.lld >/dev/null 2>&1; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lld
+        fi
+
+    - name: Cache Blood toolchain
+      id: blood-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.blood/toolchains/v${{ inputs.version }}
+          ~/.blood/bin
+          ~/.blood/default
+        key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.version }}
+
+    - name: Download and verify Blood v${{ inputs.version }}
+      if: steps.blood-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        BLOOD_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)
+            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            EXPECTED_SHA="f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+            ;;
+          Linux:ARM64)
+            ASSET="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+            EXPECTED_SHA="2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468"
+            ;;
+          macOS:ARM64)
+            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            EXPECTED_SHA="c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform for Blood setup: ${RUNNER_OS}/${RUNNER_ARCH}"
+            exit 1
+            ;;
+        esac
+
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "$TMP"' EXIT
+        URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}"
+        curl -fsSL "$URL" -o "$TMP/$ASSET"
+        if [ "$BLOOD_VERSION" = "0.0.22" ]; then
+          echo "${EXPECTED_SHA}  ${TMP}/${ASSET}" | sha256sum -c -
+        fi
+
+        DEST="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+        rm -rf "$DEST"
+        mkdir -p "$DEST" "$HOME/.blood/bin" "$TMP/extract"
+        tar -xzf "$TMP/$ASSET" -C "$TMP/extract"
+        if [ -f "$TMP/extract/blood" ]; then
+          cp -a "$TMP/extract/." "$DEST/"
+        else
+          SUB="$(find "$TMP/extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          cp -a "$SUB/." "$DEST/"
+        fi
+        ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+        ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+        if [ -f "$DEST/blood-dev" ]; then
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+        fi
+
+    - name: Add Blood to PATH and verify
+      shell: bash
+      run: |
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+
+    - name: Cache Blood packages
+      uses: actions/cache@v4
+      with:
+        path: .blood/pkgs
+        key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}

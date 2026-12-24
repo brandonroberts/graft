@@ -1,0 +1,948 @@
+// The watch mechanism: tracks upstream commits and diffs into a clean-room reimplementation,
+// behavioral port, or non-fork local mirror. Standalone and variantless.
+//
+// Supports git-backed (`watch.upstream` set, blobless fetch for remote repos) and tarball-backed
+// (`watch.upstream` omitted, pristine published artifacts across npm/cargo/go/pypi).
+namespace graft.core;
+
+@derive(Eq, Show)
+priv struct NormalizedWatchConfig {
+    upstream: Option<str>
+    tag: str
+    track: Option<str>
+    dir: Option<str>
+    include: Option<Vec<str>>
+    exclude: Vec<str>
+    local_targets: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct GitChangedFile {
+    status: str // "added" | "modified" | "removed" | "renamed"
+    file: str
+    new_file: Option<str>
+}
+
+@derive(Eq, Show)
+priv struct WatchedDiffResult {
+    watched_at_target: u64
+    files: Vec<ScopedFileDiff>
+    commits: Vec<ScopedCommit>
+    from_label: str
+    to_label: str
+}
+
+// --- Watch git plumbing --------------------------------------------------------------------------
+
+priv fn watch_git(
+    cwd: str,
+    args: Vec<str>,
+    allow_fail: bool,
+) -> CommandResult needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let env: Vec<(str, str)> = Vec.new()
+    env.push(("GIT_TERMINAL_PROMPT", "0"))
+    let r = exec_file("git", args.clone(), cwd, env.view_of(), 600_000u64, false)
+    if !r.passed && !allow_fail {
+        let detail = if r.stderr.len() > 0u64 { r.stderr.clone() } else { r.stdout.clone() }
+        fail graft_error("watch/git", "git ${join_strs(args.view_of(), " ")} failed: ${last_nonempty_lines(detail, 3u64)}")
+    }
+    r
+}
+
+priv fn watch_is_remote_url(url: str) -> bool {
+    let low = to_lower_ascii(url.clone())
+    if starts_with_str(low.clone(), "http://") || starts_with_str(low.clone(), "https://") || starts_with_str(low.clone(), "ssh://") || starts_with_str(low, "git://") {
+        return true
+    }
+    match index_of_str(url.clone(), "@", 0u64) {
+        .Some(at_pos) => {
+            if at_pos > 0u64 {
+                let user = url[0u64..at_pos].clone()
+                if !contains_str(user.clone(), "/") && !contains_str(user, " ") {
+                    match index_of_str(url.clone(), ":", at_pos + 1u64) {
+                        .Some(colon_pos) => {
+                            let host = url[(at_pos + 1u64)..colon_pos].clone()
+                            if host.len() > 0u64 && !contains_str(host.clone(), "/") && !contains_str(host, " ") {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn watch_remote_url(project: Project, url: str) -> str needs { std.sys.Fs } {
+    if watch_is_remote_url(url.clone()) || starts_with_str(url.clone(), "file://") {
+        return url.clone()
+    }
+    path_resolve_from(project.root.clone(), url)
+}
+
+priv fn watch_ensure_repo(dir: str, upstream_url: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    refuse_partial_clone("upstream", upstream_url.clone(), "watch/partial-clone")?
+    if !file_exists(path_join(dir.clone(), ".git")) {
+        make_dir_all(dir.clone())?
+        let init_a: Vec<str> = Vec.new()
+        init_a.push("init"); init_a.push("--quiet")
+        let _ = watch_git(dir.clone(), init_a, false)?
+    }
+    let get_a: Vec<str> = Vec.new()
+    get_a.push("remote"); get_a.push("get-url"); get_a.push("upstream")
+    let has = watch_git(dir.clone(), get_a, true)?
+    if !has.passed {
+        let add_a: Vec<str> = Vec.new()
+        add_a.push("remote"); add_a.push("add"); add_a.push("upstream"); add_a.push(upstream_url.clone())
+        let _ = watch_git(dir.clone(), add_a, false)?
+    } else if trim_str(has.stdout) != upstream_url {
+        let set_a: Vec<str> = Vec.new()
+        set_a.push("remote"); set_a.push("set-url"); set_a.push("upstream"); set_a.push(upstream_url.clone())
+        let _ = watch_git(dir.clone(), set_a, false)?
+    }
+    if watch_is_remote_url(upstream_url) {
+        let f1: Vec<str> = Vec.new()
+        f1.push("fetch"); f1.push("--quiet"); f1.push("--tags"); f1.push("--force"); f1.push("--filter=blob:none"); f1.push("upstream")
+        let r1 = watch_git(dir.clone(), f1, true)?
+        if !r1.passed {
+            let f2: Vec<str> = Vec.new()
+            f2.push("fetch"); f2.push("--quiet"); f2.push("--tags"); f2.push("--force"); f2.push("upstream")
+            let _ = watch_git(dir, f2, false)?
+        }
+    } else {
+        let f3: Vec<str> = Vec.new()
+        f3.push("fetch"); f3.push("--quiet"); f3.push("--tags"); f3.push("--force"); f3.push("upstream")
+        let _ = watch_git(dir, f3, false)?
+    }
+}
+
+priv fn watch_resolve_upstream_ref(dir: str, ref_name: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let cands: Vec<str> = Vec.new()
+    cands.push("refs/tags/${ref_name}")
+    cands.push("refs/remotes/upstream/${ref_name}")
+    cands.push(ref_name.clone())
+    for c in cands {
+        let a: Vec<str> = Vec.new()
+        a.push("rev-parse"); a.push("--verify"); a.push("--quiet"); a.push("${c}^{commit}")
+        let r = watch_git(dir.clone(), a, true)?
+        let out = trim_str(r.stdout)
+        if r.passed && out.len() > 0u64 { return .Some(out) }
+    }
+    .None
+}
+
+priv fn watch_resolve_tag(dir: str, tag: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let a: Vec<str> = Vec.new()
+    a.push("rev-parse"); a.push("--verify"); a.push("--quiet"); a.push("refs/tags/${tag}^{commit}")
+    let r = watch_git(dir, a, true)?
+    let out = trim_str(r.stdout)
+    if r.passed && out.len() > 0u64 { .Some(out) } else { .None }
+}
+
+priv fn watch_show_file(dir: str, rev: str, file: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let a: Vec<str> = Vec.new()
+    a.push("show"); a.push("${rev}:${file}")
+    let r = watch_git(dir, a, true)?
+    if r.passed { .Some(r.stdout) } else { .None }
+}
+
+priv fn split_nul_watch(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+priv fn watch_list_tree_files(dir: str, rev: str, sub_dir: Option<str>) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let a: Vec<str> = Vec.new()
+    a.push("ls-tree"); a.push("-r"); a.push("--name-only"); a.push("-z"); a.push(rev.clone())
+    let pfx = match sub_dir {
+        .Some(sd) => {
+            a.push("--"); a.push(sd.clone())
+            "${sd}/"
+        }
+        .None => "",
+    }
+    let out = watch_git(dir, a, false)?.stdout
+    let res: Vec<str> = Vec.new()
+    for p in split_nul_watch(out) {
+        if p.len() == 0u64 { continue }
+        let rel = if pfx.len() > 0u64 && starts_with_str(p.clone(), pfx.clone()) {
+            p[pfx.len()..p.len()].clone()
+        } else {
+            p.clone()
+        }
+        res.push(rel)
+    }
+    dedup_sorted_strs(res)
+}
+
+priv fn watch_diff_name_status(dir: str, from_rev: str, to_rev: str, sub_dir: Option<str>) -> Vec<GitChangedFile> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let a: Vec<str> = Vec.new()
+    a.push("diff"); a.push("--name-status"); a.push("-M"); a.push("-z"); a.push(from_rev.clone()); a.push(to_rev.clone())
+    let pfx = match sub_dir {
+        .Some(sd) => {
+            a.push("--"); a.push(sd.clone())
+            "${sd}/"
+        }
+        .None => "",
+    }
+    let tokens = split_nul_watch(watch_git(dir, a, false)?.stdout)
+    let out: Vec<GitChangedFile> = Vec.new()
+    let i = 0u64
+    while i < tokens.len() {
+        let code = tokens[i].clone()
+        i += 1u64
+        if code.len() == 0u64 { break }
+        if starts_with_str(code.clone(), "R") || starts_with_str(code.clone(), "C") {
+            if i + 1u64 >= tokens.len() { break }
+            let old_p = tokens[i].clone()
+            let new_p = tokens[i + 1u64].clone()
+            i += 2u64
+            if old_p.len() == 0u64 || new_p.len() == 0u64 { continue }
+            let old_rel = if pfx.len() > 0u64 && starts_with_str(old_p.clone(), pfx.clone()) { old_p[pfx.len()..old_p.len()].clone() } else { old_p }
+            let new_rel = if pfx.len() > 0u64 && starts_with_str(new_p.clone(), pfx.clone()) { new_p[pfx.len()..new_p.len()].clone() } else { new_p }
+            if starts_with_str(code, "R") {
+                out.push(GitChangedFile { status: "renamed", file: old_rel, new_file: .Some(new_rel) })
+            } else {
+                out.push(GitChangedFile { status: "added", file: new_rel, new_file: .None })
+            }
+        } else {
+            if i >= tokens.len() { break }
+            let fp = tokens[i].clone()
+            i += 1u64
+            if fp.len() == 0u64 { break }
+            let rel = if pfx.len() > 0u64 && starts_with_str(fp.clone(), pfx.clone()) { fp[pfx.len()..fp.len()].clone() } else { fp }
+            let st = if code == "A" { "added" } else if code == "D" { "removed" } else { "modified" }
+            out.push(GitChangedFile { status: st, file: rel, new_file: .None })
+        }
+    }
+    out
+}
+
+priv fn split_byte_str(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn watch_commit_log_once(
+    dir: str,
+    from_rev: str,
+    to_rev: str,
+    sub_dir: Option<str>,
+    include: Option<Vec<str>>,
+    exclude: [str],
+    no_merges: bool,
+) -> Vec<ScopedCommit> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let a: Vec<str> = Vec.new()
+    a.push("log")
+    if no_merges { a.push("--no-merges") }
+    a.push("--format=%x1e%H%x1f%h%x1f%cs%x1f%s%x1f")
+    a.push("--name-only")
+    a.push("${from_rev}..${to_rev}")
+    let pfx = match sub_dir {
+        .Some(sd) => {
+            a.push("--"); a.push(sd.clone())
+            "${sd}/"
+        }
+        .None => "",
+    }
+    let out = watch_git(dir, a, false)?.stdout
+    let commits: Vec<ScopedCommit> = Vec.new()
+    for rec in split_byte_str(out, 30u8) {
+        if trim_str(rec.clone()).len() == 0u64 { continue }
+        let fields = split_byte_str(rec, 31u8)
+        if fields.len() < 4u64 { continue }
+        let sha = fields[0u64].clone()
+        let short_sha = fields[1u64].clone()
+        let date = fields[2u64].clone()
+        let subject = fields[3u64].clone()
+        let files_part = if fields.len() > 4u64 { fields[4u64].clone() } else { "" }
+        if sha.len() == 0u64 || short_sha.len() == 0u64 { continue }
+        let touched: Vec<str> = Vec.new()
+        for line in split_lines_vec(files_part) {
+            let t = trim_str(line)
+            if t.len() == 0u64 { continue }
+            if pfx.len() > 0u64 && !starts_with_str(t.clone(), pfx.clone()) { continue }
+            let rel = if pfx.len() > 0u64 { t[pfx.len()..t.len()].clone() } else { t }
+            if !path_matches_filters(rel.clone(), include.clone(), exclude) { continue }
+            if !vec_contains_str(touched.view_of(), rel.clone()) {
+                touched.push(rel)
+            }
+        }
+        if touched.len() == 0u64 { continue }
+        commits.push(ScopedCommit { sha, short_sha, date, subject, files: .Some(touched) })
+    }
+    commits
+}
+
+priv fn watch_commit_log(
+    dir: str,
+    from_rev: str,
+    to_rev: str,
+    sub_dir: Option<str>,
+    include: Option<Vec<str>>,
+    exclude: [str],
+) -> Vec<ScopedCommit> needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    let non_merge = watch_commit_log_once(dir.clone(), from_rev.clone(), to_rev.clone(), sub_dir.clone(), include.clone(), exclude, true)?
+    if non_merge.len() > 0u64 { return non_merge }
+    watch_commit_log_once(dir, from_rev, to_rev, sub_dir, include, exclude, false)?
+}
+
+// --- Watch adapter logic -------------------------------------------------------------------------
+
+priv fn watch_config(g: Graft) -> NormalizedWatchConfig {
+    let raw = g.frontmatter.watch.clone()
+    let dir_opt: Option<str> = match raw.clone() {
+        .Some(w) => match w.dir {
+            .Some(d) => {
+                let norm = trim_trailing_slashes(trim_leading_slashes(replace_all_str(d, "\\", "/")))
+                if norm.len() > 0u64 { .Some(norm) } else { .None }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let inc_opt: Option<Vec<str>> = match raw.clone() {
+        .Some(w) => match w.include {
+            .Some(xs) => if xs.len() > 0u64 { .Some(xs.clone()) } else { g.frontmatter.targets.clone() },
+            .None => g.frontmatter.targets.clone(),
+        },
+        .None => g.frontmatter.targets.clone(),
+    }
+    let inc_clean: Option<Vec<str>> = match inc_opt {
+        .Some(xs) => if xs.len() > 0u64 { .Some(xs) } else { .None },
+        .None => .None,
+    }
+    let upstream: Option<str> = match raw.clone() { .Some(w) => w.upstream.clone(), .None => .None }
+    let tag = match raw.clone() { .Some(w) => if w.tag.len() > 0u64 { w.tag.clone() } else { "v{version}" }, .None => "v{version}" }
+    let track: Option<str> = match raw.clone() { .Some(w) => w.track.clone(), .None => .None }
+    let exclude: Vec<str> = match raw.clone() {
+        .Some(w) => match w.exclude { .Some(xs) => xs.clone(), .None => Vec.new() },
+        .None => Vec.new(),
+    }
+    let local_targets: Vec<str> = match raw {
+        .Some(w) => match w.local_targets { .Some(xs) => xs.clone(), .None => Vec.new() },
+        .None => Vec.new(),
+    }
+    NormalizedWatchConfig { upstream, tag, track, dir: dir_opt, include: inc_clean, exclude, local_targets }
+}
+
+priv fn watch_tag_for(cfg: NormalizedWatchConfig, version: str) -> str {
+    replace_all_str(cfg.tag, "{version}", version)
+}
+
+priv fn watch_target_label(cfg: NormalizedWatchConfig, version: str) -> str {
+    match version_commit_sha(version.clone()) {
+        .Some(sha) => "commit ${sha}",
+        .None => watch_tag_for(cfg, version),
+    }
+}
+
+priv fn watch_in_dir(cfg: NormalizedWatchConfig, file: str) -> str {
+    match cfg.dir {
+        .Some(d) => "${d}/${file}",
+        .None => file.clone(),
+    }
+}
+
+priv fn watch_repo_dir(project: Project, g: Graft) -> str {
+    path_join(path_join(project.cache_dir.clone(), "watch"), g.id.clone())
+}
+
+priv fn watch_fetch_upstream(project: Project, g: Graft, cfg: NormalizedWatchConfig) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { GraftError } {
+    let dir = watch_repo_dir(project.clone(), g)
+    let url = match cfg.upstream {
+        .Some(u) => watch_remote_url(project, u),
+        .None => fail graft_error("watch/config", "watch.upstream is not configured"),
+    }
+    watch_ensure_repo(dir.clone(), url)?
+    dir
+}
+
+priv fn watch_resolve_git_rev(dir: str, g: Graft, cfg: NormalizedWatchConfig, version: str) -> str needs { std.sys.Process, std.sys.Env } fails { GraftError } {
+    match version_commit_sha(version.clone()) {
+        .Some(sha) => {
+            match watch_resolve_upstream_ref(dir, sha.clone())? {
+                .Some(rev) => return rev,
+                .None => fail graft_error("watch/no-commit", "graft \"${g.id}\": upstream commit \"${sha}\" not found"),
+            }
+        }
+        .None => {}
+    }
+    let tag = watch_tag_for(cfg, version.clone())
+    match watch_resolve_tag(dir, tag.clone())? {
+        .Some(rev) => rev,
+        .None => fail graft_error("watch/no-commit", "graft \"${g.id}\": upstream tag \"${tag}\" not found for ${g.frontmatter.rootstock.package}@${version}"),
+    }
+}
+
+priv fn watch_check_local_targets(project: Project, cfg: NormalizedWatchConfig) -> (Vec<AnchorResult>, Vec<str>) needs { std.sys.Fs } {
+    let anchors: Vec<AnchorResult> = Vec.new()
+    let all_files: Vec<str> = Vec.new()
+    for pat in cfg.local_targets {
+        let matched = glob_files_under(project.root.clone(), pat.clone())
+        for f in matched {
+            if !vec_contains_str(all_files.view_of(), f.clone()) { all_files.push(f.clone()) }
+        }
+        if matched.len() > 0u64 {
+            anchors.push(AnchorResult {
+                name: "local:${pat}",
+                file: pat.clone(),
+                matched: true,
+                description: .Some("${matched.len()} local file(s)"),
+                location: .None,
+                error: .None,
+            })
+        } else {
+            anchors.push(AnchorResult {
+                name: "local:${pat}",
+                file: pat.clone(),
+                matched: false,
+                description: .None,
+                location: .None,
+                error: .Some("no local files match pattern"),
+            })
+        }
+    }
+    (anchors, dedup_sorted_strs(all_files))
+}
+
+priv fn filter_trivial_manifest_diff(scoped: ScopedFileDiff) -> Option<ScopedFileDiff> {
+    if scoped.status != "modified" || scoped.hunks.len() == 0u64 {
+        return .Some(scoped.clone())
+    }
+    let sig: Vec<DiffHunk> = Vec.new()
+    for h in scoped.hunks {
+        if !is_trivial_diff_hunk(scoped.file.clone(), h.clone()) {
+            sig.push(h.clone())
+        }
+    }
+    if sig.len() == 0u64 { return .None }
+    .Some(ScopedFileDiff {
+        file: scoped.file.clone(),
+        new_file: scoped.new_file.clone(),
+        status: scoped.status.clone(),
+        total_hunks: scoped.total_hunks,
+        hunks: sig,
+        narrowed: scoped.narrowed,
+        candidates: scoped.candidates.clone(),
+    })
+}
+
+priv fn watch_compute_git_diff(
+    project: Project,
+    g: Graft,
+    cfg: NormalizedWatchConfig,
+    from: str,
+    to: str,
+) -> WatchedDiffResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let dir = watch_fetch_upstream(project, g.clone(), cfg.clone())?
+    let from_rev = watch_resolve_git_rev(dir.clone(), g.clone(), cfg.clone(), from.clone())?
+    let to_rev = watch_resolve_git_rev(dir.clone(), g.clone(), cfg.clone(), to.clone())?
+    let all_target = watch_list_tree_files(dir.clone(), to_rev.clone(), cfg.dir.clone())?
+    let watched_count = 0u64
+    for f in all_target {
+        if path_matches_filters(f.clone(), cfg.include.clone(), cfg.exclude.view_of()) {
+            watched_count += 1u64
+        }
+    }
+    let changed = watch_diff_name_status(dir.clone(), from_rev.clone(), to_rev.clone(), cfg.dir.clone())?
+    let files: Vec<ScopedFileDiff> = Vec.new()
+
+    for entry in changed {
+        if entry.status == "renamed" {
+            match entry.new_file {
+                .Some(nf) => {
+                    let old_m = path_matches_filters(entry.file.clone(), cfg.include.clone(), cfg.exclude.view_of())
+                    let new_m = path_matches_filters(nf.clone(), cfg.include.clone(), cfg.exclude.view_of())
+                    if !old_m && !new_m { continue }
+                    let old_buf: Option<Vec<u8>> = if old_m { git_read_blob_bytes(dir.clone(), from_rev.clone(), watch_in_dir(cfg.clone(), entry.file.clone()), true, "watch/git")? } else { .None }
+                    let new_buf: Option<Vec<u8>> = if new_m { git_read_blob_bytes(dir.clone(), to_rev.clone(), watch_in_dir(cfg.clone(), nf.clone()), true, "watch/git")? } else { .None }
+                    let old_bin = match old_buf { .Some(b) => is_binary_bytes(b.view_of()), .None => false }
+                    let new_bin = match new_buf { .Some(b) => is_binary_bytes(b.view_of()), .None => false }
+                    if old_bin || new_bin {
+                        let st = if old_m && new_m { "modified" } else if new_m { "added" } else { "removed" }
+                        let out_nf: Option<str> = if old_m && new_m { .Some(nf.clone()) } else { .None }
+                        files.push(ScopedFileDiff {
+                            file: if old_m { entry.file.clone() } else { nf.clone() },
+                            new_file: out_nf,
+                            status: st,
+                            total_hunks: 0u64,
+                            hunks: Vec.new(),
+                            narrowed: false,
+                            candidates: .None,
+                        })
+                        continue
+                    }
+                    let old_txt: Option<str> = match old_buf { .Some(b) => .Some(try { std.bytes.to_str(b.view_of())? } catch { _ => "" }), .None => .None }
+                    let new_txt: Option<str> = match new_buf { .Some(b) => .Some(try { std.bytes.to_str(b.view_of())? } catch { _ => "" }), .None => .None }
+                    let out_nf: Option<str> = if old_m && new_m { .Some(nf.clone()) } else { .None }
+                    let scoped = scope_file_diff(if old_m { entry.file.clone() } else { nf.clone() }, out_nf, old_txt, new_txt, [], 10u64, 3u64)
+                    match filter_trivial_manifest_diff(scoped) {
+                        .Some(kept) => {
+                            let has_nf = match kept.new_file { .Some(_) => true, .None => false }
+                            if kept.status != "unchanged" || has_nf { files.push(kept) }
+                        }
+                        .None => {}
+                    }
+                    continue
+                }
+                .None => {}
+            }
+        }
+        if !path_matches_filters(entry.file.clone(), cfg.include.clone(), cfg.exclude.view_of()) { continue }
+        let old_buf: Option<Vec<u8>> = if entry.status == "added" { .None } else { git_read_blob_bytes(dir.clone(), from_rev.clone(), watch_in_dir(cfg.clone(), entry.file.clone()), true, "watch/git")? }
+        let new_buf: Option<Vec<u8>> = if entry.status == "removed" { .None } else { git_read_blob_bytes(dir.clone(), to_rev.clone(), watch_in_dir(cfg.clone(), entry.file.clone()), true, "watch/git")? }
+        let old_bin = match old_buf { .Some(b) => is_binary_bytes(b.view_of()), .None => false }
+        let new_bin = match new_buf { .Some(b) => is_binary_bytes(b.view_of()), .None => false }
+        if old_bin || new_bin {
+            let same = match old_buf {
+                .Some(a) => match new_buf { .Some(b) => bytes_equal(a.view_of(), b.view_of()), .None => false },
+                .None => false,
+            }
+            if same { continue }
+            let st = if entry.status == "added" { "added" } else if entry.status == "removed" { "removed" } else { "modified" }
+            files.push(ScopedFileDiff { file: entry.file.clone(), new_file: .None, status: st, total_hunks: 0u64, hunks: Vec.new(), narrowed: false, candidates: .None })
+            continue
+        }
+        let old_txt: Option<str> = match old_buf { .Some(b) => .Some(try { std.bytes.to_str(b.view_of())? } catch { _ => "" }), .None => .None }
+        let new_txt: Option<str> = match new_buf { .Some(b) => .Some(try { std.bytes.to_str(b.view_of())? } catch { _ => "" }), .None => .None }
+        let scoped = scope_file_diff(entry.file.clone(), .None, old_txt, new_txt, [], 10u64, 3u64)
+        match filter_trivial_manifest_diff(scoped) {
+            .Some(kept) => {
+                if kept.status != "unchanged" { files.push(kept) }
+            }
+            .None => {}
+        }
+    }
+
+    let commits: Vec<ScopedCommit> = if files.len() > 0u64 {
+        watch_commit_log(dir, from_rev, to_rev, cfg.dir.clone(), cfg.include.clone(), cfg.exclude.view_of())?
+    } else {
+        Vec.new()
+    }
+    WatchedDiffResult {
+        watched_at_target: watched_count,
+        files,
+        commits,
+        from_label: "${pkg}@${from} (${watch_target_label(cfg.clone(), from)})",
+        to_label: "${pkg}@${to} (${watch_target_label(cfg, to)})",
+    }
+}
+
+priv fn watch_compute_tarball_diff(
+    project: Project,
+    g: Graft,
+    cfg: NormalizedWatchConfig,
+    from: str,
+    to: str,
+) -> WatchedDiffResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let eco = graft_ecosystem(g)
+    let from_root = upstream_resolve(project.clone(), eco.clone(), pkg.clone(), from.clone())?
+    let to_root = upstream_resolve(project, eco, pkg.clone(), to.clone())?
+    let from_base = match cfg.dir { .Some(d) => path_join(from_root, d.clone()), .None => from_root }
+    let to_base = match cfg.dir { .Some(d) => path_join(to_root, d.clone()), .None => to_root }
+    let skip: Vec<str> = Vec.new()
+    skip.push(".git")
+    let raw_from = if is_dir(from_base.clone()) { walk_files_rel(from_base.clone(), skip.view_of(), false) } else { Vec.new() }
+    let raw_to = if is_dir(to_base.clone()) { walk_files_rel(to_base.clone(), skip.view_of(), false) } else { Vec.new() }
+    let from_files: Vec<str> = Vec.new()
+    let to_files: Vec<str> = Vec.new()
+    let union_in: Vec<str> = Vec.new()
+    for f in raw_from {
+        if path_matches_filters(f.clone(), cfg.include.clone(), cfg.exclude.view_of()) {
+            from_files.push(f.clone())
+            union_in.push(f.clone())
+        }
+    }
+    for f in raw_to {
+        if path_matches_filters(f.clone(), cfg.include.clone(), cfg.exclude.view_of()) {
+            to_files.push(f.clone())
+            union_in.push(f.clone())
+        }
+    }
+    let union = dedup_sorted_strs(union_in)
+    let files: Vec<ScopedFileDiff> = Vec.new()
+    for file in union {
+        let old_buf: Option<Vec<u8>> = if vec_contains_str(from_files.view_of(), file.clone()) { read_bytes_opt(path_join(from_base.clone(), file.clone())) } else { .None }
+        let new_buf: Option<Vec<u8>> = if vec_contains_str(to_files.view_of(), file.clone()) { read_bytes_opt(path_join(to_base.clone(), file.clone())) } else { .None }
+        let same = match old_buf {
+            .Some(a) => match new_buf { .Some(b) => bytes_equal(a.view_of(), b.view_of()), .None => false },
+            .None => false,
+        }
+        if same { continue }
+        let old_bin = match old_buf { .Some(b) => is_binary_bytes(b.view_of()), .None => false }
+        let new_bin = match new_buf { .Some(b) => is_binary_bytes(b.view_of()), .None => false }
+        if old_bin || new_bin {
+            let st = match old_buf { .None => "added", .Some(_) => match new_buf { .None => "removed", .Some(_) => "modified" } }
+            files.push(ScopedFileDiff { file: file.clone(), new_file: .None, status: st, total_hunks: 0u64, hunks: Vec.new(), narrowed: false, candidates: .None })
+            continue
+        }
+        let old_txt: Option<str> = match old_buf { .Some(b) => .Some(try { std.bytes.to_str(b.view_of())? } catch { _ => "" }), .None => .None }
+        let new_txt: Option<str> = match new_buf { .Some(b) => .Some(try { std.bytes.to_str(b.view_of())? } catch { _ => "" }), .None => .None }
+        let scoped = scope_file_diff(file.clone(), .None, old_txt, new_txt, [], 10u64, 3u64)
+        match filter_trivial_manifest_diff(scoped) {
+            .Some(kept) => { if kept.status != "unchanged" { files.push(kept) } }
+            .None => {}
+        }
+    }
+    WatchedDiffResult {
+        watched_at_target: to_files.len(),
+        files,
+        commits: Vec.new(),
+        from_label: "${pkg}@${from}",
+        to_label: "${pkg}@${to}",
+    }
+}
+
+priv fn render_watch_patch(diff: WatchedDiffResult, from: str, to: str) -> str {
+    let header: Vec<str> = Vec.new()
+    if diff.commits.len() > 0u64 {
+        header.push("# Upstream commits (${from} -> ${to}):")
+        for c in diff.commits {
+            let touched = match c.files {
+                .Some(fs) => if fs.len() > 0u64 { " [${join_strs(fs.view_of(), ", ")}]" } else { "" },
+                .None => "",
+            }
+            header.push("#   ${c.short_sha} ${c.date} ${c.subject}${touched}")
+        }
+        header.push("")
+    }
+    let body = render_patch(diff.files.view_of(), diff.from_label, diff.to_label)
+    if header.len() > 0u64 {
+        "${join_strs(header.view_of(), "\n")}\n${body}"
+    } else {
+        body
+    }
+}
+
+priv fn watch_describe_filter(cfg: NormalizedWatchConfig) -> str {
+    let parts: Vec<str> = Vec.new()
+    match cfg.dir { .Some(d) => parts.push("dir=${d}"), .None => {} }
+    match cfg.include { .Some(xs) => { if xs.len() > 0u64 { parts.push("include=${join_strs(xs.view_of(), ",")}") } }, .None => {} }
+    if cfg.exclude.len() > 0u64 { parts.push("exclude=${join_strs(cfg.exclude.view_of(), ",")}") }
+    if parts.len() == 0u64 { "all files" } else { join_strs(parts.view_of(), ", ") }
+}
+
+// --- Public Watch Adapter API --------------------------------------------------------------------
+
+pub fn watch_check_anchors(project: Project, g: Graft, version: str) -> AnchorReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let verified = g.frontmatter.rootstock.verified.clone()
+    let cfg = watch_config(g.clone())
+    let local = watch_check_local_targets(project.clone(), cfg.clone())
+    let anchors = local.0
+    let errors: Vec<str> = Vec.new()
+
+    // Fast, offline-safe check at the already-verified version.
+    if version == verified {
+        let all_ok = true
+        for a in anchors { if !a.matched { all_ok = false; break } }
+        return AnchorReport { graft: g.id.clone(), package: pkg, version: version.clone(), variant: .None, anchors, errors, warnings: .None, ok: all_ok, upstreamed: .None }
+    }
+
+    let diff = match cfg.upstream {
+        .Some(_) => watch_compute_git_diff(project, g.clone(), cfg.clone(), verified.clone(), version.clone())?,
+        .None => watch_compute_tarball_diff(project, g.clone(), cfg.clone(), verified.clone(), version.clone())?,
+    }
+
+    if diff.watched_at_target == 0u64 {
+        errors.push("no upstream files matched watch filter (${watch_describe_filter(cfg.clone())}) at ${pkg}@${version}; check watch.dir / include / exclude (or targets)")
+    }
+    if diff.files.len() == 0u64 {
+        let dir_label = match cfg.dir { .Some(d) => d, .None => "." }
+        let matched = diff.watched_at_target > 0u64
+        let err: Option<str> = if matched { .None } else { .Some("watch filter matched 0 files upstream") }
+        anchors.push(AnchorResult {
+            name: "upstream:watched",
+            file: dir_label,
+            matched,
+            description: .Some("0 watched upstream files changed since ${verified} (${diff.watched_at_target} watched file(s))"),
+            location: .None,
+            error: err,
+        })
+    } else {
+        for f in diff.files {
+            let target_f = match f.new_file { .Some(nf) => nf.clone(), .None => f.file.clone() }
+            let rename_note = match f.new_file {
+                .Some(nf) => if nf != f.file { " (${f.file} -> ${nf})" } else { "" },
+                .None => "",
+            }
+            anchors.push(AnchorResult {
+                name: "upstream:${target_f}",
+                file: target_f,
+                matched: false,
+                description: .Some("${f.status} upstream (${verified} → ${version})${rename_note}"),
+                location: .None,
+                error: .Some("watched upstream file ${f.status}"),
+            })
+        }
+    }
+    let all_ok = true
+    for a in anchors { if !a.matched { all_ok = false; break } }
+    let ok = errors.len() == 0u64 && all_ok
+    AnchorReport { graft: g.id.clone(), package: pkg, version: version.clone(), variant: .None, anchors, errors, warnings: .None, ok, upstreamed: .None }
+}
+
+pub fn watch_apply(project: Project, g: Graft, options: ApplyOptions) -> ApplyResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let version = match options.version { .Some(v) => v.clone(), .None => g.frontmatter.rootstock.verified.clone() }
+    let cfg = watch_config(g.clone())
+    let anchors = watch_check_anchors(project.clone(), g.clone(), version.clone())?
+    let local = watch_check_local_targets(project, cfg)
+    let missed: Vec<str> = Vec.new()
+    for a in anchors.anchors {
+        if !a.matched { missed.push(a.file.clone()) }
+    }
+    let errors = anchors.errors.clone()
+    if missed.len() > 0u64 {
+        let preview: Vec<str> = Vec.new()
+        let i = 0u64
+        while i < missed.len() && i < 5u64 {
+            preview.push(missed[i].clone())
+            i += 1u64
+        }
+        let more = if missed.len() > 5u64 { ", …" } else { "" }
+        errors.push("${missed.len()} watched item(s) need attention (${join_strs(preview.view_of(), ", ")}${more})")
+    }
+    let files: Vec<AppliedFile> = Vec.new()
+    for f in local.1 {
+        files.push(AppliedFile { file: f.clone(), changed: false, output_path: .None, error: .None })
+    }
+    ApplyResult { graft: g.id.clone(), version, variant: .None, files, errors, ok: anchors.ok }
+}
+
+pub fn watch_scope_diff(project: Project, g: Graft, from: str, to: str) -> ScopedDiff needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { GraftError } {
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let cfg = watch_config(g.clone())
+    let diff = match cfg.upstream {
+        .Some(_) => watch_compute_git_diff(project, g.clone(), cfg, from.clone(), to.clone())?,
+        .None => watch_compute_tarball_diff(project, g.clone(), cfg, from.clone(), to.clone())?,
+    }
+    let commits_opt: Option<Vec<ScopedCommit>> = if diff.commits.len() > 0u64 { .Some(diff.commits.clone()) } else { .None }
+    let patch_text = render_watch_patch(diff.clone(), from.clone(), to.clone())
+    ScopedDiff { graft: g.id.clone(), package: pkg, from: from.clone(), to: to.clone(), files: diff.files, commits: commits_opt, patch: patch_text }
+}
+
+pub fn watch_prepare_agent(g: Graft, version: str) -> AgentStart {
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let verified = g.frontmatter.rootstock.verified.clone()
+    let cfg = watch_config(g.clone())
+    let source = match cfg.upstream {
+        .Some(_) => {
+            let dir_s = match cfg.dir { .Some(d) => "`${d}` ", .None => "" }
+            "upstream git ${dir_s}(${watch_target_label(cfg.clone(), verified)} → ${watch_target_label(cfg.clone(), version.clone())})"
+        }
+        .None => "pristine ${pkg} (${verified} → ${version})",
+    }
+    let targets_note = if cfg.local_targets.len() > 0u64 {
+        let quoted: Vec<str> = Vec.new()
+        for t in cfg.local_targets { quoted.push("`${t}`") }
+        " into local targets (${join_strs(quoted.view_of(), ", ")})"
+    } else {
+        ""
+    }
+    AgentStart {
+        repo: .None,
+        ref_name: .None,
+        upstream: .None,
+        description: "watched upstream changes in ${source}; review `.grafts/${g.id}/graft.md` and `.grafts/.report/${g.id}/diff.patch`",
+        conflicts: .None,
+        next: .Some("read `.grafts/${g.id}/graft.md` (Why, Invariants, Where to look mapping and non-goals) and `.grafts/.report/${g.id}/diff.patch`, classify each upstream change as **port** or **skip (out of scope)**, port applicable fixes with regression tests${targets_note}, verify every Invariant with the project's own tests, then record the review with `graft mark ${g.id} --verified ${version} --history \"…\"` and re-run `graft sync --version ${version} --id ${g.id}`. Do not write a variant."),
+    }
+}
+
+priv fn contains_canary_word(s: str) -> bool {
+    let low = to_lower_ascii(s)
+    contains_str(low.clone(), "canary")
+        || contains_str(low.clone(), "nightly")
+        || contains_str(low.clone(), "snapshot")
+        || contains_str(low, "dev")
+}
+
+pub fn watch_newer_version(project: Project, g: Graft, tags_in: [str]) -> Option<OutdatedCandidate> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { GraftError } {
+    let cfg = watch_config(g.clone())
+    let pkg = g.frontmatter.rootstock.package.clone()
+    let verified = g.frontmatter.rootstock.verified.clone()
+    let eco = graft_ecosystem(g.clone())
+    let req_tags: Vec<str> = Vec.new()
+    if tags_in.len() > 0u64 {
+        for t in tags_in { req_tags.push(t.clone()) }
+    } else {
+        req_tags.push("latest"); req_tags.push("next"); req_tags.push("rc"); req_tags.push("beta")
+    }
+
+    match cfg.upstream {
+        .None => {
+            let vp = upstream_versions(project, eco.clone(), pkg)?
+            let cand: Option<OutdatedCandidate> = .None
+            for tag in req_tags {
+                match vp.dist_tags.lookup_str(tag.clone()) {
+                    .Some(v) => {
+                        if !graft.spec.scheme_valid(eco.clone(), v.clone()) { continue }
+                        if graft.spec.scheme_compare(eco.clone(), v.clone(), verified.clone()) != Ordering.Greater { continue }
+                        let better = match cand {
+                            .None => true,
+                            .Some(c) => graft.spec.scheme_compare(eco.clone(), v.clone(), c.version.clone()) == Ordering.Greater,
+                        }
+                        if better { cand = .Some(OutdatedCandidate { version: v, tag: tag.clone() }) }
+                    }
+                    .None => {}
+                }
+            }
+            return cand
+        }
+        .Some(_) => {}
+    }
+
+    let dir = watch_fetch_upstream(project, g.clone(), cfg.clone())?
+    let verified_rev: Option<str> = try { .Some(watch_resolve_git_rev(dir.clone(), g.clone(), cfg.clone(), verified.clone())?) } catch { _ => .None }
+
+    match cfg.track {
+        .Some(tr) => {
+            let tip = match watch_resolve_upstream_ref(dir.clone(), tr.clone())? {
+                .Some(t) => t,
+                .None => return .None,
+            }
+            match verified_rev {
+                .Some(vr) => { if vr == tip { return .None } }
+                .None => {}
+            }
+            let pkg_json: Option<str> = match cfg.dir {
+                .Some(_) => match watch_show_file(dir.clone(), tip.clone(), watch_in_dir(cfg.clone(), "package.json"))? {
+                    .Some(s) => .Some(s),
+                    .None => watch_show_file(dir.clone(), tip.clone(), "package.json")?,
+                },
+                .None => watch_show_file(dir.clone(), tip.clone(), "package.json")?,
+            }
+            let pkg_ver: Option<str> = match pkg_json {
+                .Some(txt) => {
+                    let parsed: Option<std.json.Value> = try { .Some(parse_json_value(txt)?) } catch { _ => .None }
+                    match parsed {
+                        .Some(v) => match json_obj_get(v, "version") {
+                            .Some(vv) => match json_as_str(vv) {
+                                .Some(s) => if graft.spec.scheme_valid(eco.clone(), s.clone()) { .Some(s) } else { .None },
+                                .None => .None,
+                            },
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                }
+                .None => .None,
+            }
+            let base_ver = match pkg_ver {
+                .Some(v) => v,
+                .None => {
+                    let tags = git_upstream_tags(dir, cfg.tag, eco)?
+                    if tags.len() > 0u64 {
+                        tags[tags.len() - 1u64].clone()
+                    } else {
+                        match index_of_str(verified.clone(), "+", 0u64) {
+                            .Some(p) => verified[0u64..p].clone(),
+                            .None => verified,
+                        }
+                    }
+                }
+            }
+            let short_tip = if tip.len() > 12u64 { tip[0u64..12u64].clone() } else { tip }
+            return .Some(OutdatedCandidate { version: "${base_ver}+${short_tip}", tag: "branch ${tr}" })
+        }
+        .None => {}
+    }
+
+    let stable_only = true
+    let allow_canary = false
+    for t in req_tags {
+        if t != "latest" { stable_only = false }
+        if contains_canary_word(t.clone()) { allow_canary = true }
+    }
+    let tags = git_upstream_tags(dir, cfg.tag.clone(), eco.clone())?
+    let latest: Option<str> = .None
+    for v in tags {
+        if graft.spec.scheme_compare(eco.clone(), v.clone(), verified.clone()) != Ordering.Greater { continue }
+        let is_pre = graft.spec.scheme_is_prerelease(eco.clone(), v.clone())
+        if stable_only && is_pre { continue }
+        if !allow_canary && is_pre && contains_canary_word(v.clone()) { continue }
+        latest = .Some(v.clone())
+    }
+    match latest {
+        .Some(v) => .Some(OutdatedCandidate { version: v.clone(), tag: watch_tag_for(cfg, v) }),
+        .None => .None,
+    }
+}
+
+pub fn watch_unconfigure(project: Project, g: Graft) -> UnconfigureResult needs { std.sys.Fs } {
+    remove_tree_quiet(watch_repo_dir(project, g))
+    UnconfigureResult { files: Vec.new(), reinstall: false, notes: Vec.new() }
+}
+
+priv fn parse_csv_opt(raw: Option<str>) -> Option<Vec<str>> {
+    match raw {
+        .None => .None,
+        .Some(s) => {
+            let out: Vec<str> = Vec.new()
+            for item in split_str(s, ",") {
+                let t = trim_str(item)
+                if t.len() > 0u64 { out.push(t) }
+            }
+            if out.len() > 0u64 { .Some(out) } else { .None }
+        }
+    }
+}
+
+pub fn watch_scaffold_config(options: Map<str, str>) -> Option<graft.spec.WatchConfig> {
+    let upstream = options.lookup_str("upstream")
+    let tag_in = options.lookup_str("tag")
+    let track = options.lookup_str("track")
+    let dir = options.lookup_str("dir")
+    let include = parse_csv_opt(options.lookup_str("include"))
+    let exclude = parse_csv_opt(options.lookup_str("exclude"))
+    let local_targets = parse_csv_opt(options.lookup_str("localTargets"))
+    let has_any = match upstream { .Some(_) => true, .None => false }
+        || match tag_in { .Some(_) => true, .None => false }
+        || match track { .Some(_) => true, .None => false }
+        || match dir { .Some(_) => true, .None => false }
+        || match include { .Some(_) => true, .None => false }
+        || match exclude { .Some(_) => true, .None => false }
+        || match local_targets { .Some(_) => true, .None => false }
+    if !has_any { return .None }
+    let tag = match tag_in {
+        .Some(t) => t,
+        .None => "v{version}",
+    }
+    .Some(graft.spec.WatchConfig {
+        upstream,
+        tag,
+        track,
+        dir,
+        include,
+        exclude,
+        local_targets,
+    })
+}

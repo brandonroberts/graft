@@ -1,0 +1,87 @@
+// Unit and integration tests for the native Blood CLI (`graft.cli.run_cli`).
+namespace graft.cli;
+
+test "CLI rejects unknown command, unknown flag, and extra positional with exit 2" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a1: Vec<str> = Vec.new()
+        a1.push("nonexistent-cmd")
+        assert run_cli(a1.view_of()) == EXIT_TOOLING
+
+        let a2: Vec<str> = Vec.new()
+        a2.push("status")
+        a2.push("--bogus-flag")
+        assert run_cli(a2.view_of()) == EXIT_TOOLING
+
+        let a3: Vec<str> = Vec.new()
+        a3.push("status")
+        a3.push("extra-arg")
+        assert run_cli(a3.view_of()) == EXIT_TOOLING
+    }
+}
+
+test "CLI --version and --help return exit 0" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a1: Vec<str> = Vec.new()
+        a1.push("--version")
+        assert run_cli(a1.view_of()) == EXIT_OK
+
+        let a2: Vec<str> = Vec.new()
+        a2.push("--help")
+        assert run_cli(a2.view_of()) == EXIT_OK
+    }
+}
+
+test "CLI init, add, show, status, mark, and delete round-trip" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = graft.core.make_temp_dir("graft-cli-test-")?
+
+        let c_init: Vec<str> = Vec.new()
+        c_init.push("init"); c_init.push("--root"); c_init.push(tmp.clone()); c_init.push("--json")
+        assert run_cli(c_init.view_of()) == EXIT_OK
+
+        let c_add: Vec<str> = Vec.new()
+        c_add.push("add"); c_add.push("demo-patch"); c_add.push("--package"); c_add.push("demo-pkg")
+        c_add.push("--version"); c_add.push("1.0.0"); c_add.push("--root"); c_add.push(tmp.clone()); c_add.push("--json")
+        assert run_cli(c_add.view_of()) == EXIT_OK
+
+        let c_show: Vec<str> = Vec.new()
+        c_show.push("show"); c_show.push("demo-patch"); c_show.push("--root"); c_show.push(tmp.clone()); c_show.push("--json")
+        assert run_cli(c_show.view_of()) == EXIT_OK
+
+        let c_status: Vec<str> = Vec.new()
+        c_status.push("status"); c_status.push("--root"); c_status.push(tmp.clone()); c_status.push("--json")
+        assert run_cli(c_status.view_of()) == EXIT_OK
+
+        // --delete on active graft fails with exit 2
+        let c_del_fail: Vec<str> = Vec.new()
+        c_del_fail.push("mark"); c_del_fail.push("demo-patch"); c_del_fail.push("--delete"); c_del_fail.push("--root"); c_del_fail.push(tmp.clone())
+        assert run_cli(c_del_fail.view_of()) == EXIT_TOOLING
+
+        // --delete with --status obsolete --no-install succeeds
+        let c_del_ok: Vec<str> = Vec.new()
+        c_del_ok.push("mark"); c_del_ok.push("demo-patch"); c_del_ok.push("--status"); c_del_ok.push("obsolete")
+        c_del_ok.push("--delete"); c_del_ok.push("--no-install"); c_del_ok.push("--root"); c_del_ok.push(tmp.clone()); c_del_ok.push("--json")
+        assert run_cli(c_del_ok.view_of()) == EXIT_OK
+
+        graft.core.remove_tree_quiet(tmp)
+    }
+}
+
+test "CLI check fails loudly on invalid graft.md" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = graft.core.make_temp_dir("graft-cli-inv-")?
+        let gdir = graft.core.path_join(graft.core.path_join(tmp.clone(), ".grafts"), "broken-graft")
+        graft.core.make_dir_all(gdir.clone())?
+        graft.core.write_text_atomic(graft.core.path_join(gdir, "graft.md"), "---\nid: broken-graft\n---\n")?
+
+        let c_check: Vec<str> = Vec.new()
+        c_check.push("check"); c_check.push("--root"); c_check.push(tmp.clone()); c_check.push("--json")
+        assert run_cli(c_check.view_of()) == EXIT_ATTENTION
+
+        let c_status: Vec<str> = Vec.new()
+        c_status.push("status"); c_status.push("--root"); c_status.push(tmp.clone()); c_status.push("--json")
+        assert run_cli(c_status.view_of()) == EXIT_TOOLING
+
+        graft.core.remove_tree_quiet(tmp)
+    }
+}

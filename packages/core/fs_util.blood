@@ -1,0 +1,1905 @@
+namespace graft.core;
+
+// String, path, filesystem, glob, tar/gzip, zip, crypto, JSON, and YAML helpers for graft_core.
+
+// ---------------------------------------------------------------------------
+// String utilities
+// ---------------------------------------------------------------------------
+
+pub fn is_ws_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+pub fn trim_ws(s: str) -> str {
+    let lo = 0u64
+    let hi = s.len()
+    while lo < hi && is_ws_byte(s.byte(lo)) { lo += 1u64 }
+    while hi > lo && is_ws_byte(s.byte(hi - 1u64)) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+pub fn trim_end_ws(s: str) -> str {
+    let hi = s.len()
+    while hi > 0u64 && is_ws_byte(s.byte(hi - 1u64)) { hi -= 1u64 }
+    s[0u64..hi].clone()
+}
+
+pub fn trim_start_ws(s: str) -> str {
+    let lo = 0u64
+    while lo < s.len() && is_ws_byte(s.byte(lo)) { lo += 1u64 }
+    s[lo..s.len()].clone()
+}
+
+pub fn trim_str(s: str) -> str { trim_ws(s) }
+pub fn trim_end_str(s: str) -> str { trim_end_ws(s) }
+
+pub fn trim_leading_slashes(s: str) -> str {
+    let lo = 0u64
+    while lo < s.len() && s.byte(lo) == '/' { lo += 1u64 }
+    s[lo..s.len()].clone()
+}
+
+pub fn trim_trailing_slashes(s: str) -> str {
+    let hi = s.len()
+    while hi > 0u64 && s.byte(hi - 1u64) == '/' { hi -= 1u64 }
+    s[0u64..hi].clone()
+}
+
+pub fn split_str(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if sep.len() == 0u64 {
+        out.push(s.clone())
+        return out
+    }
+    let pos = 0u64
+    while pos <= s.len() {
+        match index_of_str(s.clone(), sep.clone(), pos) {
+            .Some(idx) => {
+                out.push(s[pos..idx].clone())
+                pos = idx + sep.len()
+            }
+            .None => {
+                out.push(s[pos..s.len()].clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn starts_with_str(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    let i = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn ends_with_str(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
+    let off = s.len() - suffix.len()
+    let i = 0u64
+    while i < suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn index_of_str(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 {
+        if from <= hay.len() { return .Some(from) }
+        return .None
+    }
+    if from + needle.len() > hay.len() { return .None }
+    let last = hay.len() - needle.len()
+    let i = from
+    while i <= last {
+        let ok = true
+        let j = 0u64
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn last_index_of_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+pub fn contains_str(hay: str, needle: str) -> bool {
+    match index_of_str(hay, needle, 0u64) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn replace_all_str(s: str, from: str, to: str) -> str {
+    if from.len() == 0u64 { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let pos = 0u64
+    while pos <= s.len() {
+        match index_of_str(s.clone(), from.clone(), pos) {
+            .Some(idx) => {
+                out.push_str(s[pos..idx].clone())
+                out.push_str(to.clone())
+                pos = idx + from.len()
+            }
+            .None => {
+                out.push_str(s[pos..s.len()].clone())
+                break
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn split_lines_vec(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+pub fn split_by_byte(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == delim {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+pub fn join_strs(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_str(sep.clone())
+        }
+        out.push_str(items[i].clone())
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+pub fn sort_strs(xs: Vec<str>) -> Vec<str> {
+    let out = xs.clone()
+    let i = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && cmp_str(out[j - 1u64].clone(), key.clone()) > 0i64 {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+pub fn dedup_sorted_strs(xs: Vec<str>) -> Vec<str> {
+    let sorted = sort_strs(xs)
+    let out: Vec<str> = Vec.new()
+    for s in sorted {
+        if out.len() == 0u64 || out[out.len() - 1u64] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+pub fn cmp_str(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+        i += 1u64
+    }
+    if a.len() < b.len() { return -1i64 }
+    if a.len() > b.len() { return 1i64 }
+    0i64
+}
+
+pub fn parse_u64_str(s: str) -> Option<u64> {
+    let t = trim_ws(s)
+    if t.len() == 0u64 { return .None }
+    let acc = 0u64
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+pub fn is_hex_str(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_binary_bytes(data: [u8]) -> bool {
+    let limit = if data.len() < 8000u64 { data.len() } else { 8000u64 }
+    let i = 0u64
+    while i < limit {
+        if data[i] == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn bytes_to_str_lossy(data: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Path utilities (POSIX-normalized)
+// ---------------------------------------------------------------------------
+
+pub fn path_to_posix(p: str) -> str {
+    replace_all_str(p, "\\", "/")
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    let norm = path_to_posix(p)
+    if norm.len() == 0u64 { return false }
+    if norm.byte(0u64) == '/' { return true }
+    norm.len() >= 3u64 && norm.byte(1u64) == ':' && norm.byte(2u64) == '/'
+}
+
+pub fn path_normalize(raw: str) -> str {
+    let p = path_to_posix(raw)
+    if p.len() == 0u64 { return "." }
+    let abs = starts_with_str(p.clone(), "/")
+    let parts = split_by_byte(p, '/')
+    let stack: Vec<str> = Vec.new()
+    for part in parts {
+        if part.len() == 0u64 || part == "." { continue }
+        if part == ".." {
+            if stack.len() > 0u64 && stack[stack.len() - 1u64] != ".." {
+                let _ = try { stack.pop()? } catch { _ => "" }
+            } else if !abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    let joined = join_strs(stack.view_of(), "/")
+    if abs { return "/${joined}" }
+    if joined.len() == 0u64 { return "." }
+    joined
+}
+
+pub fn path_join(base: str, child: str) -> str {
+    if child.len() == 0u64 { return path_normalize(base) }
+    if path_is_abs(child.clone()) { return path_normalize(child) }
+    if base.len() == 0u64 || base == "." { return path_normalize(child) }
+    path_normalize("${base}/${child}")
+}
+
+pub fn path_dirname(raw: str) -> str {
+    let p = path_normalize(raw)
+    if p == "/" { return "/" }
+    match last_index_of_byte(p.clone(), '/') {
+        .None => ".",
+        .Some(idx) => {
+            if idx == 0u64 { return "/" }
+            p[0u64..idx].clone()
+        }
+    }
+}
+
+pub fn path_basename(raw: str) -> str {
+    let p = path_normalize(raw)
+    if p == "/" { return "" }
+    match last_index_of_byte(p.clone(), '/') {
+        .None => p,
+        .Some(idx) => p[(idx + 1u64)..p.len()].clone(),
+    }
+}
+
+pub fn path_extname(raw: str) -> str {
+    let base = path_basename(raw)
+    match last_index_of_byte(base.clone(), '.') {
+        .None => "",
+        .Some(idx) => {
+            if idx == 0u64 { return "" }
+            base[idx..base.len()].clone()
+        }
+    }
+}
+
+pub fn path_resolve_from(base: str, target: str) -> str {
+    if path_is_abs(target.clone()) { return path_normalize(target) }
+    path_join(base, target)
+}
+
+pub fn path_relative(from_raw: str, to_raw: str) -> str {
+    let from = path_normalize(from_raw)
+    let to = path_normalize(to_raw)
+    if from == to { return "" }
+    let fp = split_by_byte(from, '/')
+    let tp = split_by_byte(to, '/')
+    let common = 0u64
+    while common < fp.len() && common < tp.len() && fp[common] == tp[common] {
+        common += 1u64
+    }
+    let out: Vec<str> = Vec.new()
+    let i = common
+    while i < fp.len() {
+        if fp[i].len() > 0u64 { out.push("..") }
+        i += 1u64
+    }
+    let j = common
+    while j < tp.len() {
+        if tp[j].len() > 0u64 { out.push(tp[j].clone()) }
+        j += 1u64
+    }
+    join_strs(out.view_of(), "/")
+}
+
+pub fn points_into(base: str, target: str, dir: str) -> bool {
+    let abs_t = path_resolve_from(base, target)
+    let abs_d = path_normalize(dir)
+    abs_t == abs_d || starts_with_str(abs_t, "${abs_d}/")
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+
+pub fn get_cwd() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch { _ => "." }
+}
+
+pub fn resolve_abs(p: str) -> str needs { std.sys.Fs } {
+    if path_is_abs(p.clone()) {
+        return path_normalize(p)
+    }
+    path_join(get_cwd(), p)
+}
+
+pub fn realpath_or(p: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(p.clone())? } catch { _ => resolve_abs(p) }
+}
+
+pub fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { _ => false }
+}
+
+pub fn is_file(p: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(p.clone())? } catch { _ => return false }
+    if st.kind == std.sys.FileKind.File { return true }
+    if st.kind == std.sys.FileKind.Symlink {
+        let resolved = try { std.sys.Fs.resolve(p)? } catch { _ => return false }
+        let rst = try { std.sys.Fs.stat(resolved)? } catch { _ => return false }
+        return rst.kind == std.sys.FileKind.File
+    }
+    false
+}
+
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(p.clone())? } catch { _ => return false }
+    if st.kind == std.sys.FileKind.Dir { return true }
+    if st.kind == std.sys.FileKind.Symlink {
+        let resolved = try { std.sys.Fs.resolve(p)? } catch { _ => return false }
+        let rst = try { std.sys.Fs.stat(resolved)? } catch { _ => return false }
+        return rst.kind == std.sys.FileKind.Dir
+    }
+    false
+}
+
+pub fn read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+}
+
+pub fn read_text_or_err(p: str) -> str needs { std.sys.Fs } fails { GraftError } {
+    try { std.sys.Fs.read_text(p.clone())? } catch {
+        std.sys.IoError { .. } => fail graft_error("fs/read", "could not read ${p}"),
+        std.Malformed { .. } => fail graft_error("fs/read", "invalid UTF-8 in ${p}"),
+    }
+}
+
+pub fn read_bytes_opt(p: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(p)?) } catch { _ => .None }
+}
+
+pub fn read_bytes_or_err(p: str) -> Vec<u8> needs { std.sys.Fs } fails { GraftError } {
+    try { std.sys.Fs.read(p.clone())? } catch { e => {
+        fail graft_error("fs/read", "could not read ${p}: ${e}")
+    } }
+}
+
+/// Write UTF-8 text atomically via a new sibling temp file + rename (hardlink-safe, new inode).
+pub fn write_text_atomic(p: str, content: str) needs { std.sys.Fs } fails { GraftError } {
+    let bytes = std.bytes.of_str(content)
+    write_bytes_atomic(p, bytes.view_of())?
+}
+
+/// Write raw bytes atomically via a new sibling temp file + rename (hardlink-safe, new inode).
+pub fn write_bytes_atomic(p: str, data: [u8]) needs { std.sys.Fs } fails { GraftError } {
+    let parent = path_dirname(p.clone())
+    if parent.len() > 0u64 && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => {
+            fail graft_error("fs/mkdir", "could not create directory for ${p}: ${e}")
+        } }
+    }
+    try { std.sys.Fs.write_atomic(p.clone(), data)? } catch { e => {
+        fail graft_error("fs/write", "could not write ${p}: ${e}")
+    } }
+}
+
+pub fn make_dir_all(p: str) needs { std.sys.Fs } fails { GraftError } {
+    try { std.sys.Fs.make_dir_all(p.clone())? } catch { e => {
+        fail graft_error("fs/mkdir", "could not create directory ${p}: ${e}")
+    } }
+}
+
+pub fn remove_tree_quiet(p: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(p)? } catch { _ => {} }
+}
+
+pub fn remove_if_empty(dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => return }
+    if entries.len() == 0u64 {
+        remove_tree_quiet(dir)
+    }
+}
+
+pub fn list_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return Vec.new() }
+    let out: Vec<str> = Vec.new()
+    for e in entries {
+        out.push(e.name.clone())
+    }
+    sort_strs(out)
+}
+
+pub fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } fails { GraftError } {
+    let base = std.sys.temp_dir()
+    let pid = std.sys.Process.pid()
+    let rand = try { std.sys.Random.bytes(6u64)? } catch { _ => Vec.new() }
+    let hex = bytes_to_hex(rand.view_of())
+    let dir = path_join(base, "${prefix}${pid}-${hex}")
+    make_dir_all(dir.clone())?
+    dir
+}
+
+pub fn copy_file_atomic(src: str, dest: str) needs { std.sys.Fs } fails { GraftError } {
+    let data = read_bytes_or_err(src)?
+    write_bytes_atomic(dest, data.view_of())?
+}
+
+pub fn copy_tree(src: str, dest: str) needs { std.sys.Fs } fails { GraftError } {
+    make_dir_all(dest.clone())?
+    let entries = try { std.sys.Fs.list(src.clone())? } catch { e => {
+        fail graft_error("fs/read", "could not list ${src}: ${e}")
+    } }
+    for e in entries {
+        let s = path_join(src.clone(), e.name.clone())
+        let d = path_join(dest.clone(), e.name.clone())
+        if e.kind == std.sys.FileKind.Dir {
+            copy_tree(s, d)?
+        } else if e.kind == std.sys.FileKind.File {
+            copy_file_atomic(s, d)?
+        } else if e.kind == std.sys.FileKind.Symlink {
+            if is_dir(s.clone()) {
+                copy_tree(s, d)?
+            } else if is_file(s.clone()) {
+                copy_file_atomic(s, d)?
+            }
+        }
+    }
+}
+
+/// Walk all regular files under `dir` recursively, returning sorted POSIX relative paths.
+pub fn walk_files_rel(dir: str, skip_dirs: [str], skip_dot_dirs: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    walk_files_rec(dir, "", skip_dirs, skip_dot_dirs, mut out)
+    sort_strs(out)
+}
+
+priv fn walk_files_rec(root: str, rel: str, skip_dirs: [str], skip_dot_dirs: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let cur = if rel.len() == 0u64 { root.clone() } else { path_join(root.clone(), rel.clone()) }
+    let entries = try { std.sys.Fs.list(cur)? } catch { _ => return }
+    for e in entries {
+        let child = if rel.len() == 0u64 { e.name.clone() } else { "${rel}/${e.name}" }
+        if e.kind == std.sys.FileKind.Dir {
+            if skip_dot_dirs && starts_with_str(e.name.clone(), ".") { continue }
+            if vec_contains_str(skip_dirs, e.name.clone()) { continue }
+            walk_files_rec(root.clone(), child, skip_dirs, skip_dot_dirs, mut out)
+        } else if e.kind == std.sys.FileKind.File {
+            out.push(child)
+        }
+    }
+}
+
+/// Relative paths that differ between two directory trees (missing on either side, or different bytes).
+pub fn tree_differences(a: str, b: str) -> Vec<str> needs { std.sys.Fs } {
+    let empty_skip: Vec<str> = Vec.new()
+    let fa = walk_files_rel(a.clone(), empty_skip.view_of(), false)
+    let fb = walk_files_rel(b.clone(), empty_skip.view_of(), false)
+    let all: Vec<str> = Vec.new()
+    for f in fa { all.push(f.clone()) }
+    for f in fb { all.push(f.clone()) }
+    let uniq = dedup_sorted_strs(all)
+    let diffs: Vec<str> = Vec.new()
+    for f in uniq {
+        let ba = read_bytes_opt(path_join(a.clone(), f.clone()))
+        let bb = read_bytes_opt(path_join(b.clone(), f.clone()))
+        match ba {
+            .None => diffs.push(f.clone()),
+            .Some(da) => {
+                match bb {
+                    .None => diffs.push(f.clone()),
+                    .Some(db) => {
+                        if !bytes_equal(da.view_of(), db.view_of()) {
+                            diffs.push(f.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    diffs
+}
+
+pub fn now_iso_utc() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn today_utc_date() -> str needs { std.sys.Clock } {
+    let iso = now_iso_utc()
+    if iso.len() >= 10u64 { iso[0u64..10u64].clone() } else { iso }
+}
+
+// ---------------------------------------------------------------------------
+// POSIX glob matcher (*, ?, **, {a,b}, [abc] / [!abc])
+// ---------------------------------------------------------------------------
+
+pub fn has_glob_meta(p: str) -> bool {
+    let i = 0u64
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn glob_matches(pattern_raw: str, path_raw: str) -> bool {
+    let pat = strip_dot_slash(path_to_posix(pattern_raw))
+    let p = strip_dot_slash(path_to_posix(path_raw))
+    match expand_first_brace(pat.clone()) {
+        .Some(alts) => {
+            for alt in alts {
+                if glob_matches(alt.clone(), p.clone()) { return true }
+            }
+            return false
+        }
+        .None => {}
+    }
+    let pb = std.bytes.of_str(pat)
+    let tb = std.bytes.of_str(p)
+    glob_match_bytes(pb.view_of(), 0u64, tb.view_of(), 0u64)
+}
+
+priv fn strip_dot_slash(s: str) -> str {
+    if starts_with_str(s.clone(), "./") { s[2u64..s.len()].clone() } else { s }
+}
+
+priv fn expand_first_brace(pat: str) -> Option<Vec<str>> {
+    let open: Option<u64> = .None
+    let close: Option<u64> = .None
+    let i = 0u64
+    while i < pat.len() {
+        if pat.byte(i) == '{' {
+            open = .Some(i)
+            let j = i + 1u64
+            while j < pat.len() {
+                if pat.byte(j) == '}' {
+                    close = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    let o = match open { .Some(v) => v, .None => return .None }
+    let c = match close { .Some(v) => v, .None => return .None }
+    let prefix = pat[0u64..o].clone()
+    let body = pat[(o + 1u64)..c].clone()
+    let suffix = pat[(c + 1u64)..pat.len()].clone()
+    let alts = split_by_byte(body, ',')
+    let out: Vec<str> = Vec.new()
+    for alt in alts {
+        out.push("${prefix}${alt}${suffix}")
+    }
+    .Some(out)
+}
+
+priv fn glob_match_bytes(pat: [u8], pi: u64, txt: [u8], ti: u64) -> bool {
+    let p = pi
+    let t = ti
+    while p < pat.len() {
+        let ch = pat[p]
+        if ch == '*' {
+            if p + 1u64 < pat.len() && pat[p + 1u64] == '*' {
+                let next_p = p + 2u64
+                while next_p < pat.len() && pat[next_p] == '*' { next_p += 1u64 }
+                if next_p < pat.len() && pat[next_p] == '/' {
+                    let after_slash = next_p + 1u64
+                    if glob_match_bytes(pat, after_slash, txt, t) { return true }
+                    let k = t
+                    while k < txt.len() {
+                        if txt[k] == '/' {
+                            if glob_match_bytes(pat, after_slash, txt, k + 1u64) { return true }
+                        }
+                        k += 1u64
+                    }
+                    return false
+                }
+                let k = t
+                while k <= txt.len() {
+                    if glob_match_bytes(pat, next_p, txt, k) { return true }
+                    k += 1u64
+                }
+                return false
+            }
+            let next_p = p + 1u64
+            let k = t
+            while k <= txt.len() {
+                if glob_match_bytes(pat, next_p, txt, k) { return true }
+                if k < txt.len() && txt[k] == '/' { break }
+                k += 1u64
+            }
+            return false
+        }
+        if ch == '?' {
+            if t >= txt.len() || txt[t] == '/' { return false }
+            p += 1u64
+            t += 1u64
+            continue
+        }
+        if ch == '[' {
+            let end_br = p + 1u64
+            while end_br < pat.len() && pat[end_br] != ']' { end_br += 1u64 }
+            if end_br < pat.len() && end_br > p + 1u64 {
+                if t >= txt.len() || txt[t] == '/' { return false }
+                let negate = pat[p + 1u64] == '!' || pat[p + 1u64] == '^'
+                let idx = if negate { p + 2u64 } else { p + 1u64 }
+                let matched = false
+                let tc = txt[t]
+                while idx < end_br {
+                    if idx + 2u64 < end_br && pat[idx + 1u64] == '-' {
+                        if tc >= pat[idx] && tc <= pat[idx + 2u64] { matched = true }
+                        idx += 3u64
+                    } else {
+                        if tc == pat[idx] { matched = true }
+                        idx += 1u64
+                    }
+                }
+                if negate { matched = !matched }
+                if !matched { return false }
+                p = end_br + 1u64
+                t += 1u64
+                continue
+            }
+        }
+        if t >= txt.len() || pat[p] != txt[t] { return false }
+        p += 1u64
+        t += 1u64
+    }
+    t == txt.len()
+}
+
+pub fn path_matches_filters(rel_path: str, include: Option<Vec<str>>, exclude: [str]) -> bool {
+    let p = strip_dot_slash(path_to_posix(rel_path))
+    match include {
+        .Some(inc) => {
+            if inc.len() > 0u64 {
+                let any = false
+                for pat in inc {
+                    if glob_matches(pat.clone(), p.clone()) {
+                        any = true
+                        break
+                    }
+                }
+                if !any { return false }
+            }
+        }
+        .None => {}
+    }
+    for pat in exclude {
+        if glob_matches(pat.clone(), p.clone()) { return false }
+    }
+    true
+}
+
+/// Expand a glob pattern against `root` (skipping `node_modules` and `.git`).
+pub fn glob_files_under(root: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let skip: Vec<str> = Vec.new()
+    skip.push(".git")
+    skip.push("node_modules")
+    let all = walk_files_rel(root, skip.view_of(), false)
+    let out: Vec<str> = Vec.new()
+    for f in all {
+        if glob_matches(pattern.clone(), f.clone()) {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Tar + Gzip (.tgz / .crate) and Zip (.whl) archives
+// ---------------------------------------------------------------------------
+
+pub const TAR_MAX_DECOMPRESS: u64 = 512u64 * 1024u64 * 1024u64;
+/// Fixed mtime (2000-01-01T00:00:00Z) for deterministic vendored tarballs.
+pub const FIXED_TAR_MTIME: i64 = 946_684_800i64;
+
+/// Decompress a `.tgz` / `.tar.gz` / `.crate` file and extract regular files into `out_dir`,
+/// stripping `strip` leading path components. Rejects path traversal.
+pub fn extract_tgz(tgz_path: str, out_dir: str, strip: u64) needs { std.sys.Fs } fails { GraftError } {
+    let raw = read_bytes_or_err(tgz_path.clone())?
+    let tar_bytes = try { std.compress.gzip.decompress(raw.view_of(), TAR_MAX_DECOMPRESS)? } catch { e => {
+        fail graft_error("archive/gzip", "failed to gunzip ${tgz_path}: ${e}")
+    } }
+    make_dir_all(out_dir.clone())?
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let cur_path: Option<str> = .None
+    let cur_is_file = false
+    let cur_buf: Vec<u8> = Vec.new()
+
+    loop {
+        let step = try { reader.next()? } catch { e => {
+            fail graft_error("archive/tar", "failed to parse tar ${tgz_path}: ${e}")
+        } }
+        match step {
+            tar.Step.Entry { header } => {
+                cur_buf = Vec.new()
+                cur_is_file = header.kind == tar.Kind.Regular
+                if cur_is_file {
+                    match strip_path_components(header.path.clone(), strip) {
+                        .Some(rel) => {
+                            if graft.spec.has_path_traversal(rel.clone()) || path_is_abs(rel.clone()) {
+                                fail graft_error("archive/tar", "tar entry escapes target dir: ${header.path}")
+                            }
+                            cur_path = .Some(rel)
+                        }
+                        .None => {
+                            cur_path = .None
+                            cur_is_file = false
+                        }
+                    }
+                } else {
+                    cur_path = .None
+                }
+            }
+            tar.Step.Data { at, len } => {
+                if cur_is_file {
+                    let slice = reader.buffer()
+                    let k = 0u64
+                    while k < len {
+                        cur_buf.push(slice[at + k])
+                        k += 1u64
+                    }
+                }
+            }
+            tar.Step.EntryEnd => {
+                if cur_is_file {
+                    match cur_path {
+                        .Some(rel) => {
+                            let dest = path_join(out_dir.clone(), rel)
+                            write_bytes_atomic(dest, cur_buf.view_of())?
+                        }
+                        .None => {}
+                    }
+                }
+                cur_path = .None
+                cur_is_file = false
+                cur_buf = Vec.new()
+            }
+            tar.Step.End => break,
+            tar.Step.NeedMore => break,
+        }
+    }
+}
+
+priv fn strip_path_components(raw: str, strip: u64) -> Option<str> {
+    let norm = path_to_posix(raw)
+    let parts = split_by_byte(norm, '/')
+    let clean: Vec<str> = Vec.new()
+    for seg in parts {
+        if seg.len() == 0u64 || seg == "." { continue }
+        clean.push(seg.clone())
+    }
+    if clean.len() <= strip { return .None }
+    let out: Vec<str> = Vec.new()
+    let i = strip
+    while i < clean.len() {
+        out.push(clean[i].clone())
+        i += 1u64
+    }
+    .Some(join_strs(out.view_of(), "/"))
+}
+
+/// Read every regular file in a `.tgz` archive into a `Map<str, Vec<u8>>` keyed by normalized tar path.
+pub fn list_tgz_contents(tgz_path: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { GraftError } {
+    let raw = read_bytes_or_err(tgz_path.clone())?
+    let tar_bytes = try { std.compress.gzip.decompress(raw.view_of(), TAR_MAX_DECOMPRESS)? } catch { e => {
+        fail graft_error("archive/gzip", "failed to gunzip ${tgz_path}: ${e}")
+    } }
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let out: Map<str, Vec<u8>> = Map.new()
+    let cur_path: Option<str> = .None
+    let cur_is_file = false
+    let cur_buf: Vec<u8> = Vec.new()
+
+    loop {
+        let step = try { reader.next()? } catch { e => {
+            fail graft_error("archive/tar", "failed to parse tar ${tgz_path}: ${e}")
+        } }
+        match step {
+            tar.Step.Entry { header } => {
+                cur_buf = Vec.new()
+                cur_is_file = header.kind == tar.Kind.Regular
+                if cur_is_file {
+                    let p = strip_dot_slash(path_to_posix(header.path.clone()))
+                    cur_path = .Some(p)
+                } else {
+                    cur_path = .None
+                }
+            }
+            tar.Step.Data { at, len } => {
+                if cur_is_file {
+                    let slice = reader.buffer()
+                    let k = 0u64
+                    while k < len {
+                        cur_buf.push(slice[at + k])
+                        k += 1u64
+                    }
+                }
+            }
+            tar.Step.EntryEnd => {
+                if cur_is_file {
+                    match cur_path {
+                        .Some(p) => {
+                            out.insert(move p.clone(), move cur_buf.clone())
+                        }
+                        .None => {}
+                    }
+                }
+                cur_path = .None
+                cur_is_file = false
+                cur_buf = Vec.new()
+            }
+            tar.Step.End => break,
+            tar.Step.NeedMore => break,
+        }
+    }
+    out
+}
+
+pub fn same_byte_maps(a: Map<str, Vec<u8>>, b: Map<str, Vec<u8>>) -> bool {
+    if a.len() != b.len() { return false }
+    let entries = a.entries()
+    for pair in entries {
+        match b.lookup_str(pair.0.clone()) {
+            .None => return false,
+            .Some(vb) => {
+                if !bytes_equal(pair.1.view_of(), vb.view_of()) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Pack all regular files under `src_dir` into a deterministic `.tgz` archive under `prefix/` (e.g. `"package"`).
+pub fn pack_tgz(src_dir: str, prefix: str, out_tgz: str) needs { std.sys.Fs } fails { GraftError } {
+    let empty_skip: Vec<str> = Vec.new()
+    let files = walk_files_rel(src_dir.clone(), empty_skip.view_of(), false)
+    let writer = tar.Writer.new()
+    let tar_buf: Vec<u8> = Vec.new()
+    for rel in files {
+        let full = path_join(src_dir.clone(), rel.clone())
+        let data = read_bytes_or_err(full.clone())?
+        let file_mode: u32 = try {
+            let st = std.sys.Fs.stat(full)?
+            let exec = (st.mode.to_u32() & 73u32) != 0u32
+            if exec { 493u32 } else { 420u32 }
+        } catch { _ => 420u32 }
+        let h = tar.Header {
+            path: "${prefix}/${rel}",
+            size: data.len(),
+            mode: file_mode,
+            mtime: FIXED_TAR_MTIME,
+        }
+        try { writer.write_entry(h, data.view_of(), mut tar_buf)? } catch { e => {
+            fail graft_error("archive/tar", "failed to write tar entry ${rel}: ${e}")
+        } }
+    }
+    try { writer.finish(mut tar_buf)? } catch { e => {
+        fail graft_error("archive/tar", "failed to finish tar: ${e}")
+    } }
+    let gz = std.compress.gzip.compress(tar_buf.view_of())
+    write_bytes_atomic(out_tgz, gz.view_of())?
+}
+
+/// Extract a zip archive (e.g. Python wheel) into `out_dir`, rejecting path traversal.
+pub fn extract_zip_bytes(zip_data: [u8], out_dir: str) needs { std.sys.Fs } fails { GraftError } {
+    let archive = try { zip.Archive.from_bytes(zip_data)? } catch { e => {
+        fail graft_error("archive/zip", "failed to parse zip archive: ${e}")
+    } }
+    make_dir_all(out_dir.clone())?
+    let entries = archive.entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e_path = path_to_posix(entries[i].path.clone())
+        if ends_with_str(e_path.clone(), "/") {
+            i += 1u64
+            continue
+        }
+        if graft.spec.has_path_traversal(e_path.clone()) || path_is_abs(e_path.clone()) {
+            fail graft_error("archive/zip", "zip entry ${e_path} is outside the archive")
+        }
+        let data = try { archive.bytes_at(i, zip.Options.default())? } catch { e => {
+            fail graft_error("archive/zip", "failed to read zip entry ${e_path}: ${e}")
+        } }
+        let dest = path_join(out_dir.clone(), e_path)
+        write_bytes_atomic(dest, data.view_of())?
+        i += 1u64
+    }
+}
+
+pub fn read_zip_map(zip_data: [u8]) -> Map<str, Vec<u8>> fails { GraftError } {
+    let archive = try { zip.Archive.from_bytes(zip_data)? } catch { e => {
+        fail graft_error("archive/zip", "failed to parse zip archive: ${e}")
+    } }
+    let out: Map<str, Vec<u8>> = Map.new()
+    let entries = archive.entries()
+    let i = 0u64
+    while i < entries.len() {
+        let e_path = path_to_posix(entries[i].path.clone())
+        if !ends_with_str(e_path.clone(), "/") {
+            let data = try { archive.bytes_at(i, zip.Options.default())? } catch { e => {
+                fail graft_error("archive/zip", "failed to read zip entry ${e_path}: ${e}")
+            } }
+            out.insert(move e_path, move data)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn pack_zip_entries(entries: [(str, Vec<u8>)]) -> Vec<u8> fails { GraftError } {
+    let archive = zip.Archive.new()
+    for pair in entries {
+        try { archive.put(pair.0.clone(), pair.1.view_of(), zip.Method.Deflated)? } catch { e => {
+            fail graft_error("archive/zip", "failed to add zip entry ${pair.0}: ${e}")
+        } }
+    }
+    archive.to_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Crypto & Encoding (hex, base64, base64url, sha256, sha384, sha512, SRI)
+// ---------------------------------------------------------------------------
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let hex_chars = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < data.len() {
+        let b = data[i]
+        out.push_byte(hex_chars[((b >> 4u8) & 15u8).to_u64()])
+        out.push_byte(hex_chars[(b & 15u8).to_u64()])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn bytes_to_base64(data: [u8], url_safe: bool, pad: bool) -> str {
+    let tbl = if url_safe {
+        std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    } else {
+        std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1u64 < data.len()
+        let has2 = i + 2u64 < data.len()
+        let b1 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(tbl[((triple >> 18u32) & 63u32).to_u64()])
+        out.push_byte(tbl[((triple >> 12u32) & 63u32).to_u64()])
+        if has1 {
+            out.push_byte(tbl[((triple >> 6u32) & 63u32).to_u64()])
+        } else if pad {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(tbl[(triple & 63u32).to_u64()])
+        } else if pad {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    bytes_to_hex(digest)
+}
+
+pub fn sha256_base64url(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    bytes_to_base64(digest, true, false)
+}
+
+/// Verify downloaded npm tarball bytes against SRI (`sha512-...`, `sha384-...`, `sha256-...`).
+pub fn verify_tarball_sri(data: [u8], integrity: Option<str>) fails { GraftError } {
+    let raw = match integrity {
+        .None => return,
+        .Some(s) => trim_ws(s),
+    }
+    if raw.len() == 0u64 { return }
+    let tokens = split_by_byte(raw.clone(), ' ')
+    let best_alg = ""
+    let best_hash = ""
+    let best_rank = 99u64
+    for tok in tokens {
+        let t = trim_ws(tok.clone())
+        if t.len() == 0u64 { continue }
+        match index_of_str(t.clone(), "-", 0u64) {
+            .Some(dash) => {
+                let alg = t[0u64..dash].clone()
+                let expected = t[(dash + 1u64)..t.len()].clone()
+                let rank = if alg == "sha512" { 0u64 } else if alg == "sha384" { 1u64 } else if alg == "sha256" { 2u64 } else { 99u64 }
+                if rank < best_rank {
+                    best_rank = rank
+                    best_alg = alg
+                    best_hash = expected
+                }
+            }
+            .None => {}
+        }
+    }
+    if best_rank == 99u64 {
+        fail graft_error("upstream/fetch", "unsupported tarball integrity format: ${raw}")
+    }
+    let actual = if best_alg == "sha512" {
+        let d = std.crypto.sha512(data)
+        bytes_to_base64(d, false, true)
+    } else if best_alg == "sha384" {
+        let d = std.crypto.sha384(data)
+        bytes_to_base64(d, false, true)
+    } else {
+        let d = std.crypto.sha256(data)
+        bytes_to_base64(d, false, true)
+    }
+    if actual != best_hash {
+        fail graft_error("upstream/fetch", "tarball integrity mismatch (${best_alg}: expected ${best_hash}, got ${actual})")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Value / formatting helpers
+// ---------------------------------------------------------------------------
+
+pub fn parse_json_value(text: str) -> std.json.Value fails { GraftError } {
+    let doc = try { std.json.Doc.parse(text)? } catch { e => {
+        fail graft_error("json/parse", "invalid JSON: ${e}")
+    } }
+    doc.to_value()
+}
+
+pub fn json_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        std.json.Value.Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn json_as_str_vec(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        std.json.Value.List { items } => {
+            let out: Vec<str> = Vec.new()
+            let i = 0u64
+            while i < items.len() {
+                match items[i] {
+                    std.json.Value.Str { value } => out.push(value.clone()),
+                    _ => return .None,
+                }
+                i += 1u64
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_as_str_map(v: std.json.Value) -> Option<Map<str, str>> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let out: Map<str, str> = Map.new()
+            let i = 0u64
+            while i < keys.len() {
+                match values[i] {
+                    std.json.Value.Str { value } => {
+                        let k = keys[i].clone()
+                        let val = value.clone()
+                        out.insert(move k, move val)
+                    }
+                    _ => {}
+                }
+                i += 1u64
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_obj_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match v {
+        std.json.Value.Object { keys, values: _ } => {
+            let i = 0u64
+            while i < keys.len() {
+                out.push(keys[i].clone())
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn json_obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let ob = std.json.object()
+    let replaced = false
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    ob.push(key.clone(), val.clone())
+                    replaced = true
+                } else {
+                    ob.push(keys[i].clone(), values[i].clone())
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    if !replaced {
+        ob.push(key.clone(), val.clone())
+    }
+    ob.finish()
+}
+
+pub fn json_obj_delete(v: std.json.Value, key: str) -> std.json.Value {
+    let ob = std.json.object()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                if keys[i] != key {
+                    ob.push(keys[i].clone(), values[i].clone())
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    ob.finish()
+}
+
+pub fn json_obj_len(v: std.json.Value) -> u64 {
+    match v {
+        std.json.Value.Object { keys, values: _ } => keys.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn json_empty_object() -> std.json.Value {
+    let ob = std.json.object()
+    ob.finish()
+}
+
+/// Detect the first indentation prefix used in a JSON file (default `"  "`).
+pub fn detect_json_indent(text: str) -> str {
+    let lines = split_lines_vec(text)
+    for line in lines {
+        if line.len() > 0u64 && (line.byte(0u64) == ' ' || line.byte(0u64) == '\t') {
+            let end = 0u64
+            while end < line.len() && (line.byte(end) == ' ' || line.byte(end) == '\t') { end += 1u64 }
+            return line[0u64..end].clone()
+        }
+    }
+    "  "
+}
+
+/// Render a `std.json.Value` with custom indentation (preserving original `package.json` indent).
+pub fn format_json_value(v: std.json.Value, indent: str) -> str {
+    let out = std.bytes.Bytes.new()
+    format_json_rec(v, indent, 0u64, mut out)
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < count {
+        out.push_str(s.clone())
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn format_json_rec(v: std.json.Value, indent: str, depth: u64, mut out: std.bytes.Bytes) {
+    match v {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        std.json.Value.Number { value } => out.push_str(value.text.clone()),
+        std.json.Value.Str { value } => out.push_str(std.json.encode(value)),
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 {
+                out.push_str("[]")
+                return
+            }
+            out.push_str("[\n")
+            let pad = repeat_str(indent.clone(), depth + 1u64)
+            let i = 0u64
+            while i < items.len() {
+                out.push_str(pad.clone())
+                format_json_rec(items[i].clone(), indent.clone(), depth + 1u64, mut out)
+                if i + 1u64 < items.len() { out.push_byte(',') }
+                out.push_byte('\n')
+                i += 1u64
+            }
+            out.push_str(repeat_str(indent, depth))
+            out.push_byte(']')
+        }
+        std.json.Value.Object { keys, values } => {
+            if keys.len() == 0u64 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{\n")
+            let pad = repeat_str(indent.clone(), depth + 1u64)
+            let i = 0u64
+            while i < keys.len() {
+                out.push_str(pad.clone())
+                out.push_str(std.json.encode(keys[i].clone()))
+                out.push_str(": ")
+                format_json_rec(values[i].clone(), indent.clone(), depth + 1u64, mut out)
+                if i + 1u64 < keys.len() { out.push_byte(',') }
+                out.push_byte('\n')
+                i += 1u64
+            }
+            out.push_str(repeat_str(indent, depth))
+            out.push_byte('}')
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comment-preserving YAML helpers for pnpm-workspace.yaml
+// ---------------------------------------------------------------------------
+
+priv fn yaml_collect_map_pairs(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = Vec.new()
+    if doc.kind(map_id) != yaml.NodeKind.Map { return out }
+    let cur = doc.first_child(map_id)
+    loop {
+        let k_id = match cur { .Some(id) => id, .None => break }
+        let v_opt = doc.next_child(map_id, k_id)
+        let v_id = match v_opt { .Some(id) => id, .None => break }
+        match doc.as_str(k_id) {
+            .Some(k) => out.push((k, v_id)),
+            .None => {}
+        }
+        cur = doc.next_child(map_id, v_id)
+    }
+    out
+}
+
+/// Parse a YAML file with `pkg/yaml` and return a string->string map for a top-level mapping key.
+pub fn yaml_read_str_map(text: str, section: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let doc = try { yaml.parse(text)? } catch { _ => return out }
+    let root = match doc.root_id() { .Some(id) => id, .None => return out }
+    let sec = match doc.get(root, section) { .Some(id) => id, .None => return out }
+    let pairs = yaml_collect_map_pairs(doc, sec)
+    for pair in pairs {
+        match doc.as_str(pair.1) {
+            .Some(v) => {
+                let k = pair.0.clone()
+                out.insert(move k, move v)
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Read a top-level scalar string from a YAML document (e.g. `ignorePatchFailures`, `minimumReleaseAge`).
+pub fn yaml_read_top_scalar(text: str, key: str) -> Option<str> {
+    let doc = try { yaml.parse(text)? } catch { _ => return .None }
+    let root = match doc.root_id() { .Some(id) => id, .None => return .None }
+    let id = match doc.get(root, key) { .Some(v) => v, .None => return .None }
+    doc.as_str(id)
+}
+
+/// Read a top-level sequence of strings from a YAML document (e.g. `packages`, `minimumReleaseAgeExclude`).
+pub fn yaml_read_str_list(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let doc = try { yaml.parse(text)? } catch { _ => return out }
+    let root = match doc.root_id() { .Some(id) => id, .None => return out }
+    let id = match doc.get(root, key) { .Some(v) => v, .None => return out }
+    if doc.kind(id) != yaml.NodeKind.Seq { return out }
+    let n = doc.child_count(id)
+    let i = 0u64
+    while i < n {
+        match doc.at(id, i) {
+            .Some(item) => {
+                match doc.as_str(item) {
+                    .Some(s) => { if s.len() > 0u64 { out.push(s) } }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Read a nested map of maps (e.g. `catalogs.<name>.<pkg>`).
+pub fn yaml_read_nested_str_map(text: str, outer_key: str, inner_key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let doc = try { yaml.parse(text)? } catch { _ => return out }
+    let root = match doc.root_id() { .Some(id) => id, .None => return out }
+    let outer = match doc.get(root, outer_key) { .Some(v) => v, .None => return out }
+    let inner = match doc.get(outer, inner_key) { .Some(v) => v, .None => return out }
+    let pairs = yaml_collect_map_pairs(doc, inner)
+    for pair in pairs {
+        match doc.as_str(pair.1) {
+            .Some(v) => {
+                let k = pair.0.clone()
+                out.insert(move k, move v)
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Read keys of a top-level map (e.g. named catalogs under `catalogs:`).
+pub fn yaml_read_map_keys(text: str, section: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let doc = try { yaml.parse(text)? } catch { _ => return out }
+    let root = match doc.root_id() { .Some(id) => id, .None => return out }
+    let sec = match doc.get(root, section) { .Some(v) => v, .None => return out }
+    let pairs = yaml_collect_map_pairs(doc, sec)
+    for pair in pairs {
+        out.push(pair.0.clone())
+    }
+    out
+}
+
+/// Format a YAML key, quoting when it starts with `@` or contains `:`, spaces, etc.
+pub fn yaml_format_key(k: str) -> str {
+    if k.len() == 0u64 { return "''" }
+    let first = k.byte(0u64)
+    let needs_quote = first == '@' || first == '\'' || first == '"' || first == '*' || first == '&'
+    let i = 0u64
+    while i < k.len() {
+        let c = k.byte(i)
+        if c == ':' || c == '#' || c == ' ' || c == '\t' || c == '[' || c == ']' || c == '{' || c == '}' || c == ',' {
+            needs_quote = true
+            break
+        }
+        i += 1u64
+    }
+    if !needs_quote { return k.clone() }
+    let escaped = replace_all_str(k, "'", "''")
+    "'${escaped}'"
+}
+
+priv fn unquote_yaml_key(raw: str) -> str {
+    let t = trim_ws(raw)
+    if t.len() >= 2u64 {
+        let f = t.byte(0u64)
+        let l = t.byte(t.len() - 1u64)
+        if (f == '\'' && l == '\'') || (f == '"' && l == '"') {
+            return t[1u64..(t.len() - 1u64)].clone()
+        }
+    }
+    t
+}
+
+priv fn line_indent(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == ' ' { i += 1u64 }
+    i
+}
+
+priv fn split_yaml_kv(line: str) -> Option<(str, str)> {
+    let t = trim_start_ws(line)
+    if t.len() == 0u64 || starts_with_str(t.clone(), "#") || starts_with_str(t.clone(), "- ") { return .None }
+    let in_sq = false
+    let in_dq = false
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if in_sq {
+            if c == '\'' { in_sq = false }
+        } else if in_dq {
+            if c == '\\' { i += 2u64; continue }
+            if c == '"' { in_dq = false }
+        } else {
+            if c == '\'' { in_sq = true }
+            else if c == '"' { in_dq = true }
+            else if c == ':' && (i + 1u64 == t.len() || t.byte(i + 1u64) == ' ' || t.byte(i + 1u64) == '\t') {
+                let k = unquote_yaml_key(t[0u64..i].clone())
+                let v = if i + 1u64 < t.len() { trim_ws(t[(i + 1u64)..t.len()].clone()) } else { "" }
+                return .Some((k, v))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Comment-preserving edit: set a top-level YAML key (e.g. `ignorePatchFailures: false`).
+pub fn yaml_set_top_raw(text: str, key: str, raw_value: str) -> str {
+    let lines = split_lines_vec(text.clone())
+    let had_nl = ends_with_str(text.clone(), "\n")
+    if had_nl && lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    let found = false
+    let i = 0u64
+    while i < lines.len() {
+        if line_indent(lines[i].clone()) == 0u64 {
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => {
+                    if kv.0 == key {
+                        lines[i] = "${yaml_format_key(key.clone())}: ${raw_value}"
+                        found = true
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        lines.push("${yaml_format_key(key)}: ${raw_value}")
+    }
+    let out = join_strs(lines.view_of(), "\n")
+    if out.len() == 0u64 { "" } else { "${out}\n" }
+}
+
+/// Comment-preserving edit: delete a top-level YAML key (and any indented children).
+pub fn yaml_delete_top(text: str, key: str) -> str {
+    let lines = split_lines_vec(text.clone())
+    let had_nl = ends_with_str(text.clone(), "\n")
+    if had_nl && lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        let is_target = false
+        if line_indent(lines[i].clone()) == 0u64 {
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => { if kv.0 == key { is_target = true } }
+                .None => {}
+            }
+        }
+        if is_target {
+            i += 1u64
+            while i < lines.len() {
+                let t = trim_ws(lines[i].clone())
+                if t.len() == 0u64 || line_indent(lines[i].clone()) > 0u64 {
+                    if t.len() == 0u64 {
+                        let peek = i + 1u64
+                        while peek < lines.len() && trim_ws(lines[peek].clone()).len() == 0u64 { peek += 1u64 }
+                        if peek >= lines.len() || line_indent(lines[peek].clone()) == 0u64 { break }
+                    }
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    let joined = join_strs(out.view_of(), "\n")
+    if joined.len() == 0u64 { "" } else { "${joined}\n" }
+}
+
+/// Comment-preserving edit: set `<section>.<key>` to `raw_value` in a block-style YAML file.
+pub fn yaml_set_in_section(text: str, section: str, key: str, raw_value: str) -> str {
+    let lines = split_lines_vec(text.clone())
+    let had_nl = ends_with_str(text.clone(), "\n")
+    if had_nl && lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    let sec_idx: Option<u64> = .None
+    let i = 0u64
+    while i < lines.len() {
+        if line_indent(lines[i].clone()) == 0u64 {
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => {
+                    if kv.0 == section {
+                        sec_idx = .Some(i)
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    let formatted_entry = "  ${yaml_format_key(key.clone())}: ${raw_value}"
+    match sec_idx {
+        .None => {
+            lines.push("${section}:")
+            lines.push(formatted_entry)
+        }
+        .Some(start) => {
+            let end = start + 1u64
+            let child_indent = 2u64
+            let replaced = false
+            while end < lines.len() {
+                let t = trim_ws(lines[end].clone())
+                if t.len() == 0u64 || starts_with_str(t.clone(), "#") {
+                    end += 1u64
+                    continue
+                }
+                let ind = line_indent(lines[end].clone())
+                if ind == 0u64 { break }
+                if ind < child_indent || child_indent == 2u64 { child_indent = ind }
+                if ind == child_indent {
+                    match split_yaml_kv(lines[end].clone()) {
+                        .Some(kv) => {
+                            if kv.0 == key {
+                                let pad = repeat_str(" ", child_indent)
+                                lines[end] = "${pad}${yaml_format_key(key.clone())}: ${raw_value}"
+                                replaced = true
+                                break
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                end += 1u64
+            }
+            if !replaced {
+                let insert_at = end
+                while insert_at > start + 1u64 && trim_ws(lines[insert_at - 1u64].clone()).len() == 0u64 {
+                    insert_at -= 1u64
+                }
+                let pad = repeat_str(" ", child_indent)
+                let new_lines: Vec<str> = Vec.new()
+                let k = 0u64
+                while k < insert_at {
+                    new_lines.push(lines[k].clone())
+                    k += 1u64
+                }
+                new_lines.push("${pad}${yaml_format_key(key.clone())}: ${raw_value}")
+                while k < lines.len() {
+                    new_lines.push(lines[k].clone())
+                    k += 1u64
+                }
+                lines = new_lines
+            }
+        }
+    }
+    let joined = join_strs(lines.view_of(), "\n")
+    if joined.len() == 0u64 { "" } else { "${joined}\n" }
+}
+
+/// Comment-preserving edit: delete `<section>.<key>` (and drop `<section>:` if no entries remain).
+pub fn yaml_delete_in_section(text: str, section: str, key: str) -> str {
+    let lines = split_lines_vec(text.clone())
+    let had_nl = ends_with_str(text.clone(), "\n")
+    if had_nl && lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    let sec_idx: Option<u64> = .None
+    let i = 0u64
+    while i < lines.len() {
+        if line_indent(lines[i].clone()) == 0u64 {
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => { if kv.0 == section { sec_idx = .Some(i); break } }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    let start = match sec_idx { .Some(v) => v, .None => return text.clone() }
+    let end = start + 1u64
+    let drop_line: Option<u64> = .None
+    let remaining_entries = 0u64
+    while end < lines.len() {
+        let t = trim_ws(lines[end].clone())
+        if t.len() == 0u64 || starts_with_str(t.clone(), "#") {
+            end += 1u64
+            continue
+        }
+        let ind = line_indent(lines[end].clone())
+        if ind == 0u64 { break }
+        match split_yaml_kv(lines[end].clone()) {
+            .Some(kv) => {
+                if kv.0 == key {
+                    drop_line = .Some(end)
+                } else {
+                    remaining_entries += 1u64
+                }
+            }
+            .None => {}
+        }
+        end += 1u64
+    }
+    let to_drop = match drop_line { .Some(idx) => idx, .None => return text.clone() }
+    if remaining_entries == 0u64 {
+        return yaml_delete_top(text, section)
+    }
+    let out: Vec<str> = Vec.new()
+    let k = 0u64
+    while k < lines.len() {
+        if k != to_drop { out.push(lines[k].clone()) }
+        k += 1u64
+    }
+    let joined = join_strs(out.view_of(), "\n")
+    if joined.len() == 0u64 { "" } else { "${joined}\n" }
+}
+
+/// Comment-preserving rename of a key inside a top-level section (e.g. `packageExtensions`).
+pub fn yaml_rename_in_section(text: str, section: str, old_key: str, new_key: str) -> str {
+    let lines = split_lines_vec(text.clone())
+    let had_nl = ends_with_str(text.clone(), "\n")
+    if had_nl && lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    let in_sec = false
+    let child_indent = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        let t = trim_ws(lines[i].clone())
+        if t.len() == 0u64 || starts_with_str(t.clone(), "#") {
+            i += 1u64
+            continue
+        }
+        let ind = line_indent(lines[i].clone())
+        if ind == 0u64 {
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => {
+                    in_sec = kv.0 == section
+                    child_indent = 0u64
+                }
+                .None => { in_sec = false }
+            }
+            i += 1u64
+            continue
+        }
+        if in_sec {
+            if child_indent == 0u64 { child_indent = ind }
+            if ind == child_indent {
+                match split_yaml_kv(lines[i].clone()) {
+                    .Some(kv) => {
+                        if kv.0 == old_key {
+                            let pad = repeat_str(" ", child_indent)
+                            if kv.1.len() > 0u64 {
+                                lines[i] = "${pad}${yaml_format_key(new_key.clone())}: ${kv.1}"
+                            } else {
+                                lines[i] = "${pad}${yaml_format_key(new_key.clone())}:"
+                            }
+                            break
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+    let joined = join_strs(lines.view_of(), "\n")
+    if joined.len() == 0u64 { "" } else { "${joined}\n" }
+}
+
+/// Comment-preserving edit: set `catalogs.<name>.<pkg>` to `raw_value`.
+pub fn yaml_set_in_nested_section(text: str, outer: str, inner: str, key: str, raw_value: str) -> str {
+    let lines = split_lines_vec(text.clone())
+    let had_nl = ends_with_str(text.clone(), "\n")
+    if had_nl && lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    let in_outer = false
+    let in_inner = false
+    let inner_indent = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        let t = trim_ws(lines[i].clone())
+        if t.len() == 0u64 || starts_with_str(t.clone(), "#") {
+            i += 1u64
+            continue
+        }
+        let ind = line_indent(lines[i].clone())
+        if ind == 0u64 {
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => {
+                    in_outer = kv.0 == outer
+                    in_inner = false
+                    inner_indent = 0u64
+                }
+                .None => {
+                    in_outer = false
+                    in_inner = false
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if in_outer && !in_inner {
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => {
+                    if kv.0 == inner {
+                        in_inner = true
+                        inner_indent = ind
+                    }
+                }
+                .None => {}
+            }
+            i += 1u64
+            continue
+        }
+        if in_inner {
+            if ind <= inner_indent {
+                in_inner = false
+                continue
+            }
+            match split_yaml_kv(lines[i].clone()) {
+                .Some(kv) => {
+                    if kv.0 == key {
+                        let pad = repeat_str(" ", ind)
+                        lines[i] = "${pad}${yaml_format_key(key.clone())}: ${raw_value}"
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    let joined = join_strs(lines.view_of(), "\n")
+    if joined.len() == 0u64 { "" } else { "${joined}\n" }
+}
