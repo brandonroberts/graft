@@ -42,6 +42,7 @@ export default async function onUpstreamUpdated(params?: Record<string, unknown>
       publish: (input) => kody.packagePublishExternalPush(input),
     },
     scheduleContextWorkflow: workflows?.create ? (input) => workflows.create(input) : undefined,
+    listExecutionContexts: () => kody.executionContextList({ limit: 100 }),
     emitter: {
       async emit(record) {
         await emitCompletionOrScheduleCloud(record, {

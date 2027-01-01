@@ -6,8 +6,10 @@ import { syncForkFromUpstreamEvent } from './sync.ts';
 import type {
   CommandRunner,
   CommunityForkUpstreamUpdatedEvent,
+  ExecutionContextSummary,
   ExternalPublisher,
   FollowPublishedEvent,
+  ForkPolicy,
   GitRemoteProvider,
   KodyPackageSummary,
   MergeRequestOpener,
@@ -24,8 +26,6 @@ export interface ContextWorkflowInput {
   execution: {
     context?: string;
     requires?: string[];
-    whenOffline: 'queue';
-    queueMinutes: number;
   };
   idempotencyKey: string;
   params: Record<string, unknown>;
@@ -53,6 +53,7 @@ export interface RouteDependencies {
   listPackages?: () => Promise<{ packages: KodyPackageSummary[] }>;
   resolvePackageName?: (packageId: string) => Promise<string | undefined>;
   scheduleContextWorkflow?: (input: ContextWorkflowInput) => Promise<{ id: string; status?: string }>;
+  listExecutionContexts?: () => Promise<{ contexts: ExecutionContextSummary[] }>;
   fetch?: CloudSyncDependencies['fetch'];
   upstreamGitUrl?: string;
   now?: () => Date;
@@ -153,13 +154,36 @@ export async function routeFollowPublishedEvent(event: FollowPublishedEvent, dep
 }
 
 /**
+ * Explain why no Execution Context can take a delegated sync right now, or return `undefined` when one can.
+ *
+ * Workflow steps cannot queue for an offline context (`workflows.create` rejects `whenOffline: "queue"`), so the
+ * step fails on Kody's side where this package never sees it. Checking first keeps that failure in `sync_runs`.
+ */
+async function contextUnavailableReason(policy: ForkPolicy, deps: RouteDependencies): Promise<string | undefined> {
+  if (!deps.listExecutionContexts) return undefined;
+  let contexts: ExecutionContextSummary[];
+  try {
+    ({ contexts } = await deps.listExecutionContexts());
+  } catch {
+    // The lookup is advisory: without it, scheduling still decides.
+    return undefined;
+  }
+  const wanted = policy.executionContext;
+  const candidates = wanted ? contexts.filter((ctx) => ctx.id === wanted || ctx.name === wanted) : contexts;
+  if (candidates.some((ctx) => ctx.usable && ctx.status === 'online')) return undefined;
+  const label = wanted ? `Execution Context "${wanted}"` : 'Execution Context';
+  const problem = candidates.length === 0 ? `no ${label} is connected to this workspace` : `no usable ${label} is online`;
+  return `${problem}. Connect one (\`kody connect\`, then \`kody context commands on\`) and re-run the sync, or clear the policy's testCommand/agentCommand to sync in Kody Cloud without them`;
+}
+
+/**
  * Route a per-fork upstream update event:
  * - Default (`cloud` policy, no `testCommand`/`agentCommand`): run natively in Kody Cloud (`syncForkInCloud`).
  * - Host policy (`testCommand`, `agentCommand`, or `execution: 'context'`):
  *   - If already running on an Execution Context (`deps.command` present and no cloud delegation requested),
  *     run `syncForkFromUpstreamEvent` directly.
- *   - Otherwise, delegate to `./sync-on-context` via `workflows.create` (failing loudly if scheduling fails,
- *     never silently skipping `testCommand` or `agentCommand`).
+ *   - Otherwise, delegate to `./sync-on-context` via `workflows.create` (failing loudly if no context is online
+ *     or scheduling fails, never silently skipping `testCommand` or `agentCommand`).
  */
 export async function routeUpstreamUpdatedEvent(
   event: CommunityForkUpstreamUpdatedEvent,
@@ -209,9 +233,10 @@ export async function routeUpstreamUpdatedEvent(
   const now = (deps.now ?? (() => new Date()))();
   if (deps.scheduleContextWorkflow && packageId) {
     try {
-      const execution = policy.executionContext
-        ? { context: policy.executionContext, whenOffline: 'queue' as const, queueMinutes: 1440 }
-        : { requires: ['fs'], whenOffline: 'queue' as const, queueMinutes: 1440 };
+      const unavailable = await contextUnavailableReason(policy, deps);
+      if (unavailable) throw new Error(unavailable);
+      // No `whenOffline`/`queueMinutes`: `workflows.create` rejects queueing for workflow steps.
+      const execution = policy.executionContext ? { context: policy.executionContext } : { requires: ['fs'] };
       const wf = await deps.scheduleContextWorkflow({
         packageId,
         exportName: './sync-on-context',

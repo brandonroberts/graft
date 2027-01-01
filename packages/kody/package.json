@@ -1,6 +1,6 @@
 {
   "name": "@brandontroberts/sync-fork",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "description": "Kody package: keep forked Kody community packages in sync with upstream using Graft.",
@@ -24,6 +24,7 @@
       "packageGet",
       "packageList",
       "packageGetGitRemote",
+      "executionContextList",
       "packageMergeRequestOpen",
       "packagePublishExternalPush"
     ],

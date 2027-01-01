@@ -26,6 +26,14 @@ export interface KodyPackageSummary {
   listing_ahead?: boolean | null;
 }
 
+/** Execution Context fields used from `kody.executionContextList`. */
+export interface ExecutionContextSummary {
+  id: string;
+  name: string | null;
+  status: string;
+  usable: boolean;
+}
+
 /**
  * Per-fork sync event payload (also matches Kody's legacy `community.fork.upstream_updated`
  * payload shape for backward compatibility and internal routing after `follow.published` fan-out).

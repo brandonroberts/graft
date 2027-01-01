@@ -6,7 +6,7 @@ Guidance for coding agents working with `@brandontroberts/sync-fork`.
 
 - Subscribes to `follow.published`, matches forked packages in the org via `kody.packageList`, and runs Graft's repo-mode `fork` sync **natively in Kody Cloud (`workerd`) by default** over Git Smart HTTP v1 (`kody.packageGetGitRemote` + public upstream `.git` remote), with no Execution Context required.
 - Opens Kody Merge Requests via `kody.packageMergeRequestOpen` for green topic branches (`mode: 'branch'`) and automatically falls back to a topic branch + Merge Request when a fork's default branch is protected (`locked_at` set).
-- Automatically delegates forks that configure host shell commands (`testCommand`, `agentCommand`, or `execution: 'context'`) to `./sync-on-context` on an Execution Context via `workflows.create`.
+- Automatically delegates forks that configure host shell commands (`testCommand`, `agentCommand`, or `execution: 'context'`) to `./sync-on-context` on an Execution Context via `workflows.create`. Never pass `whenOffline: "queue"` or `queueMinutes` there: Kody rejects both for workflow steps.
 - Stores per-fork policies (`fork_policies`) and sync run history (`sync_runs`, including `reportMd`, `mergeRequestId`, and `mergeRequestUrl`) in `packageStorage()`.
 - Emits `@brandontroberts/sync-fork.completed` after every run (directly on Kody Cloud, or via `./emit-sync-completed` from Execution Context runs).
 

@@ -97,6 +97,10 @@ declare module 'kody:runtime' {
     packageGet(input: { package_id: string }): Promise<PackageSummary>;
     packageList(input?: Record<string, never>): Promise<{ packages: PackageSummary[] }>;
     packageGetGitRemote(input: { package_id?: string; name?: string; scope?: 'read' | 'write' }): Promise<PackageGitRemoteResult>;
+    executionContextList(input?: { cursor?: string; limit?: number }): Promise<{
+      contexts: Array<{ id: string; name: string | null; status: string; usable: boolean }>;
+      nextCursor: string | null;
+    }>;
     packageMergeRequestOpen(input: {
       package_id: string;
       branch: string;
@@ -121,7 +125,7 @@ declare module 'kody:runtime' {
       packageId?: string;
       exportName?: string;
       code?: string;
-      execution?: { context?: string; chain?: string[]; requires?: string[]; whenOffline?: string; queueMinutes?: number };
+      execution?: { context?: string; chain?: string[]; requires?: string[] };
       idempotencyKey?: string;
       runAt?: string | Date;
       params?: Record<string, unknown>;

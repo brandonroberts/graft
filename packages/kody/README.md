@@ -52,9 +52,9 @@ Kody community packages stay in sync with upstream automatically in Kody Cloud.
    - **Conflicts (`needs-agent`):** performs a 3-way merge with conflict markers, updates `graft.md` to `status: conflicted`, pushes `graft/agent-<short-sha>`, saves `conflicts` + scoped diff (`reportMd`) in `packageStorage()`, and emits `@brandontroberts/sync-fork.completed`.
    - **Tooling errors:** fails loudly, records `outcome: "error"` in `packageStorage()`, and never pushes or publishes.
 4. **Optional Execution Context path (`testCommand`, `agentCommand`, or `execution: "context"`):**
-   - When a fork's policy configures host shell commands (`testCommand` or `agentCommand`) or sets `execution: "context"`, `./on-upstream-updated` automatically schedules `./sync-on-context` via `workflows.create` (using `executionContext` if named, else `requires: ["fs"]` with `whenOffline: "queue"`, `queueMinutes: 1440`).
+   - When a fork's policy configures host shell commands (`testCommand` or `agentCommand`) or sets `execution: "context"`, `./on-upstream-updated` automatically schedules `./sync-on-context` via `workflows.create` (using `executionContext` if named, else `requires: ["fs"]`). Workflow steps cannot queue for an offline context, so a context must be online when upstream publishes.
    - On the Execution Context, `./sync-on-context` runs `graft sync --json` (falling back to `npx -y --allow-git=all github:brandonroberts/graft#latest`), optional `agentCommand` (always re-verified with `graft sync`), and optional `testCommand`, then schedules `./emit-sync-completed` on Kody Cloud to dispatch `@brandontroberts/sync-fork.completed`.
-   - Host commands are never silently skipped: if scheduling `./sync-on-context` fails, the run records `outcome: "error"` loudly.
+   - Host commands are never silently skipped: if no usable Execution Context is online or scheduling `./sync-on-context` fails, the run records `outcome: "error"` loudly.
 
 ## Optional Execution Context setup (only for `testCommand` / `agentCommand`)
 
