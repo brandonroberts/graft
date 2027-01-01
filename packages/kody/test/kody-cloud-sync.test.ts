@@ -8,7 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { syncForkInCloud } from '../src/cloud-sync.ts';
 import { GraftDocumentEditor, parseGraft } from '../src/graft-spec.ts';
-import { isFollowPublishedEvent, routeFollowPublishedEvent, routeUpstreamUpdatedEvent, type ContextWorkflowInput } from '../src/route.ts';
+import {
+  isFollowPublishedEvent,
+  routeFollowPublishedEvent,
+  routeUpstreamUpdatedEvent,
+  type ContextWorkflowInput,
+  type RouteDependencies,
+} from '../src/route.ts';
 import { ensureSchema, getForkPolicy, getSyncRun, saveSyncRun, upsertForkPolicy } from '../src/storage.ts';
 import type { CommunityForkUpstreamUpdatedEvent, FollowPublishedEvent, StorageBucket, SyncRunRecord } from '../src/types.ts';
 
@@ -695,11 +701,9 @@ describe('packages/kody workerd-native cloud sync (real Git Smart HTTP v1)', () 
       forkKodyId: '@brandontroberts/my-tool',
       target: 'my-dev-box',
     });
-    expect(scheduled[0]).toMatchObject({
-      packageId: 'pkg-sync-fork',
-      exportName: './sync-on-context',
-      execution: { context: 'my-dev-box', whenOffline: 'queue', queueMinutes: 1440 },
-    });
+    expect(scheduled[0]).toMatchObject({ packageId: 'pkg-sync-fork', exportName: './sync-on-context' });
+    // Exact match: `workflows.create` rejects `whenOffline: "queue"` and a stray `queueMinutes`.
+    expect(scheduled[0]!.execution).toEqual({ context: 'my-dev-box' });
 
     // 3. Policy with testCommand when scheduling fails -> records outcome: 'error' loudly.
     const failedRes = await routeUpstreamUpdatedEvent(fx.makeEvent(next), {
@@ -712,6 +716,64 @@ describe('packages/kody workerd-native cloud sync (real Git Smart HTTP v1)', () 
     expect('delegated' in failedRes).toBe(false);
     expect((failedRes as SyncRunRecord).outcome).toBe('error');
     expect((failedRes as SyncRunRecord).reasons[0]).toContain('no execution context connected');
+  });
+
+  it('delegates only when a usable Execution Context is online, and records an error otherwise', async () => {
+    const fx = await setupCloudFixture();
+    const next = await fx.commitUpstream({ 'src/util.ts': 'export const VERSION = 2;\n' }, 'upstream v2');
+    const storage = createSqliteBucket();
+    await upsertForkPolicy(storage, { forkKodyId: '@brandontroberts/my-tool', mode: 'branch', testCommand: 'npm test' });
+
+    const route = async (listExecutionContexts: RouteDependencies['listExecutionContexts']) => {
+      const scheduled: ContextWorkflowInput[] = [];
+      const result = await routeUpstreamUpdatedEvent(fx.makeEvent(next), {
+        storage,
+        storageId: 'package:pkg-sync-fork',
+        listExecutionContexts,
+        scheduleContextWorkflow: async (input) => {
+          scheduled.push(input);
+          return { id: 'wf-ctx' };
+        },
+      });
+      return { result, scheduled };
+    };
+    const laptop = { id: 'ec_1', name: 'laptop', status: 'online', usable: true };
+
+    // Online: an unnamed policy asks for any context with file access, and never queues.
+    const online = await route(async () => ({ contexts: [laptop] }));
+    expect(online.result).toMatchObject({ delegated: true, target: 'requires:fs' });
+    expect(online.scheduled[0]!.execution).toEqual({ requires: ['fs'] });
+
+    // None connected, offline, or unusable: recorded as an error, nothing scheduled.
+    for (const [contexts, reason] of [
+      [[], 'no Execution Context is connected'],
+      [[{ ...laptop, status: 'offline' }], 'no usable Execution Context is online'],
+      [[{ ...laptop, usable: false }], 'no usable Execution Context is online'],
+    ] as const) {
+      const blocked = await route(async () => ({ contexts: [...contexts] }));
+      const record = blocked.result as SyncRunRecord;
+      expect(record.outcome).toBe('error');
+      expect(record.reasons[0]).toContain(reason);
+      expect(blocked.scheduled).toHaveLength(0);
+      expect((await getSyncRun(storage, record.id))?.outcome).toBe('error');
+    }
+
+    // A named context must itself be online; another online machine does not count.
+    await upsertForkPolicy(storage, {
+      forkKodyId: '@brandontroberts/my-tool',
+      mode: 'branch',
+      testCommand: 'npm test',
+      executionContext: 'build-box',
+    });
+    const wrongName = await route(async () => ({ contexts: [laptop] }));
+    expect((wrongName.result as SyncRunRecord).reasons[0]).toContain('"build-box"');
+    expect(wrongName.scheduled).toHaveLength(0);
+
+    // A failed lookup does not block scheduling.
+    const lookupFailed = await route(async () => {
+      throw new Error('forbidden');
+    });
+    expect(lookupFailed.result).toMatchObject({ delegated: true });
   });
 
   it('migrates legacy fork_policies SQLite schema additively without losing existing rows', async () => {

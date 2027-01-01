@@ -22,7 +22,7 @@ Use this skill when:
    });
    ```
 3. **No Execution Context is required for cloud-default sync.** The subscription runs directly in Kody Cloud (`workerd`) using `packageList`, `packageGetGitRemote`, and `packageMergeRequestOpen`, and dispatches `@<you>/sync-fork.completed` directly.
-4. **Only if the user opts into `testCommand` or `agentCommand` on a fork:** check Execution Contexts (`executionContextList`). Verify one context is online with host commands enabled (`commands.enabled`) and `kody auth setup-git` configured (otherwise give the user the one-time setup commands: `kody login`, `kody auth setup-git`, `kody connect --name <name>`, `kody context commands on`), and optionally pass `executionContext: '<context-name>'` in `setPolicy`.
+4. **Only if the user opts into `testCommand` or `agentCommand` on a fork:** check Execution Contexts (`executionContextList`). A context must be online when upstream publishes, because these syncs do not queue. Verify one context is online with host commands enabled (`commands.enabled`) and `kody auth setup-git` configured (otherwise give the user the one-time setup commands: `kody login`, `kody auth setup-git`, `kody connect --name <name>`, `kody context commands on`), and optionally pass `executionContext: '<context-name>'` in `setPolicy`.
 
 ## 2. Onboarding forked Kody packages
 
